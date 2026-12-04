@@ -815,24 +815,6 @@ export default function RecordingsScreen() {
               <VideoIcon size={36} color={theme.primary} />
             </View>
 
-            <View
-              style={[
-                styles.betaPill,
-                {
-                  backgroundColor: withHexAlpha(
-                    theme.primary,
-                    '18',
-                    theme.backgroundSelected
-                  ),
-                  borderColor: withHexAlpha(theme.primary, '40', theme.border),
-                },
-              ]}
-            >
-              <Text style={[styles.betaPillText, { color: theme.primary }]}>
-                {t('panopto_beta_badge')}
-              </Text>
-            </View>
-
             <Text style={[styles.disabledTitle, { color: theme.text }]}>
               {t('panopto_disabled_title')}
             </Text>
@@ -1067,22 +1049,6 @@ export default function RecordingsScreen() {
               <Text style={[styles.headerTitle, { color: theme.text }]}>
                 {t('recordings')}
               </Text>
-              <View
-                style={[
-                  styles.betaPillSmall,
-                  {
-                    backgroundColor: withHexAlpha(
-                      theme.primary,
-                      '1A',
-                      theme.backgroundSelected
-                    ),
-                  },
-                ]}
-              >
-                <Text style={[styles.betaPillSmallText, { color: theme.primary }]}>
-                  {t('panopto_beta_badge')}
-                </Text>
-              </View>
               <View
                 style={[
                   styles.headerCountBadge,

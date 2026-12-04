@@ -34,6 +34,9 @@ import {
   partitionPanoptoRecordingsByTrackedHosts,
   toggleTrackedHostEntry,
   normalizePersonName,
+  computePanoptoDateDaysAgo,
+  normalizePanoptoSyncFromDate,
+  filterPanoptoRecordingsByStartDate,
   downloadFolderAsZip,
   groupEnrolledCourses,
   expandTrackedCourseIds,
@@ -76,6 +79,11 @@ import {
   STORE_UPDATE_STATUS_KEY,
   DISMISSED_UPDATE_VERSION_KEY,
 } from '../shared/storage.js';
+import {
+  isAssignmentPastDeadline,
+  parseActivityUidFallback,
+  computeLabHiddenAssignments,
+} from '../shared/assignmentVisibility.js';
 import type {
   ExtensionSettings,
   LocalFsConfig,
@@ -107,6 +115,32 @@ import './App.css';
 import logoImg from '../assets/logo.png';
 
 const EMPTY_STAFF_ENTRIES: CoursePanoptoStaffEntry[] = [];
+
+type PanoptoStartPreset = 'today' | '7d' | '14d' | '30d' | 'all' | 'custom';
+
+function resolvePanoptoPresetDate(preset: PanoptoStartPreset, customDate: string): string | null {
+  switch (preset) {
+    case 'today':
+      return computePanoptoDateDaysAgo(0);
+    case '7d':
+      return computePanoptoDateDaysAgo(7);
+    case '14d':
+      return computePanoptoDateDaysAgo(14);
+    case '30d':
+      return computePanoptoDateDaysAgo(30);
+    case 'all':
+      return null;
+    case 'custom':
+      return normalizePanoptoSyncFromDate(customDate);
+  }
+}
+
+function formatPanoptoDateForDisplay(isoDate: string | null | undefined, lang: 'he' | 'en'): string {
+  const norm = normalizePanoptoSyncFromDate(isoDate);
+  if (!norm) return '';
+  const [y, m, d] = norm.split('-');
+  return lang === 'he' ? `${d}/${m}/${y}` : norm;
+}
 
 interface GroupedCourses {
   semesterKey: string;
@@ -927,6 +961,8 @@ export default function App() {
   const [validatingToken, setValidatingToken] = useState<boolean>(false);
   const [availableCourses, setAvailableCourses] = useState<any[]>([]);
   const [onboardingStep, setOnboardingStep] = useState<number>(1); // 1 = connect moodle, 2 = select courses
+  const [onboardingPanoptoPreset, setOnboardingPanoptoPreset] = useState<PanoptoStartPreset>('7d');
+  const [onboardingPanoptoCustomDate, setOnboardingPanoptoCustomDate] = useState<string>(() => computePanoptoDateDaysAgo(7));
 
   // Settings tab states
   const [googleSyncStatus, setGoogleSyncStatus] = useState<string | null>(null);
@@ -1245,6 +1281,11 @@ export default function App() {
           setLocalFsManifestState({ files: {}, courseFolderNames: {} });
           setMissingLocalFileIds(new Set());
         }
+        if (changes.settings_local) {
+          getSettings().then((fresh) => setSettingsState(fresh)).catch(() => {});
+        }
+      } else if (areaName === 'sync' && changes.settings) {
+        getSettings().then((fresh) => setSettingsState(fresh)).catch(() => {});
       }
     };
     browser.storage.onChanged.addListener(handleStorageChange);
@@ -1423,26 +1464,31 @@ export default function App() {
       links,
       sections,
       announcements,
-      recordings:
-        recordings.length > 0
-          ? reclassifyPanoptoRecordings(
-            recordings,
-            settings?.coursesPanoptoStaff,
-            courseStaff,
-            (() => {
-              const aliases = new Map<number, number[]>();
-              for (const u of multiPortalGroups) {
-                const memberIds = u.subCourses.map((s) => s.courseId);
-                for (const id of memberIds) aliases.set(id, memberIds);
-              }
-              return aliases;
-            })()
-          )
-          : recordings,
+      recordings: (() => {
+        const reclassified =
+          recordings.length > 0
+            ? reclassifyPanoptoRecordings(
+              recordings,
+              settings?.coursesPanoptoStaff,
+              courseStaff,
+              (() => {
+                const aliases = new Map<number, number[]>();
+                for (const u of multiPortalGroups) {
+                  const memberIds = u.subCourses.map((s) => s.courseId);
+                  for (const id of memberIds) aliases.set(id, memberIds);
+                }
+                return aliases;
+              })()
+            )
+            : recordings;
+        return settings?.panoptoSyncFromDate
+          ? filterPanoptoRecordingsByStartDate(reclassified, settings.panoptoSyncFromDate)
+          : reclassified;
+      })(),
       gradeSummaries,
       ...(Object.keys(courseStaff).length > 0 ? { courseStaff } : {}),
     };
-  }, [syncResult, cachedCourseStaff, groupedCoursesResult, trackedCourseIds, settings?.coursesPanoptoStaff]);
+  }, [syncResult, cachedCourseStaff, groupedCoursesResult, trackedCourseIds, settings?.coursesPanoptoStaff, settings?.panoptoSyncFromDate]);
 
   const assignmentsList = useMemo(() => {
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
@@ -1741,17 +1787,19 @@ export default function App() {
 
   async function handleConfirmHideLabAssignments(courseId: number) {
     setPendingLabHideCourseIds((prev) => Array.from(new Set([...prev, courseId])));
-    if (syncResult?.assignments) {
-      const courseAssignIds = syncResult.assignments
-        .filter((a) => a.courseId === courseId)
-        .map((a) => a.id);
-      if (courseAssignIds.length > 0 && settings) {
-        const currentHidden = new Set(settings.hiddenAssignments || []);
-        courseAssignIds.forEach((id) => currentHidden.add(id));
-        const updated = { ...settings, hiddenAssignments: Array.from(currentHidden) };
-        setSettingsState(updated);
-        await setSettings(updated);
-        if (updated.googleTasksEnabled) {
+    const rawAssigns = (mergedSyncView || syncResult)?.assignments || [];
+    if (rawAssigns.length > 0) {
+      const expandedLabIds = expandTrackedCourseIds([courseId], groupedCoursesResult);
+      const latestSettings = await getSettings();
+      const updatedHidden = computeLabHiddenAssignments(
+        rawAssigns,
+        expandedLabIds,
+        latestSettings.hiddenAssignments || []
+      );
+      if (JSON.stringify(updatedHidden) !== JSON.stringify(latestSettings.hiddenAssignments || [])) {
+        setSettingsState({ ...latestSettings, hiddenAssignments: updatedHidden });
+        await setSettings({ hiddenAssignments: updatedHidden });
+        if (latestSettings.googleTasksEnabled) {
           syncGoogleTasksOnBackground(false).catch(() => { });
         }
       }
@@ -1780,22 +1828,45 @@ export default function App() {
       const expandedIds = expandTrackedCourseIds(trackedCourseIds, groupedCoursesResult);
       setTrackedCourseIdsState(expandedIds);
       await setTrackedCourseIds(expandedIds);
+
+      // Anchor Panopto start date chosen during onboarding (defaults to 7 days ago for new users)
+      const resolvedPanoptoStartDate = resolvePanoptoPresetDate(
+        onboardingPanoptoPreset,
+        onboardingPanoptoCustomDate
+      );
+      const baseSettings = settings || DEFAULT_SETTINGS;
+      const onboardingSettings: ExtensionSettings = {
+        ...baseSettings,
+        panoptoEnabled: baseSettings.panoptoEnabled ?? true,
+        panoptoSyncFromDate: resolvedPanoptoStartDate,
+      };
+      setSettingsState(onboardingSettings);
+      await setSettings({
+        panoptoEnabled: onboardingSettings.panoptoEnabled,
+        panoptoSyncFromDate: resolvedPanoptoStartDate,
+      });
+
       setOnboardingStep(3);
       // Run initial sync
       const res = await syncNowOnBackground();
       if (res?.success && res.result) {
         setSyncResult(res.result);
-        if (pendingLabHideCourseIds.length > 0 && settings) {
-          const assignsToHide = res.result.assignments
-            .filter((a) => pendingLabHideCourseIds.includes(a.courseId))
-            .map((a) => a.id);
-          if (assignsToHide.length > 0) {
-            const currentHidden = new Set(settings.hiddenAssignments || []);
-            assignsToHide.forEach((id) => currentHidden.add(id));
-            const updated = { ...settings, hiddenAssignments: Array.from(currentHidden) };
-            setSettingsState(updated);
-            await setSettings(updated);
+        if (pendingLabHideCourseIds.length > 0) {
+          const expandedLabIds = expandTrackedCourseIds(pendingLabHideCourseIds, groupedCoursesResult);
+          const latestSettings = await getSettings();
+          const updatedHidden = computeLabHiddenAssignments(
+            res.result.assignments,
+            expandedLabIds,
+            latestSettings.hiddenAssignments || []
+          );
+          if (JSON.stringify(updatedHidden) !== JSON.stringify(latestSettings.hiddenAssignments || [])) {
+            setSettingsState({ ...latestSettings, hiddenAssignments: updatedHidden });
+            await setSettings({ hiddenAssignments: updatedHidden });
+            if (latestSettings.googleTasksEnabled) {
+              syncGoogleTasksOnBackground(false).catch(() => { });
+            }
           }
+          setPendingLabHideCourseIds([]);
         }
       }
     } catch (e) {
@@ -1805,7 +1876,7 @@ export default function App() {
     }
   }
 
-  async function handleManualSync() {
+  async function handleManualSync(): Promise<SyncResult | null> {
     setLoading(true);
     setShowSyncWindow(true);
     setIsSyncWindowCollapsed(false);
@@ -1818,6 +1889,7 @@ export default function App() {
           showToast(t('google_tasks_auth_warning_title'), 'error');
           setGoogleTasksAuthError((res.result as any).googleSyncError);
         }
+        return res.result;
       } else if (res && !res.success) {
         setSyncError(res.error || 'Sync failed');
         showToast(`Sync failed: ${res.error}`, 'error');
@@ -1830,6 +1902,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
+    return null;
   }
 
   async function handleDisconnectClick() {
@@ -2330,24 +2403,24 @@ export default function App() {
   }
 
   async function handleToggleHidden(assignmentId: number | string) {
-    if (!settings) return;
+    const latestSettings = await getSettings();
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
     const assign = rawAssignments.find(
-      (x) => matchesActivityIdentifier(assignmentId, x) || x.uid === assignmentId || getActivityUid(x) === String(assignmentId) || x.id === assignmentId || x.id === Number(assignmentId)
+      (x) => matchesActivityIdentifier(assignmentId, x) || x.uid === assignmentId || getActivityUid(x) === String(assignmentId)
     );
-    const targetKey = assign ? getActivityUid(assign) : String(assignmentId);
+    const fallbackAssign = parseActivityUidFallback(assignmentId);
+    const targetActivity = assign || fallbackAssign;
+    const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(assignmentId));
     const unhiddenKey = `unhidden:${targetKey}`;
-    const currentHidden = settings.hiddenAssignments || [];
+    const currentHidden = latestSettings.hiddenAssignments || [];
 
-    const isCurrentlyHidden = isActivityHidden(
-      assign || { id: Number(assignmentId) },
-      currentHidden
-    );
+    const isCurrentlyHidden = isActivityHidden(targetActivity, currentHidden);
 
     let updatedHidden = currentHidden.filter(
       (id) =>
         id !== unhiddenKey &&
-        !matchesActivityIdentifier(id, assign || { id: Number(assignmentId) })
+        id !== targetKey &&
+        !matchesActivityIdentifier(id, targetActivity)
     );
     if (!isCurrentlyHidden) {
       if (!assign?.isHidden) {
@@ -2357,29 +2430,32 @@ export default function App() {
       updatedHidden.push(unhiddenKey);
     }
 
-    const updated = { ...settings, hiddenAssignments: updatedHidden };
+    const updated = { ...latestSettings, hiddenAssignments: updatedHidden };
     setSettingsState(updated);
-    await setSettings(updated);
+    await setSettings({ hiddenAssignments: updatedHidden });
     if (updated.googleTasksEnabled) {
       syncGoogleTasksOnBackground(false).catch(() => { });
     }
   }
 
   async function handleToggleHideAllCourse(courseAssignIds: Array<number | string>, shouldHideAll: boolean) {
-    if (!settings) return;
+    const latestSettings = await getSettings();
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
-    let updatedHidden = [...(settings.hiddenAssignments || [])];
+    let updatedHidden = [...(latestSettings.hiddenAssignments || [])];
 
     for (const rawId of courseAssignIds) {
       const assign = rawAssignments.find(
-        (x) => matchesActivityIdentifier(rawId, x) || x.uid === rawId || getActivityUid(x) === String(rawId) || x.id === rawId || x.id === Number(rawId)
+        (x) => matchesActivityIdentifier(rawId, x) || x.uid === rawId || getActivityUid(x) === String(rawId)
       );
-      const targetKey = assign ? getActivityUid(assign) : String(rawId);
+      const fallbackAssign = parseActivityUidFallback(rawId);
+      const targetActivity = assign || fallbackAssign;
+      const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(rawId));
       const unhiddenKey = `unhidden:${targetKey}`;
       updatedHidden = updatedHidden.filter(
         (id) =>
           id !== unhiddenKey &&
-          !matchesActivityIdentifier(id, assign || { id: Number(rawId) })
+          id !== targetKey &&
+          !matchesActivityIdentifier(id, targetActivity)
       );
       if (shouldHideAll) {
         if (!assign?.isHidden) {
@@ -2390,9 +2466,10 @@ export default function App() {
       }
     }
 
-    const updated = { ...settings, hiddenAssignments: Array.from(new Set(updatedHidden)) };
+    const dedupedHidden = Array.from(new Set(updatedHidden));
+    const updated = { ...latestSettings, hiddenAssignments: dedupedHidden };
     setSettingsState(updated);
-    await setSettings(updated);
+    await setSettings({ hiddenAssignments: dedupedHidden });
     if (updated.googleTasksEnabled) {
       syncGoogleTasksOnBackground(false).catch(() => { });
     }
@@ -2853,7 +2930,71 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="action-row" style={{ marginTop: '2rem', display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center' }}>
+              {/* Panopto Recordings Start Date Picker for New Users */}
+              {(() => {
+                const resolvedPreview = resolvePanoptoPresetDate(
+                  onboardingPanoptoPreset,
+                  onboardingPanoptoCustomDate
+                );
+                const formattedPreview = formatPanoptoDateForDisplay(resolvedPreview, currentLang);
+                const presets: { key: PanoptoStartPreset; label: string }[] = [
+                  { key: 'today', label: t('panopto_preset_today') },
+                  { key: '7d', label: t('panopto_preset_7d') },
+                  { key: '14d', label: t('panopto_preset_14d') },
+                  { key: '30d', label: t('panopto_preset_30d') },
+                  { key: 'all', label: t('panopto_preset_all') },
+                  { key: 'custom', label: t('panopto_preset_custom') },
+                ];
+                return (
+                  <div className="panopto-onboarding-date-card glass-panel">
+                    <div className="panopto-onboarding-date-header">
+                      <VideoIcon size={15} />
+                      <strong>{t('panopto_onboarding_sync_from_title')}</strong>
+                    </div>
+                    <p className="panopto-onboarding-date-desc">
+                      {t('panopto_onboarding_sync_from_desc')}
+                    </p>
+                    <div className="panopto-date-presets">
+                      {presets.map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          className={`panopto-preset-btn ${onboardingPanoptoPreset === p.key ? 'active' : ''}`}
+                          onClick={() => {
+                            setOnboardingPanoptoPreset(p.key);
+                            if (p.key !== 'custom' && p.key !== 'all') {
+                              const resolved = resolvePanoptoPresetDate(p.key, onboardingPanoptoCustomDate);
+                              if (resolved) setOnboardingPanoptoCustomDate(resolved);
+                            }
+                          }}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    {onboardingPanoptoPreset === 'custom' && (
+                      <div className="panopto-custom-date-row">
+                        <input
+                          type="date"
+                          id="onboarding-panopto-custom-date"
+                          className="panopto-date-input"
+                          value={onboardingPanoptoCustomDate}
+                          max={computePanoptoDateDaysAgo(0)}
+                          onChange={(e) => setOnboardingPanoptoCustomDate(e.target.value)}
+                          dir="ltr"
+                        />
+                      </div>
+                    )}
+                    <div className="panopto-date-hint">
+                      {resolvedPreview
+                        ? t('panopto_sync_from_active_hint').replace('{date}', formattedPreview)
+                        : t('panopto_sync_from_all_hint')}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="action-row" style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center' }}>
                 <button
                   className="primary-btn"
                   onClick={handleSaveOnboardingCourses}
@@ -2891,6 +3032,44 @@ export default function App() {
           </div>
         )}
 
+        {labModalCourse && (
+          <div className="modal-overlay" onClick={() => setLabModalCourse(null)}>
+            <div
+              className="modal-content glass-panel"
+              style={{ maxWidth: '480px', padding: '2rem', textAlign: currentLang === 'he' ? 'right' : 'left' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem' }}>
+                <FlaskIcon size={26} style={{ color: 'var(--primary)' }} />
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.25rem' }}>{t('lab_detected_title')}</h3>
+                  <span style={{ fontSize: '0.9rem', color: 'var(--primary)' }}>{labModalCourse.name}</span>
+                </div>
+              </div>
+              <p style={{ margin: '1rem 0 1.5rem', color: 'var(--text-secondary)', fontSize: '0.95rem', lineHeight: '1.5' }}>
+                {t('lab_detected_desc')}
+              </p>
+              <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
+                <button
+                  className="secondary-btn btn-sm"
+                  onClick={() => setLabModalCourse(null)}
+                >
+                  {t('lab_detected_keep_btn')}
+                </button>
+                <button
+                  className="primary-btn btn-sm"
+                  onClick={() => {
+                    handleConfirmHideLabAssignments(labModalCourse.id);
+                    setLabModalCourse(null);
+                  }}
+                >
+                  {t('lab_detected_hide_btn')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {toast && (
           <div className={`noodle-toast toast-${toast.type}`} dir={currentLang === 'he' ? 'rtl' : 'ltr'}>
             <span className="toast-message">{toast.message}</span>
@@ -2905,18 +3084,36 @@ export default function App() {
     const expandedIds = expandTrackedCourseIds(newIds, groupedCoursesResult);
     setTrackedCourseIdsState(expandedIds);
     await setTrackedCourseIds(expandedIds);
-    if (panoptoOverrides && settings) {
+    if (panoptoOverrides) {
       const cleanedMap: Record<number, string> = {};
       for (const [k, v] of Object.entries(panoptoOverrides)) {
         if (v && String(v).trim()) {
           cleanedMap[Number(k)] = String(v).trim();
         }
       }
-      const updated = { ...settings, coursesPanoptoMap: cleanedMap };
-      setSettingsState(updated);
-      await setSettings(updated);
+      const latestSettings = await getSettings();
+      setSettingsState({ ...latestSettings, coursesPanoptoMap: cleanedMap });
+      await setSettings({ coursesPanoptoMap: cleanedMap });
     }
-    handleManualSync();
+    const pendingLabs = [...pendingLabHideCourseIds];
+    const synced = await handleManualSync();
+    if (pendingLabs.length > 0 && synced?.assignments) {
+      const expandedLabIds = expandTrackedCourseIds(pendingLabs, groupedCoursesResult);
+      const latestSettings = await getSettings();
+      const updatedHidden = computeLabHiddenAssignments(
+        synced.assignments,
+        expandedLabIds,
+        latestSettings.hiddenAssignments || []
+      );
+      if (JSON.stringify(updatedHidden) !== JSON.stringify(latestSettings.hiddenAssignments || [])) {
+        setSettingsState({ ...latestSettings, hiddenAssignments: updatedHidden });
+        await setSettings({ hiddenAssignments: updatedHidden });
+        if (latestSettings.googleTasksEnabled) {
+          syncGoogleTasksOnBackground(false).catch(() => { });
+        }
+      }
+      setPendingLabHideCourseIds([]);
+    }
   };
 
   return (
@@ -3147,7 +3344,7 @@ export default function App() {
                     isSyncing={loading || isSyncing}
                     syncState={syncState}
                     syncError={syncError}
-                    hasPanopto={settings?.panoptoEnabled ?? false}
+                    hasPanopto={settings?.panoptoEnabled ?? true}
                     t={t}
                     lang={currentLang}
                   />
@@ -3387,6 +3584,27 @@ export default function App() {
                       setSettingsState(updated);
                       await setSettings(updated);
                     }}
+                    onUpdatePanoptoSyncFromDate={async (nextDate: string | null) => {
+                      if (!settings) return;
+                      const normalizedNext = normalizePanoptoSyncFromDate(nextDate);
+                      const prevDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
+                      const updated = { ...settings, panoptoSyncFromDate: normalizedNext };
+                      setSettingsState(updated);
+                      await setSettings({ panoptoSyncFromDate: normalizedNext });
+
+                      const becameMoreRestrictive =
+                        Boolean(normalizedNext) && (!prevDate || normalizedNext! > prevDate);
+                      if (becameMoreRestrictive) {
+                        if (syncResult?.recordings) {
+                          const filteredRecs = filterPanoptoRecordingsByStartDate(syncResult.recordings, normalizedNext);
+                          const updatedResult = { ...syncResult, recordings: filteredRecs };
+                          setSyncResult(updatedResult);
+                          await setCachedSyncResult(updatedResult).catch(() => {});
+                        }
+                      } else if (normalizedNext !== prevDate && (updated.panoptoEnabled ?? true)) {
+                        handleManualSync();
+                      }
+                    }}
                     onTogglePanopto={async (enabled: boolean) => {
                       if (!settings) return;
                       if (enabled && typeof browser !== 'undefined' && browser.permissions?.request) {
@@ -3517,7 +3735,7 @@ export default function App() {
                 getCourseDisplayName={getCourseDisplayName}
                 coursesPanoptoMap={settings?.coursesPanoptoMap}
                 coursesPanoptoStaff={settings?.coursesPanoptoStaff}
-                panoptoEnabled={settings?.panoptoEnabled ?? false}
+                panoptoEnabled={settings?.panoptoEnabled ?? true}
                 showPanoptoFolderOverride={settings?.showPanoptoFolderOverride ?? false}
                 onUpdateColor={handleUpdateCourseColor}
                 onUpdateCustomName={handleUpdateCourseCustomName}
@@ -6535,7 +6753,7 @@ function AssignmentsTab({
       const refNow = new Date();
       const isHidden = isActivityHidden(target, settings?.hiddenAssignments);
       const isCompleted = Boolean(target.isCompleted);
-      const hasDeadlinePassed = target.deadline ? new Date(target.deadline) < refNow : false;
+      const hasDeadlinePassed = isAssignmentPastDeadline(target, refNow);
       if (isHidden) setFilterHidden(true);
       if (!isHidden && isCompleted) setFilterCompleted(true);
       if (!isHidden && !isCompleted) {
@@ -6557,7 +6775,7 @@ function AssignmentsTab({
     const isCurrentlyHidden = isActivityHidden(targetAssign, settings?.hiddenAssignments);
     if (isCurrentlyHidden) {
       const isCompleted = Boolean(targetAssign.isCompleted);
-      const hasDeadlinePassed = targetAssign.deadline ? new Date(targetAssign.deadline) < now : false;
+      const hasDeadlinePassed = isAssignmentPastDeadline(targetAssign, now);
       if (isCompleted && !filterCompleted) {
         setFilterCompleted(true);
       } else if (!isCompleted) {
@@ -6603,7 +6821,7 @@ function AssignmentsTab({
   const filteredAssigns = courseAndSearchMatchedAssigns.filter((a) => {
     const isHidden = isActivityHidden(a, settings?.hiddenAssignments);
     const isCompleted = Boolean(a.isCompleted);
-    const hasDeadlinePassed = a.deadline ? new Date(a.deadline) < now : false;
+    const hasDeadlinePassed = isAssignmentPastDeadline(a, now);
 
     if (isHidden && filterHidden) return true;
     if (!isHidden && isCompleted && filterCompleted) return true;
@@ -6620,7 +6838,7 @@ function AssignmentsTab({
   const handleSelectCalendarAssignment = (a: EnhancedAssignment) => {
     const isHidden = isActivityHidden(a, settings?.hiddenAssignments);
     const isCompleted = Boolean(a.isCompleted);
-    const hasDeadlinePassed = a.deadline ? new Date(a.deadline) < now : false;
+    const hasDeadlinePassed = isAssignmentPastDeadline(a, now);
 
     if (isHidden && !filterHidden) setFilterHidden(true);
     if (!isHidden && isCompleted && !filterCompleted) setFilterCompleted(true);
@@ -7886,6 +8104,7 @@ function SettingsTab({
   onUpdateThresholds,
   onTogglePanopto,
   onTogglePanoptoFolderOverride,
+  onUpdatePanoptoSyncFromDate,
   onToggleNotifications,
   onAddMockCourse,
   tourStep,
@@ -7921,6 +8140,7 @@ function SettingsTab({
   onUpdateThresholds: (green: number, yellow: number) => void;
   onTogglePanopto?: (enabled: boolean) => void;
   onTogglePanoptoFolderOverride?: (enabled: boolean) => void;
+  onUpdatePanoptoSyncFromDate?: (date: string | null) => void;
   onToggleNotifications?: (enabled: boolean) => void;
   onAddMockCourse?: () => void;
   t: (key: any) => string;
@@ -8484,7 +8704,7 @@ function SettingsTab({
             <input
               type="checkbox"
               id="panopto-enabled-toggle"
-              checked={settings.panoptoEnabled ?? false}
+              checked={settings.panoptoEnabled ?? true}
               onChange={async (e) => {
                 if (onTogglePanopto) {
                   onTogglePanopto(e.target.checked);
@@ -8497,7 +8717,87 @@ function SettingsTab({
           </label>
         </div>
 
-        {settings.panoptoEnabled && (
+        {(settings.panoptoEnabled ?? true) && (() => {
+          const currentFromDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
+          const todayStr = computePanoptoDateDaysAgo(0);
+          const weekStr = computePanoptoDateDaysAgo(7);
+          const twoWeeksStr = computePanoptoDateDaysAgo(14);
+          const monthStr = computePanoptoDateDaysAgo(30);
+          const handleSetFromDate = async (val: string | null) => {
+            if (onUpdatePanoptoSyncFromDate) {
+              onUpdatePanoptoSyncFromDate(val);
+            } else {
+              await setSettings({ panoptoSyncFromDate: normalizePanoptoSyncFromDate(val) });
+            }
+          };
+          const formattedActive = formatPanoptoDateForDisplay(currentFromDate, lang);
+          return (
+            <div className="panopto-sync-from-setting" style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem' }}>
+              <div style={{ marginBottom: '0.55rem' }}>
+                <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
+                  {t('panopto_sync_from_title')}
+                </span>
+                <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>
+                  {t('panopto_sync_from_desc')}
+                </p>
+              </div>
+              <div className="panopto-date-presets">
+                <button
+                  type="button"
+                  className={`panopto-preset-btn ${currentFromDate === todayStr ? 'active' : ''}`}
+                  onClick={() => handleSetFromDate(todayStr)}
+                >
+                  {t('panopto_preset_today')}
+                </button>
+                <button
+                  type="button"
+                  className={`panopto-preset-btn ${currentFromDate === weekStr ? 'active' : ''}`}
+                  onClick={() => handleSetFromDate(weekStr)}
+                >
+                  {t('panopto_preset_7d')}
+                </button>
+                <button
+                  type="button"
+                  className={`panopto-preset-btn ${currentFromDate === twoWeeksStr ? 'active' : ''}`}
+                  onClick={() => handleSetFromDate(twoWeeksStr)}
+                >
+                  {t('panopto_preset_14d')}
+                </button>
+                <button
+                  type="button"
+                  className={`panopto-preset-btn ${currentFromDate === monthStr ? 'active' : ''}`}
+                  onClick={() => handleSetFromDate(monthStr)}
+                >
+                  {t('panopto_preset_30d')}
+                </button>
+                <button
+                  type="button"
+                  className={`panopto-preset-btn ${!currentFromDate ? 'active' : ''}`}
+                  onClick={() => handleSetFromDate(null)}
+                >
+                  {t('panopto_preset_all')}
+                </button>
+                <input
+                  type="date"
+                  id="panopto-sync-from-date"
+                  className="panopto-date-input"
+                  value={currentFromDate || ''}
+                  max={todayStr}
+                  onChange={(e) => handleSetFromDate(e.target.value || null)}
+                  dir="ltr"
+                  aria-label={t('panopto_sync_from_title')}
+                />
+              </div>
+              <div className="panopto-date-hint">
+                {currentFromDate
+                  ? t('panopto_sync_from_active_hint').replace('{date}', formattedActive)
+                  : t('panopto_sync_from_all_hint')}
+              </div>
+            </div>
+          );
+        })()}
+
+        {(settings.panoptoEnabled ?? true) && (
           <div className="toggle-row" style={{ marginTop: '0.5rem', padding: '0.25rem 0' }}>
             <div>
               <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
@@ -8524,7 +8824,7 @@ function SettingsTab({
             </label>
           </div>
         )}
-        {settings.panoptoEnabled && !hasPanoptoPermission && (
+        {(settings.panoptoEnabled ?? true) && !hasPanoptoPermission && (
           <div
             style={{
               marginTop: '0.75rem',
@@ -11313,7 +11613,7 @@ function AboutTab({
         <p className="about-desc-text">
           {isHe ? (
             <>
-              <strong className="about-brand-highlight">Noodle</strong> הוא כלי עזר חכם בקוד פתוח המאפשר לסנכרן מועדי הגשת מטלות מהמודל ישירות ל-Google Tasks וללוח השנה של גוגל, לסנן קישורי זום בזמן אמת, לעקוב אחר הקלטות פנופטו (בטא), ולהוריד קבצים והנחיות במהירות ובפרטיות מוחלטת ללא שרתים חיצוניים.
+              <strong className="about-brand-highlight">Noodle</strong> הוא כלי עזר חכם בקוד פתוח המאפשר לסנכרן מועדי הגשת מטלות מהמודל ישירות ל-Google Tasks וללוח השנה של גוגל, לסנן קישורי זום בזמן אמת, לעקוב אחר הקלטות פנופטו, ולהוריד קבצים והנחיות במהירות ובפרטיות מוחלטת ללא שרתים חיצוניים.
             </>
           ) : (
             <>
@@ -11504,7 +11804,7 @@ function AboutTab({
                     </svg>
                   </div>
                   <div className="about-item-text">
-                    <strong className="about-item-title">מעקב הקלטות Panopto (בטא):</strong>
+                    <strong className="about-item-title">מעקב הקלטות Panopto:</strong>
                     <span>סנכרון אוטומטי של הרצאות ותרגולים מוקלטים מתוך תיקיות פנופטו ישירות לנושאי הקורס.</span>
                   </div>
                 </li>

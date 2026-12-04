@@ -34,6 +34,8 @@ export interface ExtensionSettings {
   scrapingEnabled?: boolean;
   syncWithoutDeadline?: boolean;
   panoptoEnabled?: boolean;
+  /** Optional fixed YYYY-MM-DD start date; recordings published earlier are excluded from sync. */
+  panoptoSyncFromDate?: string | null;
   showPanoptoFolderOverride?: boolean;
   coursesPanoptoMap?: Record<number, string>;
   coursesPanoptoStaff?: Record<number, CoursePanoptoStaffEntry[]>;
@@ -63,7 +65,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   uncompletedAssignments: [],
   scrapingEnabled: false, // Legacy setting kept as false for backwards storage compatibility
   syncWithoutDeadline: false,
-  panoptoEnabled: false,
+  panoptoEnabled: true,
+  panoptoSyncFromDate: null,
   showPanoptoFolderOverride: false,
   coursesPanoptoMap: {},
   coursesPanoptoStaff: {},
@@ -149,9 +152,9 @@ function scheduleSettingsSyncBroadcast() {
 export async function setTrackedCourseIds(ids: number[], skipSync = false): Promise<void> {
   await browser.storage.sync.set({ trackedCourseIds: ids });
   if (!skipSync) {
-    const timestamps = ((await browser.storage.sync.get('settings_timestamps')).settings_timestamps || {}) as Record<string, number>;
+    const timestamps = await getSettingsTimestamps();
     timestamps['trackedCourseIds'] = Date.now();
-    await browser.storage.sync.set({ settings_timestamps: timestamps });
+    await setSettingsTimestamps(timestamps);
     scheduleSettingsSyncBroadcast();
   }
 }
@@ -218,6 +221,34 @@ export async function mergeCachedCourseStaff(
   return merged;
 }
 
+export async function getSettingsTimestamps(): Promise<Record<string, number>> {
+  const [syncRes, localRes] = await Promise.all([
+    browser.storage.sync.get('settings_timestamps').catch(() => ({})) as Promise<{
+      settings_timestamps?: Record<string, number>;
+    }>,
+    browser.storage.local.get('settings_timestamps_local').catch(() => ({})) as Promise<{
+      settings_timestamps_local?: Record<string, number>;
+    }>,
+  ]);
+  const merged: Record<string, number> = { ...(syncRes.settings_timestamps || {}) };
+  for (const [k, ts] of Object.entries(localRes.settings_timestamps_local || {})) {
+    if (typeof ts === 'number' && ts > (merged[k] || 0)) {
+      merged[k] = ts;
+    }
+  }
+  return merged;
+}
+
+export async function setSettingsTimestamps(timestamps: Record<string, number>): Promise<void> {
+  await browser.storage.local.set({ settings_timestamps_local: timestamps }).catch(() => {});
+  try {
+    await browser.storage.sync.set({ settings_timestamps: timestamps });
+  } catch (e) {
+    console.warn('[storage] storage.sync settings_timestamps write failed (quota?); keeping local copy.', e);
+    await browser.storage.sync.remove('settings_timestamps').catch(() => {});
+  }
+}
+
 export async function getSettings(): Promise<ExtensionSettings> {
   const [syncRes, localRes] = await Promise.all([
     browser.storage.sync.get('settings').catch(() => ({})) as Promise<{ settings?: Partial<ExtensionSettings> }>,
@@ -243,7 +274,7 @@ export async function setSettings(settings: Partial<ExtensionSettings>, skipSync
   
   if (!skipSync) {
     // Only update timestamps for keys whose value actually changed
-    const timestamps = ((await browser.storage.sync.get('settings_timestamps')).settings_timestamps || {}) as Record<string, number>;
+    const timestamps = await getSettingsTimestamps();
     const now = Date.now();
     let changed = false;
     for (const [key, val] of Object.entries(settings)) {
@@ -254,7 +285,7 @@ export async function setSettings(settings: Partial<ExtensionSettings>, skipSync
       }
     }
     if (changed) {
-      await browser.storage.sync.set({ settings_timestamps: timestamps });
+      await setSettingsTimestamps(timestamps);
       scheduleSettingsSyncBroadcast();
     }
   }

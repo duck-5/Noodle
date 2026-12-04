@@ -287,9 +287,14 @@ export default function AssignmentsScreen() {
         uncompletedAssignments
       );
       const isHiddenEffective = isActivityHidden(a, hiddenAssignments);
-      const hasDeadlinePassed = a.deadline
-        ? new Date(a.deadline).getTime() < nowMs
-        : false;
+      const hasDeadlinePassed = (() => {
+        if (!a.deadline) return false;
+        const dueMs = new Date(a.deadline).getTime();
+        if (Number.isNaN(dueMs)) return false;
+        const cutoffMs = a.cutoffDate ? new Date(a.cutoffDate).getTime() : NaN;
+        const effectiveMs = !Number.isNaN(cutoffMs) && cutoffMs > dueMs ? cutoffMs : dueMs;
+        return effectiveMs < nowMs;
+      })();
 
       return {
         ...a,

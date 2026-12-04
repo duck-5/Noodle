@@ -31,7 +31,10 @@ import {
   getLocalFsStatus,
   getStoreUpdateStatus,
   setStoreUpdateStatus,
+  getSettingsTimestamps,
+  setSettingsTimestamps,
 } from '../shared/storage.js';
+import { isAssignmentPastDeadline } from '../shared/assignmentVisibility.js';
 import {
   checkExtensionUpdate,
   type StoreVersionCheckResult,
@@ -297,14 +300,17 @@ browser.runtime.onStartup.addListener(() => {
 // Update toolbar badge and re-arm alarm whenever cachedSyncResult or settings change
 browser.storage.onChanged.addListener((changes, areaName) => {
   if (
-    (areaName === 'local' && (changes.cachedSyncResult || changes.wstoken)) ||
+    (areaName === 'local' && (changes.cachedSyncResult || changes.wstoken || changes.settings_local)) ||
     (areaName === 'sync' && changes.settings)
   ) {
     updateActionBadge().catch(() => {});
   }
-  if (changes.settings) {
-    const oldVal = (changes.settings.oldValue as any)?.syncIntervalMinutes;
-    const newVal = (changes.settings.newValue as any)?.syncIntervalMinutes;
+  const changedSettings =
+    (areaName === 'sync' ? changes.settings : undefined) ||
+    (areaName === 'local' ? changes.settings_local : undefined);
+  if (changedSettings) {
+    const oldVal = (changedSettings.oldValue as any)?.syncIntervalMinutes;
+    const newVal = (changedSettings.newValue as any)?.syncIntervalMinutes;
     if (newVal !== undefined && newVal !== oldVal) {
       setupAlarm(true).catch(() => {});
     }
@@ -333,13 +339,14 @@ async function updateActionBadge() {
     }
 
     const settings = await getSettings();
-    const now = Date.now();
+    const nowDate = new Date();
+    const now = nowDate.getTime();
     const activeAssigns = cached.assignments.filter((a: any) => {
       if (isActivityHidden(a, settings.hiddenAssignments)) return false;
       if (isActivityCompleted(a, settings.completedAssignments, settings.uncompletedAssignments)) return false;
       if (!a.deadline) return true;
-      // Only count upcoming/active deadlines or recently due within 24h
-      return new Date(a.deadline).getTime() >= now;
+      // Keep upcoming deadlines and assignments still inside an active cutoffDate grace period
+      return !isAssignmentPastDeadline(a, nowDate);
     });
 
     const count = activeAssigns.length;
@@ -474,8 +481,27 @@ async function clearUserSession(): Promise<void> {
     await browser.storage.local.remove(notificationKeys);
   }
 
-  // 3. Wipe user-specific sync storage keys and machine-local FS state
-  await browser.storage.sync.remove('trackedCourseIds');
+  // 3. Wipe user-specific sync storage keys, per-user settings, and machine-local FS state
+  // while preserving general UI preferences (theme, language, thresholds, notification toggle).
+  await browser.storage.sync.remove(['trackedCourseIds', 'settings_timestamps']).catch(() => {});
+  await browser.storage.local.remove('settings_timestamps_local').catch(() => {});
+  await setSettings(
+    {
+      coursesColorMap: {},
+      coursesCustomNames: {},
+      interestedMeetings: [],
+      hiddenZoomMeetings: [],
+      hiddenAssignments: [],
+      completedAssignments: [],
+      uncompletedAssignments: [],
+      panoptoSyncFromDate: null,
+      coursesPanoptoMap: {},
+      coursesPanoptoStaff: {},
+      watchedRecordings: [],
+      hiddenRecordings: [],
+    },
+    true
+  );
   await teardownLocalFsOnLogout();
   await updateActionBadge();
 }
@@ -566,7 +592,7 @@ async function performSettingsSync() {
   const syncManager = new SettingsSyncManager(client, 'chrome-extension');
 
   const trackedCourseIds = await getTrackedCourseIds();
-  const timestamps = ((await browser.storage.sync.get('settings_timestamps')).settings_timestamps || {}) as Record<string, number>;
+  const timestamps = await getSettingsTimestamps();
 
   const localShared: Record<string, any> = {};
 
@@ -629,7 +655,7 @@ async function performSettingsSync() {
   }
 
   // Update timestamps
-  await browser.storage.sync.set({ settings_timestamps: newTimestamps });
+  await setSettingsTimestamps(newTimestamps);
   console.log('[SettingsSync] Successfully synced settings with Moodle.');
 }
 
@@ -806,7 +832,7 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
         : undefined;
 
     console.log(
-      `[serviceWorker] Sync config: panoptoEnabled=${settings.panoptoEnabled ?? false}, scrapingEnabled=false (legacy), coursesPanoptoMap=`,
+      `[serviceWorker] Sync config: panoptoEnabled=${settings.panoptoEnabled ?? true}, panoptoSyncFromDate=${settings.panoptoSyncFromDate ?? 'all'}, scrapingEnabled=false (legacy), coursesPanoptoMap=`,
       settings.coursesPanoptoMap || {}
     );
 
@@ -855,7 +881,8 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
         },
         {
           enableScraping: false,
-          enablePanopto: settings.panoptoEnabled ?? false,
+          enablePanopto: settings.panoptoEnabled ?? true,
+          panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
           coursesPanoptoMap: settings.coursesPanoptoMap,
           coursesPanoptoStaff: settings.coursesPanoptoStaff,
           cachedCourseStaff: combinedCachedCourseStaff,
@@ -909,7 +936,8 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
               },
               {
                 enableScraping: false,
-                enablePanopto: settings.panoptoEnabled ?? false,
+                enablePanopto: settings.panoptoEnabled ?? true,
+                panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
                 coursesPanoptoMap: settings.coursesPanoptoMap,
                 coursesPanoptoStaff: settings.coursesPanoptoStaff,
                 cachedCourseStaff: combinedCachedCourseStaff,

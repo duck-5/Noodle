@@ -11,6 +11,7 @@ import {
   isZoomMeetingHidden,
   collapseRecurringMeetings,
   doesRecordingMatchStaffEntries,
+  isPanoptoRecordingOnOrAfterDate,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -138,6 +139,8 @@ export default function Popup() {
       if (res?.success && res.result) {
         setSyncResult(res.result);
       }
+      const freshSettings = await getSettings();
+      setSettingsState(freshSettings);
     } catch (e) {
       console.error(e);
     } finally {
@@ -184,10 +187,12 @@ export default function Popup() {
   const watchedSet = new Set<string>(settings?.watchedRecordings || []);
   const hiddenRecordingsSet = new Set<string>(settings?.hiddenRecordings || []);
 
-  const unwatchedRecordings = settings?.panoptoEnabled
+  const isPanoptoEnabled = settings?.panoptoEnabled ?? true;
+  const unwatchedRecordings = isPanoptoEnabled
     ? [...(syncResult?.recordings || [])]
       .filter((r: any) => {
         if (!r?.id || watchedSet.has(r.id) || hiddenRecordingsSet.has(r.id)) return false;
+        if (!isPanoptoRecordingOnOrAfterDate(r, settings?.panoptoSyncFromDate)) return false;
         const staffEntries =
           settings?.coursesPanoptoStaff?.[r.courseId] ||
           (settings?.coursesPanoptoStaff as Record<string, typeof settings.coursesPanoptoStaff[number]> | undefined)?.[String(r.courseId)];
@@ -405,7 +410,7 @@ export default function Popup() {
           )}
         </div>
 
-        {settings?.panoptoEnabled && (
+        {isPanoptoEnabled && (
           <>
             <div className="popup-section-title" style={{ marginTop: '0.35rem' }}>
               <span>{isHe ? 'הרצאות ותרגולים' : 'Lectures & Recitations'}</span>

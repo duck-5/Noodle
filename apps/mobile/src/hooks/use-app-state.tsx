@@ -160,7 +160,11 @@ export interface AppStateContextValue {
   triggerSync: (options?: { manual?: boolean }) => Promise<SyncResult | null>;
   toggleAssignmentDone: (uid: string) => Promise<void>;
   toggleAssignmentHidden: (uid: string, forceUnhide?: boolean) => Promise<void>;
-  bulkSetCourseAssignmentsHidden: (courseId: number, hide: boolean) => Promise<void>;
+  bulkSetCourseAssignmentsHidden: (
+    courseId: number,
+    hide: boolean,
+    options?: { exactCourseOnly?: boolean }
+  ) => Promise<void>;
   toggleZoomHidden: (meetingKey: string) => Promise<void>;
   bulkSetCourseZoomHidden: (courseId: number, hide: boolean) => Promise<void>;
   toggleRecordingWatched: (recordingId: string) => Promise<void>;
@@ -917,10 +921,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   );
 
   const bulkSetCourseAssignmentsHidden = useCallback(
-    async (courseId: number, hide: boolean): Promise<void> => {
+    async (
+      courseId: number,
+      hide: boolean,
+      options?: { exactCourseOnly?: boolean }
+    ): Promise<void> => {
       const current = settingsRef.current;
-      const grouped = groupEnrolledCourses(enrolledCoursesRef.current);
-      const memberIds = getUnifiedMemberIds(courseId, grouped);
+      const memberIds = options?.exactCourseOnly
+        ? new Set([courseId])
+        : getUnifiedMemberIds(courseId, groupEnrolledCourses(enrolledCoursesRef.current));
       const courseAssigns = (syncResultRef.current.assignments || []).filter(
         (a) => memberIds.has(a.courseId) || (a.sourceCourseId !== undefined && memberIds.has(a.sourceCourseId))
       );
@@ -971,7 +980,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const synced = await triggerSync({ manual: false });
       if (hideLabAssignmentsForCourseIds && hideLabAssignmentsForCourseIds.length > 0 && synced) {
         for (const cid of hideLabAssignmentsForCourseIds) {
-          await bulkSetCourseAssignmentsHidden(cid, true);
+          await bulkSetCourseAssignmentsHidden(cid, true, { exactCourseOnly: true });
         }
       }
     },
@@ -1058,11 +1067,20 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         (x) =>
           matchesActivityIdentifier(uid, x) ||
           x.uid === uid ||
-          getActivityUid(x) === String(uid) ||
-          String(x.id) === String(uid)
+          getActivityUid(x) === String(uid)
       );
 
-      const fallbackAssign = { id: Number(String(uid).split(':').pop()) || 0, uid: String(uid) };
+      const prefixedMatch = String(uid).trim().match(/^(assign|quiz):(\d+)$/);
+      const fallbackAssign = prefixedMatch
+        ? {
+            id: Number(prefixedMatch[2]),
+            activityType: prefixedMatch[1] as 'assign' | 'quiz',
+            uid: `${prefixedMatch[1]}:${prefixedMatch[2]}`,
+          }
+        : {
+            id: Number(String(uid).split(':').pop()) || 0,
+            uid: String(uid),
+          };
       const targetKey = assign ? getActivityUid(assign) : String(uid);
       const unhiddenKey = `unhidden:${targetKey}`;
       const isCurrentlyHidden = isActivityHidden(assign || fallbackAssign, current.hiddenAssignments);

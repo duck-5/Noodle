@@ -40,6 +40,8 @@ import {
   ClassifyRecordingOptions,
   fetchCourseStaffFromParticipantsPage,
   filterAndDeduplicateRecordings,
+  filterPanoptoRecordingsByStartDate,
+  normalizePanoptoSyncFromDate,
   ensurePanoptoAuthenticated,
   ensureMoodleWebSessionWithCreds,
   resolvePanoptoViaLti,
@@ -101,22 +103,22 @@ export function isCourseModuleLocked(
 ): boolean {
   if (module.uservisible === false) return true;
   if (module.visible === 0 && module.uservisible !== true) return true;
-  if (formatState?.lockedCmids?.has(Number(module.id))) {
+  if (section?.uservisible === false) return true;
+  if (module.uservisible !== true && formatState?.lockedCmids?.has(Number(module.id))) {
     return true;
   }
-  const hasExplicitUnlockedAccess = module.uservisible === true && Boolean(module.url);
-  if (!hasExplicitUnlockedAccess) {
+  if (module.uservisible !== true) {
     if (typeof module.availabilityinfo === 'string' && module.availabilityinfo.trim().length > 0) {
       return true;
     }
-    if (section) {
-      if (section.uservisible === false) return true;
-      if (typeof section.availabilityinfo === 'string' && section.availabilityinfo.trim().length > 0) {
-        return true;
-      }
+    if (
+      section &&
+      section.uservisible !== true &&
+      typeof section.availabilityinfo === 'string' &&
+      section.availabilityinfo.trim().length > 0
+    ) {
+      return true;
     }
-  } else if (section?.uservisible === false) {
-    return true;
   }
   return false;
 }
@@ -125,6 +127,8 @@ export interface RunSyncOptions {
   /** @deprecated Legacy Web Scraping fallback option (removed from extension Settings UI; pure REST/AJAX is standard). */
   enableScraping?: boolean;
   enablePanopto?: boolean;
+  /** Optional fixed `YYYY-MM-DD` start date cutoff; recordings published earlier are excluded from sync. */
+  panoptoSyncFromDate?: string | null;
   coursesPanoptoMap?: Record<number, string>;
   coursesPanoptoStaff?: Record<number, CoursePanoptoStaffEntry[]>;
   /** Previously cached Moodle course staff (skipped from re-fetching when present, including cached empty arrays). */
@@ -155,6 +159,7 @@ export async function runSync(
 ): Promise<SyncResult> {
   const enableScraping = options?.enableScraping ?? false;
   const enablePanopto = options?.enablePanopto ?? false;
+  const panoptoSyncFromDate = normalizePanoptoSyncFromDate(options?.panoptoSyncFromDate);
   const coursesPanoptoMap = options?.coursesPanoptoMap || {};
   const coursesPanoptoStaff = options?.coursesPanoptoStaff || {};
   const requestOpts: PanoptoRequestOptions = {
@@ -532,7 +537,7 @@ export async function runSync(
     let isLocked =
       assign.uservisible === false ||
       (assign.visible === 0 && assign.uservisible !== true) ||
-      Boolean(assign.availabilityinfo && String(assign.availabilityinfo).trim().length > 0) ||
+      (assign.uservisible !== true && Boolean(assign.availabilityinfo && String(assign.availabilityinfo).trim().length > 0)) ||
       (Boolean(assign.cmid) && lockedCmids.has(Number(assign.cmid))) ||
       lockedActivityUids.has(uid);
 
@@ -705,7 +710,7 @@ export async function runSync(
     let isLocked =
       quiz.uservisible === false ||
       (quiz.visible === 0 && quiz.uservisible !== true) ||
-      Boolean(quiz.availabilityinfo && String(quiz.availabilityinfo).trim().length > 0) ||
+      (quiz.uservisible !== true && Boolean(quiz.availabilityinfo && String(quiz.availabilityinfo).trim().length > 0)) ||
       (Boolean(quiz.coursemodule) && lockedCmids.has(Number(quiz.coursemodule))) ||
       lockedActivityUids.has(uid);
 
@@ -1064,12 +1069,14 @@ export async function runSync(
               module.dates?.find(
                 (d) => d.dataid === 'timeclose' || d.dataid === 'duedate' || /close|due|מסתיים|נסגר/i.test(d.label || '')
               )?.timestamp || 0;
-            const existingQuiz = rawQuizzes.find(
-              (q) =>
-                (module.instance && q.id === module.instance) ||
-                (q.coursemodule && q.coursemodule === module.id) ||
-                (q.course === courseId && q.name === name)
-            );
+            const existingQuiz = rawQuizzes.find((q) => {
+              if (module.instance && q.id && q.id === module.instance) return true;
+              if (q.coursemodule && q.coursemodule === module.id) return true;
+              if (!q.coursemodule && (!module.instance || !q.id)) {
+                return q.course === courseId && q.name === name;
+              }
+              return false;
+            });
             if (existingQuiz) {
               if (!existingQuiz.coursemodule) {
                 existingQuiz.coursemodule = module.id;
@@ -1093,7 +1100,7 @@ export async function runSync(
                 attempts: 0,
                 visible: module.visible,
                 uservisible: moduleLocked ? false : module.uservisible,
-                availabilityinfo: module.availabilityinfo,
+                availabilityinfo: moduleLocked ? module.availabilityinfo : undefined,
                 completion: module.completion,
                 completiondata: module.completiondata,
               };
@@ -1131,12 +1138,14 @@ export async function runSync(
               module.dates?.find(
                 (d) => d.dataid === 'allowsubmissionsfromdate' || /open|נפתח/i.test(d.label || '')
               )?.timestamp || 0;
-            const existingAssign = rawAssignments.find(
-              (a) =>
-                (module.instance && a.id === module.instance) ||
-                (a.cmid && a.cmid === module.id) ||
-                (a.course === courseId && a.name === name)
-            );
+            const existingAssign = rawAssignments.find((a) => {
+              if (module.instance && a.id && a.id === module.instance) return true;
+              if (a.cmid && a.cmid === module.id) return true;
+              if (!a.cmid && (!module.instance || !a.id)) {
+                return a.course === courseId && a.name === name;
+              }
+              return false;
+            });
             if (existingAssign) {
               if (!existingAssign.cmid) {
                 existingAssign.cmid = module.id;
@@ -1162,7 +1171,7 @@ export async function runSync(
                 allowsubmissionsfromdate: modOpenTs,
                 visible: module.visible,
                 uservisible: moduleLocked ? false : module.uservisible,
-                availabilityinfo: module.availabilityinfo,
+                availabilityinfo: moduleLocked ? module.availabilityinfo : undefined,
                 dates: module.dates,
               };
               const uid = `assign:${newAssign.id}`;
@@ -1705,9 +1714,9 @@ export async function runSync(
             cachedCourseSesskey = fetchSesskeyFromJar(panoptoJar, normalizedCourseBaseUrl, requestOpts);
             formatSesskeyCache.set(normalizedCourseBaseUrl, cachedCourseSesskey);
           }
+          const resolvedCachedSesskey = cachedCourseSesskey ? await cachedCourseSesskey : null;
           const courseBlockSesskey =
-            (cachedCourseSesskey ? (await cachedCourseSesskey) ?? undefined : undefined) ??
-            (isSameAsRoot ? activeBlockSesskey : undefined);
+            resolvedCachedSesskey || (isSameAsRoot ? activeBlockSesskey : undefined);
           const wsBlockLinks = await discoverPanoptoFromMoodleBlocks(
             token,
             courseId,
@@ -1930,16 +1939,20 @@ export async function runSync(
           ? buildPanoptoFolderUrl(resolvedFolderId, PANOPTO_BASE_URL)
           : undefined;
 
-        const finalCourseRecordings = filterAndDeduplicateRecordings(rawCombined, classificationOptions).map(rec => ({
+        const allDedupedRecordings = filterAndDeduplicateRecordings(rawCombined, classificationOptions).map(rec => ({
           ...rec,
           folderId: resolvedFolderId || rec.folderId,
           folderUrl: resolvedFolderUrl || rec.folderUrl,
           sectionName: rec.type === 'Recitation' ? 'Recitations' : 'Lectures',
         }));
 
+        const finalCourseRecordings = panoptoSyncFromDate
+          ? filterPanoptoRecordingsByStartDate(allDedupedRecordings, panoptoSyncFromDate)
+          : allDedupedRecordings;
+
         if (finalCourseRecordings.length > 0) {
           recordings.push(...finalCourseRecordings);
-        } else if (manualOverride && resolvedFolderId) {
+        } else if (manualOverride && resolvedFolderId && allDedupedRecordings.length === 0) {
           errors.push({
             context: `Panopto (${courseName})`,
             message: `No recordings returned for folder ${resolvedFolderId}. Ensure you are signed into tau.cloud.panopto.eu in your browser or check the folder permissions.`,
@@ -1990,19 +2003,33 @@ export async function runSync(
     return regex.test(full);
   };
 
+  const extractNumericTokens = (title: string): string[] => title.match(/\d+/g) || [];
+  const sameNumericTokens = (a: string, b: string): boolean => {
+    const numsA = extractNumericTokens(a);
+    const numsB = extractNumericTokens(b);
+    if (numsA.length !== numsB.length) return false;
+    return numsA.every((n, i) => n === numsB[i]);
+  };
+
   for (const assign of assignments) {
     if (LATE_BOX_REGEX.test(assign.name)) {
       assign.isLateSubmissionBox = true;
       const normalizedLate = normalizeTitle(assign.name);
       if (!normalizedLate || normalizedLate.length < 2) continue;
+      const lateNums = extractNumericTokens(normalizedLate);
 
       const regularAssign = assignments.find((other) => {
         const assignUid = assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
         const otherUid = other.uid || `${other.activityType || 'assign'}:${other.id}`;
         if (other.courseId !== assign.courseId || otherUid === assignUid) return false;
+        if ((other.activityType || 'assign') !== (assign.activityType || 'assign')) return false;
         if (LATE_BOX_REGEX.test(other.name)) return false;
         const normalizedOther = normalizeTitle(other.name);
         if (!normalizedOther || normalizedOther.length < 2) return false;
+        if (!sameNumericTokens(normalizedLate, normalizedOther)) return false;
+        if (lateNums.length === 0) {
+          return normalizedLate === normalizedOther;
+        }
         return (
           normalizedLate === normalizedOther ||
           isWordBoundaryMatch(normalizedLate, normalizedOther) ||

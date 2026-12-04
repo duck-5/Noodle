@@ -286,10 +286,14 @@ export function ManageCoursesModal({ visible, onClose }: ManageCoursesModalProps
     setErrorMsg(null);
     try {
       await saveCoursesConfiguration(draftTrackedIds, draftNicknames, draftColors);
-      for (const labCourseId of labHideQueue) {
-        await bulkSetCourseAssignmentsHidden(labCourseId, true);
+      if (labHideQueue.length > 0) {
+        await triggerSync().catch(() => null);
+        for (const labCourseId of labHideQueue) {
+          await bulkSetCourseAssignmentsHidden(labCourseId, true, { exactCourseOnly: true });
+        }
+      } else {
+        triggerSync().catch(() => {});
       }
-      triggerSync().catch(() => {});
       onClose();
     } catch (err: any) {
       setErrorMsg(

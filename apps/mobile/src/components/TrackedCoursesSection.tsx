@@ -111,7 +111,7 @@ export function buildTrackedUnifiedCourses(
     if (!hasTrackedMember) continue;
 
     const trackedSubs = u.subCourses.filter((s) => trackedSet.has(s.courseId));
-    const effectiveSubs = trackedSubs.length > 0 ? trackedSubs : u.subCourses;
+    const effectiveSubs = trackedSet.has(u.id) || trackedSubs.length === 0 ? u.subCourses : trackedSubs;
     for (const s of effectiveSubs) {
       coveredIds.add(s.courseId);
     }

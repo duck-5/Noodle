@@ -7277,3 +7277,138 @@ body.theme-coffee .semester-progress-item.is-total {
 body.theme-coffee .semester-progress-track {
   background: rgba(255, 255, 255, 0.1);
 }
+
+/* Panopto Sync Start Date Selector (Onboarding & Settings) */
+.panopto-onboarding-date-card,
+.panopto-sync-from-setting {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.panopto-onboarding-date-card {
+  width: 100%;
+  margin-top: 1.25rem;
+  padding: 0.9rem 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  text-align: start;
+}
+
+.panopto-onboarding-date-header {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.92rem;
+  color: var(--text-primary);
+}
+
+.panopto-onboarding-date-desc {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.panopto-date-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.panopto-preset-btn {
+  padding: 0.34rem 0.72rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.panopto-preset-btn:hover {
+  border-color: var(--primary);
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.panopto-preset-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.panopto-custom-date-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.15rem;
+}
+
+.panopto-date-input {
+  padding: 0.3rem 0.6rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.panopto-date-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.panopto-date-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  margin-top: 0.35rem;
+}
+
+body.theme-noodle .panopto-onboarding-date-card,
+body.theme-noodle .panopto-sync-from-setting {
+  background: rgba(194, 112, 68, 0.05);
+  border-color: rgba(194, 112, 68, 0.22);
+}
+
+body.theme-noodle .panopto-preset-btn {
+  background: rgba(255, 255, 255, 0.75);
+  border-color: rgba(194, 112, 68, 0.24);
+  color: var(--text-secondary);
+}
+
+body.theme-noodle .panopto-preset-btn:hover {
+  background: rgba(194, 112, 68, 0.12);
+  color: var(--text-primary);
+}
+
+body.theme-noodle .panopto-preset-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+body.theme-noodle .panopto-date-input {
+  background: #ffffff;
+  border-color: rgba(194, 112, 68, 0.3);
+  color: var(--text-primary);
+}
+
+body.theme-coffee .panopto-onboarding-date-card,
+body.theme-coffee .panopto-sync-from-setting {
+  background: rgba(217, 160, 102, 0.05);
+  border-color: rgba(217, 160, 102, 0.2);
+}
+
+body.theme-coffee .panopto-date-input {
+  background: rgba(25, 19, 15, 0.65);
+  border-color: rgba(217, 160, 102, 0.28);
+}

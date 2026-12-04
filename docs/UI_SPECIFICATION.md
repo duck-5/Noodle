@@ -135,7 +135,7 @@ The top of the dashboard features a focused action strip designed for rapid orie
 A dedicated full-page assignment feed providing comprehensive management of all academic tasks:
 * **Filter Bar**:
   - **Full Text Search**: Immediate debounced filter by assignment or course name.
-  - **Filter Checkboxes**: Real-time filters for Pending ("לביצוע"), Past ("עברו"), Completed ("הושלמו"), and Hidden ("מוסתרים").
+  - **Filter Checkboxes**: Real-time filters for Pending ("לביצוע", keeping unsubmitted assignments within an active `cutoffDate` grace period visible alongside upcoming tasks), Past ("עברו"), Completed ("הושלמו"), and Hidden ("מוסתרים").
   - **Calendar View Toggle Button (`📅 תצוגת לוח שנה` / `📅 Calendar View`)**: Toggles an interactive split-pane monthly calendar alongside the assignments list.
 * **Split-Pane Calendar View (`.assignments-workspace.calendar-open`)**:
   - Shrinking the width of the feed (`grid-template-columns: minmax(340px, 1.05fr) minmax(420px, 0.95fr)`), a sticky interactive calendar pane (`ScheduleCalendarPane`) appears on the side.

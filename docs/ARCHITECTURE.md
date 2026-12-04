@@ -331,8 +331,9 @@ Moodle courses in TAU utilize advanced course formats (`multitopic` and `onetopi
 * **Availability & Restrictions**: Extracts `timelimit` (duration restriction in seconds), `timeopen`, `timeclose`, and allowed attempt counts.
 * **Two-Way Completion Sync**: When an activity specifies manual completion tracking (`completion === 1`), clicking "Mark as done" directly dispatches `core_completion_update_activity_completion_status_manually` to the Moodle server.
 
-### 4. Heuristics: Late-Submission Box Auto-Suppression & Bonus Heuristic
-* **Late-Submission Box Pairing**: TAU professors routinely maintain a second submission box labeled `הגשה באיחור` or `תיבת הגשה באיחור`. Noodle's sync engine pairs late boxes with their base assignments; if the student has already submitted the regular assignment, the late box is automatically suppressed (`isHidden: true`) to keep the dashboard uncluttered.
+### 4. Heuristics: Late-Submission Box Auto-Suppression, Visibility Safety & Bonus Heuristic
+* **Late-Submission Box Pairing**: TAU professors routinely maintain a second submission box labeled `הגשה באיחור` or `תיבת הגשה באיחור`. Noodle's sync engine pairs late boxes with their base assignments of the same `activityType` and matching numeric tokens (requiring exact normalized equality when no numbers are present so generic titles like `"תרגיל"` cannot suppress `"תרגיל 2 - הגשה באיחור"`); if the student has already submitted the matching regular assignment, the late box is automatically suppressed (`isHidden: true`) to keep the dashboard uncluttered.
+* **Module Visibility Precedence**: Modules explicitly marked `uservisible === true` by Moodle are never auto-locked by informational `availabilityinfo` strings, `accessvisible: false`, or same-named locked sibling modules with distinct `cmid`/`instance` IDs.
 * **Bonus Identification**: Grade items and assignments with `grademax <= 5` or carrying the keyword `בונוס` / `bonus` are automatically flagged with `isBonus: true`.
 
 ---

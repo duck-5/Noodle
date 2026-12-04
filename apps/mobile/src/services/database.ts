@@ -1092,6 +1092,11 @@ export function saveSyncResultToDatabase(
     const hasPanoptoError = errorsList.some((e) =>
       /panopto/i.test(`${e?.context || ''} ${e?.message || ''}`)
     );
+    const hasAssignmentFetchError = errorsList.some((e) =>
+      /processing assignments|processing quizzes|mod_assign_get_assignments|mod_quiz_get_quizzes/i.test(
+        `${e?.context || ''} ${e?.message || ''}`
+      )
+    );
 
     const failedContentCourseIds = new Set<number>();
     for (const err of errorsList) {
@@ -1191,7 +1196,10 @@ export function saveSyncResultToDatabase(
           if (Array.isArray(result.courses)) {
             memTables.courses = memTables.courses.filter((c) => c.id !== cid);
           }
-          if (Array.isArray(result.assignments)) {
+          if (
+            Array.isArray(result.assignments) &&
+            (!hasAssignmentFetchError || result.assignments.some((a) => a.courseId === cid))
+          ) {
             memTables.assignments = memTables.assignments.filter((a) => a.course_moodle_id !== cid);
           }
           if (Array.isArray(result.files) && !contentFailed) {
@@ -1486,7 +1494,10 @@ export function saveSyncResultToDatabase(
           if (Array.isArray(result.courses)) {
             db.runSync('DELETE FROM courses WHERE id = ?', [cid]);
           }
-          if (Array.isArray(result.assignments)) {
+          if (
+            Array.isArray(result.assignments) &&
+            (!hasAssignmentFetchError || result.assignments.some((a) => a.courseId === cid))
+          ) {
             db.runSync('DELETE FROM assignments WHERE course_moodle_id = ?', [cid]);
           }
           if (Array.isArray(result.files) && !contentFailed) {

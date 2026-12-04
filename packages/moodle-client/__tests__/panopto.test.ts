@@ -27,6 +27,10 @@ import {
   fetchCourseStaffFromParticipantsPage,
   discoverPanoptoFromMoodleBlocks,
   ensurePanoptoAuthenticated,
+  normalizePanoptoSyncFromDate,
+  computePanoptoDateDaysAgo,
+  isPanoptoRecordingOnOrAfterDate,
+  filterPanoptoRecordingsByStartDate,
 } from '../src/panoptoScraper.js';
 import { CookieJar } from '../src/zoomScraper.js';
 import { RestMoodleStrategy } from '../src/strategies/restStrategy.js';
@@ -2145,6 +2149,161 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       expect(authCalls).toEqual([false, true]);
       expect(syncRes.discoveredPanoptoFolders).toBeUndefined();
       expect(syncRes.errors.filter((e) => e.context === 'Panopto Authentication')).toHaveLength(1);
+    });
+  });
+
+  describe('TC-PAN-09: Panopto Sync Start Date Cutoff Filtering', () => {
+    it('normalizes valid YYYY-MM-DD and reject invalid dates', () => {
+      expect(normalizePanoptoSyncFromDate('2026-11-24')).toBe('2026-11-24');
+      expect(normalizePanoptoSyncFromDate(' 2026-11-01 ')).toBe('2026-11-01');
+      expect(normalizePanoptoSyncFromDate('')).toBeNull();
+      expect(normalizePanoptoSyncFromDate(null)).toBeNull();
+      expect(normalizePanoptoSyncFromDate(undefined)).toBeNull();
+      expect(normalizePanoptoSyncFromDate('2026-02-30')).toBeNull();
+      expect(normalizePanoptoSyncFromDate('not-a-date')).toBeNull();
+    });
+
+    it('computes local YYYY-MM-DD N days ago across month/year boundaries', () => {
+      const ref = new Date(2026, 11, 1); // Dec 1, 2026
+      expect(computePanoptoDateDaysAgo(0, ref)).toBe('2026-12-01');
+      expect(computePanoptoDateDaysAgo(7, ref)).toBe('2026-11-24');
+      expect(computePanoptoDateDaysAgo(30, ref)).toBe('2026-11-01');
+      const janRef = new Date(2026, 0, 3); // Jan 3, 2026
+      expect(computePanoptoDateDaysAgo(7, janRef)).toBe('2025-12-27');
+    });
+
+    it('filters recordings strictly before the start date while keeping boundary, newer, and undated recordings', () => {
+      const recs: PanoptoRecording[] = [
+        {
+          id: 'old-1',
+          title: 'Lecture 1',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=11111111-1111-1111-1111-111111111111',
+          publishedDate: '2026-11-05',
+          type: 'Lecture',
+          courseId: 101,
+          courseName: 'Course A',
+        },
+        {
+          id: 'boundary-2',
+          title: 'Lecture 4',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=22222222-2222-2222-2222-222222222222',
+          publishedDate: '2026-11-24',
+          type: 'Lecture',
+          courseId: 101,
+          courseName: 'Course A',
+        },
+        {
+          id: 'recent-3',
+          title: 'Lecture 5',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=33333333-3333-3333-3333-333333333333',
+          publishedDate: '2026-11-30',
+          type: 'Lecture',
+          courseId: 101,
+          courseName: 'Course A',
+        },
+        {
+          id: 'undated-4',
+          title: 'Special Review',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=44444444-4444-4444-4444-444444444444',
+          publishedDate: '',
+          type: 'Lecture',
+          courseId: 101,
+          courseName: 'Course A',
+        },
+      ];
+
+      expect(isPanoptoRecordingOnOrAfterDate(recs[0], '2026-11-24')).toBe(false);
+      expect(isPanoptoRecordingOnOrAfterDate(recs[1], '2026-11-24')).toBe(true);
+      expect(isPanoptoRecordingOnOrAfterDate(recs[2], '2026-11-24')).toBe(true);
+      expect(isPanoptoRecordingOnOrAfterDate(recs[3], '2026-11-24')).toBe(true);
+
+      const filtered = filterPanoptoRecordingsByStartDate(recs, '2026-11-24');
+      expect(filtered.map((r) => r.id)).toEqual(['boundary-2', 'recent-3', 'undated-4']);
+
+      // Null/empty cutoff preserves all recordings
+      expect(filterPanoptoRecordingsByStartDate(recs, null)).toHaveLength(4);
+    });
+
+    it('applies panoptoSyncFromDate in runSync without emitting a false error when a manual folder only has older recordings', async () => {
+      const folderUuid = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+      const customFetch = jest.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('wsfunction=core_webservice_get_site_info')) {
+          return new Response(JSON.stringify({ userid: 42 }), { status: 200 });
+        }
+        if (url.includes('wsfunction=core_enrol_get_users_courses')) {
+          return new Response(
+            JSON.stringify([
+              { id: 101, shortname: '0368111801-2026-1', fullname: 'Algorithms' },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.includes('wsfunction=mod_assign_get_assignments')) {
+          return new Response(JSON.stringify({ courses: [] }), { status: 200 });
+        }
+        if (url.includes('wsfunction=mod_quiz_get_quizzes_by_courses')) {
+          return new Response(JSON.stringify({ quizzes: [] }), { status: 200 });
+        }
+        if (url.includes('wsfunction=core_course_get_contents')) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.includes('wsfunction=gradereport_user_get_grade_items')) {
+          return new Response(JSON.stringify({ usergrades: [] }), { status: 200 });
+        }
+        if (url.includes('wsfunction=core_enrol_get_enrolled_users')) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.includes('Data.svc/GetSessions')) {
+          return new Response(
+            JSON.stringify({
+              d: {
+                Results: [
+                  {
+                    DeliveryID: '11111111-1111-1111-1111-111111111111',
+                    SessionName: 'Lecture 1 - Old',
+                    StartTime: '/Date(1793491200000)/', // 2026-11-01
+                    Duration: 3600,
+                  },
+                  {
+                    DeliveryID: '22222222-2222-2222-2222-222222222222',
+                    SessionName: 'Lecture 2 - Also Old',
+                    StartTime: '/Date(1794700800000)/', // 2026-11-15
+                    Duration: 3600,
+                  },
+                ],
+                Subfolders: [],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      });
+
+      const syncRes = await runSync(
+        'TEST_TOKEN',
+        [101],
+        () => {},
+        'https://moodle.tau.ac.il',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          enablePanopto: true,
+          panoptoSyncFromDate: '2026-11-24',
+          coursesPanoptoMap: { 101: folderUuid },
+          cachedCourseStaff: { 101: [] },
+          useNativeCookies: true,
+          fetch: customFetch as any,
+          onEnsurePanoptoAuth: async () => true,
+        }
+      );
+
+      expect(syncRes.recordings || []).toEqual([]);
+      // Must NOT report a false "No recordings returned for folder" error just because older recordings were filtered out
+      expect(syncRes.errors.filter((e) => e.context.includes('Panopto'))).toHaveLength(0);
     });
   });
 });

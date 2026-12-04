@@ -1,4 +1,9 @@
 import { Assignment } from './types.js';
+import {
+  getActivityUid,
+  isActivityCompleted,
+  isActivityHidden,
+} from './activityState.js';
 
 /**
  * Resolves the Google Tasks list by name, creating it if it doesn't exist.
@@ -156,63 +161,29 @@ export async function syncAssignmentsToGoogleTasks(
     return null;
   };
 
-  const hiddenIds = new Set<number | string>(
-    Array.isArray(options?.hiddenAssignmentIds)
-      ? options.hiddenAssignmentIds
-      : options?.hiddenAssignmentIds instanceof Set
-        ? Array.from(options.hiddenAssignmentIds)
-        : []
-  );
+  const hiddenIds = Array.isArray(options?.hiddenAssignmentIds)
+    ? options.hiddenAssignmentIds
+    : options?.hiddenAssignmentIds instanceof Set
+      ? Array.from(options.hiddenAssignmentIds)
+      : [];
 
-  const completedIds = new Set<number | string>(
-    Array.isArray(options?.completedAssignmentIds)
-      ? options.completedAssignmentIds
-      : options?.completedAssignmentIds instanceof Set
-        ? Array.from(options.completedAssignmentIds)
-        : []
-  );
+  const completedIds = Array.isArray(options?.completedAssignmentIds)
+    ? options.completedAssignmentIds
+    : options?.completedAssignmentIds instanceof Set
+      ? Array.from(options.completedAssignmentIds)
+      : [];
 
-  const uncompletedIds = new Set<number | string>(
-    Array.isArray(options?.uncompletedAssignmentIds)
-      ? options.uncompletedAssignmentIds
-      : options?.uncompletedAssignmentIds instanceof Set
-        ? Array.from(options.uncompletedAssignmentIds)
-        : []
-  );
+  const uncompletedIds = Array.isArray(options?.uncompletedAssignmentIds)
+    ? options.uncompletedAssignmentIds
+    : options?.uncompletedAssignmentIds instanceof Set
+      ? Array.from(options.uncompletedAssignmentIds)
+      : [];
 
-  const getActivityUid = (assign: Assignment): string => {
-    return assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
-  };
+  const isAssignmentDone = (assign: Assignment): boolean =>
+    isActivityCompleted(assign, completedIds, uncompletedIds);
 
-  const setMatchesActivity = (set: Set<number | string>, assign: Assignment): boolean => {
-    const uid = getActivityUid(assign);
-    if (set.has(uid)) return true;
-    // Support legacy numeric IDs stored in settings
-    if (set.has(assign.id) || set.has(String(assign.id))) return true;
-    return false;
-  };
-
-  // Helper to check if an assignment/quiz is considered completed / marked as done
-  const isAssignmentDone = (assign: Assignment): boolean => {
-    if (setMatchesActivity(uncompletedIds, assign)) return false;
-    if (
-      setMatchesActivity(completedIds, assign) ||
-      assign.isCompleted === true ||
-      assign.hasFinishedAttempt === true ||
-      assign.isManualCompletionDone === true ||
-      (assign.grade !== null && assign.grade !== undefined)
-    ) {
-      return true;
-    }
-    return assign.status === 'Submitted';
-  };
-
-  // Helper to check if an assignment is hidden
-  const isAssignmentHidden = (assign: Assignment): boolean => {
-    const uid = getActivityUid(assign);
-    if (hiddenIds.has(`unhidden:${uid}`)) return false;
-    return setMatchesActivity(hiddenIds, assign) || assign.isHidden === true;
-  };
+  const isAssignmentHidden = (assign: Assignment): boolean =>
+    isActivityHidden(assign, hiddenIds);
 
   const deletedTaskIds = new Set<string>();
   const CONCURRENCY_LIMIT = 5;
@@ -224,18 +195,24 @@ export async function syncAssignmentsToGoogleTasks(
     }
   }
 
-  // Deduplicate activities across courses/portals (e.g. multi-portal courses) prioritizing completed/submitted/graded or visible versions
+  // Deduplicate activities across different sub-courses/portals prioritizing completed/submitted/graded or visible versions.
+  // Never drop two distinct activity UIDs belonging to the same courseId.
   const deduplicatedAssignments: Assignment[] = [];
-  const seenAssignMap = new Map<string, Assignment>();
+  const seenByUid = new Map<string, Assignment>();
+  const seenByTitle = new Map<string, Assignment>();
 
   for (const assign of assignments) {
     const uid = getActivityUid(assign);
     const titleKey = `${(assign.courseName || '').trim().toLowerCase()}::${(assign.name || '').trim().toLowerCase()}::${assign.deadline || ''}`;
-    const existing = seenAssignMap.get(uid) || seenAssignMap.get(titleKey);
+    const existingByUid = seenByUid.get(uid);
+    const existingByTitle = seenByTitle.get(titleKey);
+    const existing = existingByUid || (existingByTitle && existingByTitle.courseId !== assign.courseId ? existingByTitle : undefined);
 
     if (!existing) {
-      seenAssignMap.set(uid, assign);
-      seenAssignMap.set(titleKey, assign);
+      seenByUid.set(uid, assign);
+      if (!seenByTitle.has(titleKey)) {
+        seenByTitle.set(titleKey, assign);
+      }
       deduplicatedAssignments.push(assign);
     } else {
       const isCurrentDone = isAssignmentDone(assign);
@@ -247,8 +224,8 @@ export async function syncAssignmentsToGoogleTasks(
         if (idx !== -1) {
           deduplicatedAssignments[idx] = assign;
         }
-        seenAssignMap.set(uid, assign);
-        seenAssignMap.set(titleKey, assign);
+        seenByUid.set(uid, assign);
+        seenByTitle.set(titleKey, assign);
       }
     }
   }

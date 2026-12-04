@@ -1497,6 +1497,74 @@ export function parsePanoptoDate(rawDate: unknown): string {
 }
 
 /**
+ * Validates and normalizes a Panopto sync start date cutoff into canonical `YYYY-MM-DD` form.
+ * Returns `null` when empty, unset, or invalid (meaning no date cutoff — sync all recordings).
+ */
+export function normalizePanoptoSyncFromDate(value?: string | null): string | null {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      check.getUTCFullYear() === year &&
+      check.getUTCMonth() === month - 1 &&
+      check.getUTCDate() === day
+    ) {
+      return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    }
+    return null;
+  }
+
+  const parsed = parsePanoptoDate(trimmed);
+  return parsed || null;
+}
+
+/**
+ * Returns a local calendar `YYYY-MM-DD` date string representing `days` days before `now`.
+ */
+export function computePanoptoDateDaysAgo(days: number, now: Date = new Date()): string {
+  const safeDays = Number.isFinite(days) ? Math.max(0, Math.floor(days)) : 0;
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() - safeDays);
+  const year = target.getFullYear();
+  const month = String(target.getMonth() + 1).padStart(2, '0');
+  const day = String(target.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Returns true if a Panopto recording's `publishedDate` is on or after `fromDate` (`YYYY-MM-DD`).
+ * Recordings with no parseable `publishedDate` are preserved so undated uploads are not silently lost.
+ */
+export function isPanoptoRecordingOnOrAfterDate(
+  recording: Pick<PanoptoRecording, 'publishedDate'>,
+  fromDate?: string | null
+): boolean {
+  const cutoff = normalizePanoptoSyncFromDate(fromDate);
+  if (!cutoff) return true;
+  const recDate = parsePanoptoDate(recording.publishedDate);
+  if (!recDate) return true;
+  return recDate >= cutoff;
+}
+
+/**
+ * Filters a list of Panopto recordings to keep only recordings published on or after `fromDate` (`YYYY-MM-DD`).
+ */
+export function filterPanoptoRecordingsByStartDate(
+  recordings: PanoptoRecording[],
+  fromDate?: string | null
+): PanoptoRecording[] {
+  const cutoff = normalizePanoptoSyncFromDate(fromDate);
+  if (!cutoff) return recordings;
+  return recordings.filter((rec) => isPanoptoRecordingOnOrAfterDate(rec, cutoff));
+}
+
+/**
  * Filters out garbage recordings and deduplicates recitation series groups.
  * When multiple recordings exist for the same recitation (e.g. "תרגול 3 חלק 1", "תרגול 3 חלק 2"
  * across different dates or semesters), keeps all parts belonging to the most recent `publishedDate`.

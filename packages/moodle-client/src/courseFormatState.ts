@@ -188,7 +188,7 @@ export async function fetchCourseFormatState(options: {
         if (
           cm.uservisible === false ||
           (cm.visible === false && cm.uservisible !== true) ||
-          (typeof cm.accessvisible === 'boolean' && cm.accessvisible === false)
+          (typeof cm.accessvisible === 'boolean' && cm.accessvisible === false && cm.uservisible !== true)
         ) {
           lockedCmids.add(cmid);
         }

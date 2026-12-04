@@ -223,6 +223,7 @@ export async function triggerForegroundSync(
     const sesskey = await getStoredSesskey();
     const options: RunSyncOptions & { useNativeCookies?: boolean } = {
       enablePanopto: settings.panoptoEnabled,
+      panoptoSyncFromDate: settings.panoptoSyncFromDate,
       coursesPanoptoMap: settings.coursesPanoptoMap,
       coursesPanoptoStaff: settings.coursesPanoptoStaff,
       cachedCourseStaff,

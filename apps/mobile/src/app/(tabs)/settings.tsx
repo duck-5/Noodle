@@ -993,16 +993,6 @@ export default function SettingsScreen() {
                 {t('panopto_settings_title')}
               </Text>
             </View>
-            <View
-              style={[
-                styles.betaBadge,
-                { backgroundColor: `${theme.primary}1e`, borderColor: `${theme.primary}44` },
-              ]}
-            >
-              <Text style={[styles.betaBadgeText, { color: theme.primary }]}>
-                {t('panopto_beta_badge')}
-              </Text>
-            </View>
           </View>
 
           <View style={[styles.switchRow, { flexDirection: rowDir }]}>

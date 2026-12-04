@@ -4,6 +4,7 @@ import {
   SharedSettings,
   TrackedValue,
   CoursePanoptoStaffEntry,
+  normalizePanoptoSyncFromDate,
 } from '@tautracker/moodle-client';
 import { ThemeMode } from '@/constants/theme';
 import { SupportedLanguage } from './i18n';
@@ -33,6 +34,7 @@ export interface MobileAppSettings {
   syncWithoutDeadline: boolean;
   notificationsEnabled: boolean;
   panoptoEnabled: boolean;
+  panoptoSyncFromDate: string | null;
   showPanoptoFolderOverride: boolean;
   showEmptySections: boolean;
   semesterProgressMode: SemesterProgressMode;
@@ -63,7 +65,8 @@ export const DEFAULT_MOBILE_SETTINGS: MobileAppSettings = {
   googleTasksListName: 'University',
   syncWithoutDeadline: false,
   notificationsEnabled: true,
-  panoptoEnabled: false,
+  panoptoEnabled: true,
+  panoptoSyncFromDate: null,
   showPanoptoFolderOverride: false,
   showEmptySections: false,
   semesterProgressMode: 'total',
@@ -112,6 +115,7 @@ const SHARED_SETTINGS_KEYS: readonly (keyof MobileAppSettings)[] = [
   'syncWithoutDeadline',
   'notificationsEnabled',
   'panoptoEnabled',
+  'panoptoSyncFromDate',
   'showPanoptoFolderOverride',
   'showEmptySections',
   'semesterProgressMode',
@@ -372,6 +376,7 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
     syncWithoutDeadline: parseBoolPref(readPref('sync_without_deadline'), DEFAULT_MOBILE_SETTINGS.syncWithoutDeadline),
     notificationsEnabled: parseBoolPref(readPref('notifications_enabled'), DEFAULT_MOBILE_SETTINGS.notificationsEnabled),
     panoptoEnabled: parseBoolPref(readPref('panopto_enabled'), DEFAULT_MOBILE_SETTINGS.panoptoEnabled),
+    panoptoSyncFromDate: normalizePanoptoSyncFromDate(readPref('panopto_sync_from_date')),
     showPanoptoFolderOverride: parseBoolPref(
       readPref('show_panopto_folder_override'),
       DEFAULT_MOBILE_SETTINGS.showPanoptoFolderOverride
@@ -455,6 +460,11 @@ function writeSettingsToLocalStorage(
   if (patch.panoptoEnabled !== undefined) {
     setPreference('panopto_enabled', patch.panoptoEnabled ? 'true' : 'false');
     updatedKeys.push('panoptoEnabled');
+  }
+  if (patch.panoptoSyncFromDate !== undefined) {
+    const normalized = normalizePanoptoSyncFromDate(patch.panoptoSyncFromDate);
+    setPreference('panopto_sync_from_date', normalized ?? '');
+    updatedKeys.push('panoptoSyncFromDate');
   }
   if (patch.showPanoptoFolderOverride !== undefined) {
     setPreference('show_panopto_folder_override', patch.showPanoptoFolderOverride ? 'true' : 'false');
@@ -643,6 +653,11 @@ function unpackMergedSettings(merged: SharedSettings, newTimestamps: Record<stri
   if (merged.panoptoEnabled?.value !== undefined) {
     patch.panoptoEnabled = Boolean(merged.panoptoEnabled.value);
   }
+  if (merged.panoptoSyncFromDate !== undefined) {
+    patch.panoptoSyncFromDate = normalizePanoptoSyncFromDate(
+      typeof merged.panoptoSyncFromDate.value === 'string' ? merged.panoptoSyncFromDate.value : null
+    );
+  }
   if (merged.showPanoptoFolderOverride?.value !== undefined) {
     patch.showPanoptoFolderOverride = Boolean(merged.showPanoptoFolderOverride.value);
   }
@@ -704,6 +719,7 @@ const isJestEnv =
 let lastSettingsSyncTimestamp = 0;
 let lastHasRemoteTrackedResult = false;
 let inFlightSettingsSync: Promise<boolean> | null = null;
+let pendingFollowUpPush = false;
 let pendingDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDebouncePromise: Promise<boolean> | null = null;
 let pendingDebounceResolvers: ((val: boolean) => void)[] = [];
@@ -712,6 +728,7 @@ export function resetSettingsSyncThrottle(): void {
   lastSettingsSyncTimestamp = 0;
   lastHasRemoteTrackedResult = false;
   inFlightSettingsSync = null;
+  pendingFollowUpPush = false;
   if (pendingDebounceTimer !== null) {
     clearTimeout(pendingDebounceTimer);
     pendingDebounceTimer = null;
@@ -747,23 +764,31 @@ async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> 
 
       const merged = await syncManager.sync(localShared);
 
+      const latestTimestamps = readTimestamps();
       const newTimestamps: Record<string, number> = { ...timestamps };
+      const mergedForUnpack: SharedSettings = {};
       let hasRemoteTrackedCourses = false;
 
       for (const [key, tracked] of Object.entries(merged)) {
-        if (tracked) {
-          newTimestamps[key] = tracked.updatedAt;
-          if (
-            key === 'trackedCourseIds' &&
-            Array.isArray(tracked.value) &&
-            tracked.value.length > 0
-          ) {
-            hasRemoteTrackedCourses = true;
-          }
+        if (!tracked) continue;
+        // Never overwrite a key whose local timestamp advanced while sync was in flight
+        if ((latestTimestamps[key] || 0) > (timestamps[key] || 0)) {
+          newTimestamps[key] = latestTimestamps[key];
+          pendingFollowUpPush = true;
+          continue;
+        }
+        mergedForUnpack[key] = tracked;
+        newTimestamps[key] = tracked.updatedAt;
+        if (
+          key === 'trackedCourseIds' &&
+          Array.isArray(tracked.value) &&
+          tracked.value.length > 0
+        ) {
+          hasRemoteTrackedCourses = true;
         }
       }
 
-      unpackMergedSettings(merged, newTimestamps);
+      unpackMergedSettings(mergedForUnpack, newTimestamps);
       lastSettingsSyncTimestamp = Date.now();
       lastHasRemoteTrackedResult = hasRemoteTrackedCourses;
       return hasRemoteTrackedCourses;
@@ -772,6 +797,10 @@ async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> 
       return false;
     } finally {
       inFlightSettingsSync = null;
+      if (pendingFollowUpPush) {
+        pendingFollowUpPush = false;
+        performSettingsSync(providedToken, { pushLocal: true }).catch(() => {});
+      }
     }
   })();
 
@@ -787,6 +816,9 @@ export async function performSettingsSync(
   const pushLocal = Boolean(options?.pushLocal);
 
   if (inFlightSettingsSync) {
+    if (force || pushLocal) {
+      pendingFollowUpPush = true;
+    }
     return inFlightSettingsSync;
   }
 
@@ -999,6 +1031,10 @@ export async function importConfigBackupJson(
   }
   if (typeof settingsObj.panoptoEnabled === 'boolean') {
     patch.panoptoEnabled = settingsObj.panoptoEnabled;
+    importedCount++;
+  }
+  if (typeof settingsObj.panoptoSyncFromDate === 'string' || settingsObj.panoptoSyncFromDate === null) {
+    patch.panoptoSyncFromDate = normalizePanoptoSyncFromDate(settingsObj.panoptoSyncFromDate);
     importedCount++;
   }
   if (typeof settingsObj.showPanoptoFolderOverride === 'boolean') {

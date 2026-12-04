@@ -238,29 +238,42 @@ export function aggregateUnifiedCourseItems(
     const key = a.uid || `${a.activityType || 'assign'}:${a.id}`;
     const cmidKey = a.cmid ? `cmid:${a.cmid}` : '';
     const nameKey = `${(a.name || '').trim().toLowerCase()}_${a.deadline || ''}`;
-    if (!seenAssignKeys.has(key) && (!cmidKey || !seenAssignKeys.has(cmidKey)) && !seenAssignKeys.has(nameKey)) {
-      seenAssignKeys.add(key);
-      if (cmidKey) seenAssignKeys.add(cmidKey);
-      seenAssignKeys.add(nameKey);
-      seenAssignByNameKey.set(nameKey, assignments.length);
-      assignments.push({
-        ...a,
-        sourceCourseId: a.courseId,
-        courseId: unifiedCourse.id,
-      });
-    } else if (!seenAssignKeys.has(key) && (!cmidKey || !seenAssignKeys.has(cmidKey)) && seenAssignByNameKey.has(nameKey)) {
-      const existingIdx = seenAssignByNameKey.get(nameKey)!;
-      const existing = assignments[existingIdx];
-      if (existing && existing.isHidden && !a.isHidden) {
+    if (seenAssignKeys.has(key) || (cmidKey && seenAssignKeys.has(cmidKey))) {
+      continue;
+    }
+
+    const existingNameIdx = seenAssignByNameKey.get(nameKey);
+    const existingByName = existingNameIdx !== undefined ? assignments[existingNameIdx] : undefined;
+    // Only deduplicate by name+deadline across DIFFERENT merged sub-courses;
+    // distinct assignments inside the same sub-course must never be dropped.
+    if (existingByName && existingByName.sourceCourseId !== a.courseId) {
+      const existingDone = existingByName.status === 'Submitted' || Boolean(existingByName.isCompleted);
+      const currentDone = a.status === 'Submitted' || Boolean(a.isCompleted);
+      const shouldReplace =
+        (existingByName.isHidden && !a.isHidden) ||
+        (Boolean(existingByName.isHidden) === Boolean(a.isHidden) && currentDone && !existingDone);
+      if (shouldReplace && existingNameIdx !== undefined) {
         seenAssignKeys.add(key);
         if (cmidKey) seenAssignKeys.add(cmidKey);
-        assignments[existingIdx] = {
+        assignments[existingNameIdx] = {
           ...a,
           sourceCourseId: a.courseId,
           courseId: unifiedCourse.id,
         };
       }
+      continue;
     }
+
+    seenAssignKeys.add(key);
+    if (cmidKey) seenAssignKeys.add(cmidKey);
+    if (!seenAssignByNameKey.has(nameKey)) {
+      seenAssignByNameKey.set(nameKey, assignments.length);
+    }
+    assignments.push({
+      ...a,
+      sourceCourseId: a.courseId,
+      courseId: unifiedCourse.id,
+    });
   }
 
   // Files: deduplicate by fileName + fileSize

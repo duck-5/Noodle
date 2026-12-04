@@ -127,7 +127,8 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
     expect(defaults.dueDateYellowDays).toBe(3);
     expect(defaults.syncIntervalMinutes).toBe(60);
     expect(defaults.notificationsEnabled).toBe(true);
-    expect(defaults.panoptoEnabled).toBe(false);
+    expect(defaults.panoptoEnabled).toBe(true);
+    expect(defaults.panoptoSyncFromDate).toBeNull();
     expect(defaults.showPanoptoFolderOverride).toBe(false);
     expect(defaults.showEmptySections).toBe(false);
     expect(defaults.semesterProgressMode).toBe('total');
@@ -143,6 +144,7 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
         dueDateYellowDays: 4,
         syncIntervalMinutes: 30,
         panoptoEnabled: true,
+        panoptoSyncFromDate: '2026-11-24',
         showPanoptoFolderOverride: true,
         showEmptySections: true,
         semesterProgressMode: 'lectures',
@@ -168,6 +170,7 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
     expect(updated.dueDateYellowDays).toBe(4);
     expect(updated.syncIntervalMinutes).toBe(30);
     expect(updated.panoptoEnabled).toBe(true);
+    expect(updated.panoptoSyncFromDate).toBe('2026-11-24');
     expect(updated.showPanoptoFolderOverride).toBe(true);
     expect(updated.showEmptySections).toBe(true);
     expect(updated.semesterProgressMode).toBe('lectures');
