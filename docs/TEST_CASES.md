@@ -152,7 +152,7 @@ graph LR
 | **TC-ZM-07** | Moodle Native `mod_zoom` & LTI Pro Server-Rendered HTML Table Scraping | All (Mobile + Chrome + Firefox) | Automated | Zoom Meetings |
 | **TC-PAN-01** | Panopto URL, Folder UUID & Delivery ID Extraction | All (Mobile + Chrome + Firefox) | Automated | Panopto Recordings |
 | **TC-PAN-02** | Course Page & Block HTML Panopto Discovery | All (Mobile + Chrome + Firefox) | Automated | Panopto Recordings |
-| **TC-PAN-03** | Garbage Title Filtering & Recitation Series Deduplication | All (Mobile + Chrome + Firefox) | Automated | Panopto Recordings |
+| **TC-PAN-03** | Garbage Title Filtering & Session ID Deduplication | All (Mobile + Chrome + Firefox) | Automated | Panopto Recordings |
 | **TC-PAN-04** | Recording-to-Course-Section Matching & Fallback Grouping | All (Mobile + Chrome + Firefox) | Automated | Panopto Recordings |
 | **TC-PAN-05** | CourseDetailView Panopto Rendering, Watched Toggle & Manual Folder Override | Extension (Chrome & Firefox) | Automated & Browser Agent | Panopto Recordings |
 | **TC-PAN-06** | Cross-Device Panopto Tracking Sync via Moodle Storage | Extension (Chrome & Firefox) | Browser Agent | Panopto Recordings |
@@ -1705,14 +1705,14 @@ graph LR
 * **Test Runner**: `pnpm --filter @tautracker/moodle-client test panopto.test.ts`
 * **Description**: Verifies `extractPanoptoFromCourseHtml` extracts folder UUIDs and individual session delivery IDs from Moodle course HTML, including the `block_panopto` side block, section summaries, and embedded anchor links, while deduplicating repeated IDs.
 
-#### TC-PAN-03: Garbage Title Filtering & Recitation Series Deduplication
+#### TC-PAN-03: Garbage Title Filtering & Session ID Deduplication
 * **Platform Target**: `All (Mobile + Chrome + Firefox)`
 * **Modality**: `Automated`
 * **Test Runner**: `pnpm --filter @tautracker/moodle-client test panopto.test.ts`
 * **Description**: Verifies `isValidPanoptoRecording`, `classifyRecordingType`, and `filterAndDeduplicateRecordings`:
-  1. Rejects titles shorter than 5 characters, titles containing no alphabetical/Hebrew characters (numeric/punctuation garbage), and accidental short clips (`durationSeconds < 60`).
-  2. Classifies recordings into `lecture`, `recitation`, or `general` using Hebrew (`הרצאה`, `שיעור`, `תרגול`, `תירגול`) and English (`lecture`, `recitation`, `tutorial`) keywords.
-  3. Groups recitation recordings by normalized base title (stripping multi-part suffixes such as `חלק 1`, `part 2`, `a-c`), keeping all parts belonging to the most recent `publishedDate` while discarding older semester duplicate recordings of the same recitation number.
+  1. Rejects titles shorter than 5 characters (unless containing Hebrew letters with >= 3 characters), titles containing no alphabetical/Hebrew characters or formatted dates (numeric/punctuation garbage), and accidental short clips (`durationSeconds < 60`).
+  2. Classifies recordings into `Lecture` or `Recitation` using configured/Moodle staff host matching and Hebrew (`הרצאה`, `תרגול`, `תרגיל`) / English (`lecture`, `recitation`, `tirgul`, `tutorial`) keywords.
+  3. Deduplicates recordings strictly by Panopto session/delivery ID (`DeliveryID` / `ViewerUrl` ID), enriching missing metadata (`publishedDate`, `host`, `folderId`, `durationSeconds`) across sources while preserving all distinct weekly recurring Zoom sessions sharing the same meeting title (e.g. `"תרגול שלישי רביעי 17:00-18:00"`) and multi-TA uploads across dates.
 
 #### TC-PAN-04: Recording-to-Course-Section Matching & Fallback Grouping
 * **Platform Target**: `All (Mobile + Chrome + Firefox)`

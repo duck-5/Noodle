@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Missed Recurring Zoom Panopto Recitations (`packages/moodle-client/src/panoptoScraper.ts`, `packages/moodle-client/__tests__/panopto.test.ts`, `TC-PAN-03`)**:
+  - Removed title-based cross-date recitation grouping in `filterAndDeduplicateRecordings` that collapsed all recitations sharing the same normalized title into only the single newest `publishedDate` (which silently dropped recurring weekly Zoom recitations such as `"תרגול שלישי רביעי 17:00-18:00"` in Waves, recurring TA-hosted sessions in Software 1 and Methods of Theoretical Physics 1, and multi-TA numbered recitations uploaded on different days).
+  - Deduplicated recordings strictly by Panopto session/delivery ID (`DeliveryID` / `ViewerUrl` ID) while merging missing metadata (`publishedDate`, `host`, `folderId`, `durationSeconds`) across sources and hardening `fetchPanoptoFolderSessions` ID fallback extraction.
+
 ### Added
 - **Dedicated Recordings Tab (`הקלטות`) & Weekly/Monthly Calendar Modes (`apps/extension`, `TC-REC-TAB-01`)**:
   - Added a dedicated **Recordings** (`הקלטות`) sidebar tab (`RecordingsTab`) using inline SVG vector icons (zero unicode emojis), featuring search by title/host/course, course filter `<select>`, status/type filter checkboxes (`Unwatched`, `Watched`, `Lectures`, `Recitations`, `Hidden`), inline `Track host` toggling via `partitionPanoptoRecordingsByTrackedHosts` / `doesRecordingMatchStaffEntries`, watched toggles, dismiss/restore via `ExtensionSettings.hiddenRecordings` and collapsible `.panopto-hidden-recordings-drawer`, plus disabled/permission CTA banners.

@@ -105,7 +105,7 @@ describe('Panopto Lecture & Recitation Tracking', () => {
     });
   });
 
-  describe('TC-PAN-02: Garbage Filtering, Classification & Recitation Series Deduplication', () => {
+  describe('TC-PAN-02: Garbage Filtering, Classification & Session ID Deduplication', () => {
     it('should filter out short or non-alphabetical garbage titles and < 60s accidental clips', () => {
       expect(isValidPanoptoRecording('1')).toBe(false);
       expect(isValidPanoptoRecording('---')).toBe(false);
@@ -130,70 +130,104 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       expect(parsePanoptoDate('')).toBe('');
     });
 
-    it('should deduplicate recitation series across dates while keeping all parts of the latest group', () => {
+    it('should deduplicate exact session IDs while preserving recurring Zoom recitations and multi-TA uploads across dates', () => {
       const raw: PanoptoRecording[] = [
         // Garbage entry (should be filtered out)
         {
           id: 'garbage-1',
           title: '123',
           recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000001',
-          publishedDate: '2026-03-20',
+          publishedDate: '2026-12-03',
           type: 'Lecture',
-          courseId: 101,
-          courseName: 'Algorithms',
+          courseId: 321210299,
+          courseName: 'Waves',
         },
-        // Old semester recitation 3 (2 parts)
+        // Recurring Zoom recitation title across multiple weeks/days (Waves: "תרגול שלישי רביעי 17:00-18:00")
         {
-          id: 'old-rec-3-p1',
-          title: 'תרגול 3 - חלק 1',
-          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000002',
-          publishedDate: '2025-11-10',
+          id: 'waves-rec-dec02',
+          title: 'תרגול שלישי רביעי 17:00-18:00',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000010',
+          publishedDate: '2026-12-02',
           type: 'Recitation',
-          courseId: 101,
-          courseName: 'Algorithms',
-        },
-        {
-          id: 'old-rec-3-p2',
-          title: 'תרגול 3 - חלק 2',
-          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000003',
-          publishedDate: '2025-11-10',
-          type: 'Recitation',
-          courseId: 101,
-          courseName: 'Algorithms',
-        },
-        // Newer recitation 3 (2 parts on 2026-03-18)
-        {
-          id: 'new-rec-3-p1',
-          title: 'תרגול 3 חלק א',
-          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000004',
-          publishedDate: '2026-03-18',
-          type: 'Recitation',
-          courseId: 101,
-          courseName: 'Algorithms',
+          host: 'Adam Hitin Bialus',
+          courseId: 321210299,
+          courseName: 'Waves',
         },
         {
-          id: 'new-rec-3-p2',
-          title: 'תרגול 3 חלק ב',
-          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000005',
-          publishedDate: '2026-03-18',
+          id: 'waves-rec-dec01',
+          title: 'תרגול שלישי רביעי 17:00-18:00',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000011',
+          publishedDate: '2026-12-01',
           type: 'Recitation',
-          courseId: 101,
-          courseName: 'Algorithms',
+          host: 'Adam Hitin Bialus',
+          courseId: 321210299,
+          courseName: 'Waves',
+        },
+        {
+          id: 'waves-rec-nov25',
+          title: 'תרגול שלישי רביעי 17:00-18:00',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000012',
+          publishedDate: '2026-11-25',
+          type: 'Recitation',
+          host: 'Adam Hitin Bialus',
+          courseId: 321210299,
+          courseName: 'Waves',
+        },
+        // Exact duplicate DeliveryID from LTI/HTML fallback without date/host -> deduplicated & enriched
+        {
+          id: 'waves-rec-nov25',
+          title: 'תרגול שלישי רביעי 17:00-18:00',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000012',
+          publishedDate: '',
+          type: 'Recitation',
+          courseId: 321210299,
+          courseName: 'Waves',
+        },
+        // Numbered recitation uploaded by two different TAs on different days in the same course
+        {
+          id: 'ta-a-rec-3',
+          title: 'תרגול 3',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000013',
+          publishedDate: '2026-11-01',
+          type: 'Recitation',
+          host: 'Shahar',
+          courseId: 321210299,
+          courseName: 'Waves',
+        },
+        {
+          id: 'ta-b-rec-3',
+          title: 'תרגול 3',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000014',
+          publishedDate: '2026-11-03',
+          type: 'Recitation',
+          host: 'Or',
+          courseId: 321210299,
+          courseName: 'Waves',
         },
         // Lecture
         {
-          id: 'lec-3',
-          title: 'הרצאה 3 - עצי חיפוש',
-          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000006',
-          publishedDate: '2026-03-19',
+          id: 'lec-13',
+          title: 'הרצאה 13 - גלים דו ותלת מימדיים',
+          recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=00000000-0000-0000-0000-000000000015',
+          publishedDate: '2026-12-03',
           type: 'Lecture',
-          courseId: 101,
-          courseName: 'Algorithms',
+          courseId: 321210299,
+          courseName: 'Waves',
         },
       ];
 
       const result = filterAndDeduplicateRecordings(raw);
-      expect(result.map(r => r.id)).toEqual(['lec-3', 'new-rec-3-p1', 'new-rec-3-p2']);
+      expect(result.map(r => r.id)).toEqual([
+        'lec-13',
+        'waves-rec-dec02',
+        'waves-rec-dec01',
+        'waves-rec-nov25',
+        'ta-b-rec-3',
+        'ta-a-rec-3',
+      ]);
+      const nov25 = result.find(r => r.id === 'waves-rec-nov25');
+      expect(nov25?.publishedDate).toBe('2026-11-25');
+      expect(nov25?.host).toBe('Adam Hitin Bialus');
     });
   });
 
