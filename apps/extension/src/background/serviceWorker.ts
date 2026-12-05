@@ -33,6 +33,7 @@ import {
   setStoreUpdateStatus,
   getSettingsTimestamps,
   setSettingsTimestamps,
+  LAST_SEEN_SNAPSHOT_KEY,
 } from '../shared/storage.js';
 import { isAssignmentPastDeadline } from '../shared/assignmentVisibility.js';
 import {
@@ -277,8 +278,11 @@ async function setupAlarm(forceRecreate = false) {
 }
 
 // Setup periodic alarms on install / startup
-browser.runtime.onInstalled.addListener(async () => {
+browser.runtime.onInstalled.addListener(async (details) => {
   console.log('TauTracker Extension Installed');
+  if (details.reason === 'install') {
+    browser.runtime.openOptionsPage().catch(() => {});
+  }
   try {
     const periodInMinutes = await getSyncIntervalMinutes();
     await browser.alarms.create('periodicSync', { periodInMinutes });
@@ -469,6 +473,7 @@ async function clearUserSession(): Promise<void> {
     'cachedSyncResult',
     'cachedCourseStaff',
     'enrolledCoursesCache',
+    LAST_SEEN_SNAPSHOT_KEY,
   ];
   await browser.storage.local.remove(userLocalKeys);
 
@@ -884,6 +889,7 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
           enablePanopto: settings.panoptoEnabled ?? true,
           panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
           coursesPanoptoMap: settings.coursesPanoptoMap,
+          cachedDiscoveredPanoptoFolders: prevResult?.discoveredPanoptoFolders,
           coursesPanoptoStaff: settings.coursesPanoptoStaff,
           cachedCourseStaff: combinedCachedCourseStaff,
           lang: settings.language || 'he',
@@ -939,6 +945,7 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
                 enablePanopto: settings.panoptoEnabled ?? true,
                 panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
                 coursesPanoptoMap: settings.coursesPanoptoMap,
+                cachedDiscoveredPanoptoFolders: prevResult?.discoveredPanoptoFolders,
                 coursesPanoptoStaff: settings.coursesPanoptoStaff,
                 cachedCourseStaff: combinedCachedCourseStaff,
                 lang: settings.language || 'he',
