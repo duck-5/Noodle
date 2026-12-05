@@ -18,8 +18,8 @@ import {
   UnifiedCourse,
   ZoomMeeting,
   aggregateUnifiedCourseItems,
-  cleanCourseDisplayName,
   collapseRecurringMeetings,
+  formatSafeCourseDisplayName,
   getActivityUid,
   getZoomMeetingKey,
   hasGracePeriod,
@@ -40,7 +40,10 @@ import {
   getZoomLiveStatus,
 } from '@/services/dateUtils';
 import { openMoodleUrl } from '@/services/moodleLink';
-import { SemesterProgressMode } from '@/services/settingsSyncService';
+import {
+  SemesterProgressMode,
+  normalizeSemesterProgressMode,
+} from '@/services/settingsSyncService';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
 import {
   TrackedCoursesSection,
@@ -62,9 +65,9 @@ import {
   ChevronRightIcon,
   ChevronUpIcon,
   ClockIcon,
-  CourseIcon,
   DashboardIcon,
   ExternalLinkIcon,
+  InfoIcon,
   QuizIcon,
   RecordingsIcon,
   RefreshIcon,
@@ -134,6 +137,8 @@ export default function DashboardScreen() {
     trackedCourseIds,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     completedAssignments,
     uncompletedAssignments,
     hiddenAssignments,
@@ -151,6 +156,7 @@ export default function DashboardScreen() {
 
   const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null);
   const [progressMenuOpen, setProgressMenuOpen] = useState(false);
+  const [progressInfoOpen, setProgressInfoOpen] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -170,8 +176,9 @@ export default function DashboardScreen() {
   const rowDir = isRtl ? 'row-reverse' : 'row';
   const textAlign = isRtl ? 'right' : 'left';
   const panoptoEnabled = Boolean(settings.panoptoEnabled);
-  const semesterProgressMode: SemesterProgressMode =
-    settings.semesterProgressMode || 'total';
+  const semesterProgressMode: SemesterProgressMode = normalizeSemesterProgressMode(
+    settings.semesterProgressMode
+  );
 
   const getCourseColor = (courseId: number, fallbackIdx: number = 0): string => {
     return (
@@ -182,9 +189,14 @@ export default function DashboardScreen() {
   };
 
   const getCourseDisplayName = (courseId: number, rawName?: string): string => {
+    if (typeof appGetCourseDisplayName === 'function') {
+      return appGetCourseDisplayName(courseId, rawName);
+    }
     const custom = coursesCustomNames[courseId];
     if (custom && custom.trim()) return custom.trim();
-    const cleaned = rawName ? cleanCourseDisplayName(rawName) : '';
+    const safe = safeCourseDisplayNames?.[courseId];
+    if (safe && safe.trim()) return safe.trim();
+    const cleaned = rawName ? formatSafeCourseDisplayName(rawName) : '';
     return cleaned || rawName || `Course ${courseId}`;
   };
 
@@ -234,7 +246,10 @@ export default function DashboardScreen() {
       const aggregated = aggregateUnifiedCourseItems(uc, syncResult);
       const color = getCourseColor(uc.id, idx);
       const customNick = coursesCustomNames[uc.id]?.trim();
-      const cleanedRealName = cleanCourseDisplayName(uc.fullname) || uc.fullname;
+      const cleanedRealName =
+        safeCourseDisplayNames?.[uc.id] ||
+        formatSafeCourseDisplayName(uc.fullname) ||
+        uc.fullname;
       const displayName = getCourseDisplayName(uc.id, uc.fullname);
       const subtitle =
         customNick && cleanedRealName && customNick !== cleanedRealName
@@ -370,8 +385,10 @@ export default function DashboardScreen() {
         getZoomLiveStatus(m.startTime) === 'active'
     );
 
-    const totalAll = totalLecturesAll + totalRecitationsAll + totalAssignsAll;
-    const doneAll = doneLecturesAll + doneRecitationsAll + doneAssignsAll;
+    const totalRecordingsAll = totalLecturesAll + totalRecitationsAll;
+    const doneRecordingsAll = doneLecturesAll + doneRecitationsAll;
+    const totalAll = totalRecordingsAll + totalAssignsAll;
+    const doneAll = doneRecordingsAll + doneAssignsAll;
 
     return {
       courseSummaries,
@@ -379,20 +396,12 @@ export default function DashboardScreen() {
       catchUpQueue,
       activeZoomMeetings,
       progressStats: {
-        lectures: {
-          done: doneLecturesAll,
-          total: totalLecturesAll,
+        recordings: {
+          done: doneRecordingsAll,
+          total: totalRecordingsAll,
           percent:
-            totalLecturesAll > 0
-              ? Math.round((doneLecturesAll / totalLecturesAll) * 100)
-              : 0,
-        },
-        recitations: {
-          done: doneRecitationsAll,
-          total: totalRecitationsAll,
-          percent:
-            totalRecitationsAll > 0
-              ? Math.round((doneRecitationsAll / totalRecitationsAll) * 100)
+            totalRecordingsAll > 0
+              ? Math.round((doneRecordingsAll / totalRecordingsAll) * 100)
               : 0,
         },
         assignments: {
@@ -425,6 +434,7 @@ export default function DashboardScreen() {
     coursesPanoptoStaff,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
     panoptoEnabled,
   ]);
 
@@ -441,26 +451,20 @@ export default function DashboardScreen() {
   const progressModes: {
     key: SemesterProgressMode;
     label: string;
-    statKey: 'lectures' | 'recitations' | 'assignments' | 'total' | 'all';
+    statKey: 'assignments' | 'recordings' | 'total' | 'all';
     accent: string;
   }[] = [
-    {
-      key: 'lectures',
-      label: t('mode_lectures'),
-      statKey: 'lectures',
-      accent: '#3b82f6',
-    },
-    {
-      key: 'recitations',
-      label: t('mode_recitations'),
-      statKey: 'recitations',
-      accent: '#8b5cf6',
-    },
     {
       key: 'assignments',
       label: t('mode_assignments'),
       statKey: 'assignments',
       accent: theme.primary,
+    },
+    {
+      key: 'recordings',
+      label: t('mode_recordings'),
+      statKey: 'recordings',
+      accent: '#3b82f6',
     },
     {
       key: 'total',
@@ -477,49 +481,39 @@ export default function DashboardScreen() {
   ];
 
   const activeSingleStat =
-    semesterProgressMode === 'lectures'
+    semesterProgressMode === 'assignments'
       ? {
-          key: 'lectures' as const,
-          label: t('mode_lectures'),
-          ...progressStats.lectures,
-          accent: '#3b82f6',
-          gradientColors: ['#3b82f6', '#60a5fa'] as [string, string],
+          key: 'assignments' as const,
+          label: t('mode_assignments'),
+          ...progressStats.assignments,
+          accent: theme.primary,
+          gradientColors: [theme.primary, '#d46337'] as [string, string],
         }
-      : semesterProgressMode === 'recitations'
+      : semesterProgressMode === 'recordings'
         ? {
-            key: 'recitations' as const,
-            label: t('mode_recitations'),
-            ...progressStats.recitations,
-            accent: '#8b5cf6',
-            gradientColors: ['#8b5cf6', '#a78bfa'] as [string, string],
+            key: 'recordings' as const,
+            label: t('mode_recordings'),
+            ...progressStats.recordings,
+            accent: '#3b82f6',
+            gradientColors: ['#3b82f6', '#60a5fa'] as [string, string],
           }
-        : semesterProgressMode === 'assignments'
-          ? {
-              key: 'assignments' as const,
-              label: t('mode_assignments'),
-              ...progressStats.assignments,
-              accent: theme.primary,
-              gradientColors: [theme.primary, '#d46337'] as [string, string],
-            }
-          : {
-              key: 'total' as const,
-              label: t('mode_total'),
-              ...progressStats.total,
-              accent: theme.secondary,
-              gradientColors: [theme.secondary, '#34d399'] as [string, string],
-            };
+        : {
+            key: 'total' as const,
+            label: t('mode_total'),
+            ...progressStats.total,
+            accent: theme.secondary,
+            gradientColors: [theme.secondary, '#34d399'] as [string, string],
+          };
 
   const renderProgressCategoryIcon = (
-    key: 'lectures' | 'recitations' | 'assignments' | 'total' | 'all',
+    key: 'assignments' | 'recordings' | 'total' | 'all',
     color: string
   ) => {
     switch (key) {
-      case 'lectures':
-        return <VideoIcon size={14} color={color} />;
-      case 'recitations':
-        return <CourseIcon size={14} color={color} />;
       case 'assignments':
         return <AssignmentsIcon size={14} color={color} />;
+      case 'recordings':
+        return <RecordingsIcon size={14} color={color} />;
       case 'total':
         return <CheckIcon size={14} color={color} />;
       case 'all':
@@ -528,7 +522,7 @@ export default function DashboardScreen() {
   };
 
   const activeProgressMode =
-    progressModes.find((m) => m.key === semesterProgressMode) ?? progressModes[3];
+    progressModes.find((m) => m.key === semesterProgressMode) ?? progressModes[2];
 
   const greetingText = userFullname
     ? language === 'he'
@@ -1155,9 +1149,35 @@ export default function DashboardScreen() {
             ]}
           >
             <View style={[styles.semesterCardHeader, { flexDirection: rowDir }]}>
-              <Text style={[styles.sectionTitle, { color: theme.text, textAlign }]}>
-                {t('semester_progress_title')}
-              </Text>
+              <View style={[styles.semesterTitleRow, { flexDirection: rowDir }]}>
+                <Text style={[styles.sectionTitle, { color: theme.text, textAlign }]}>
+                  {t('semester_progress_title')}
+                </Text>
+                <TouchableOpacity
+                  testID="semester-progress-info-btn"
+                  onPress={() => {
+                    animateLayout();
+                    setProgressInfoOpen((prev) => !prev);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('semester_progress_info_label')}
+                  accessibilityState={{ expanded: progressInfoOpen }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  style={[
+                    styles.infoIconBtn,
+                    {
+                      backgroundColor: progressInfoOpen
+                        ? `${theme.primary}18`
+                        : 'transparent',
+                    },
+                  ]}
+                >
+                  <InfoIcon
+                    size={15}
+                    color={progressInfoOpen ? theme.primary : theme.textSecondary}
+                  />
+                </TouchableOpacity>
+              </View>
 
               <TouchableOpacity
                 testID="semester-progress-mode-btn"
@@ -1190,6 +1210,35 @@ export default function DashboardScreen() {
                 )}
               </TouchableOpacity>
             </View>
+
+            {progressInfoOpen && (
+              <TouchableOpacity
+                testID="semester-progress-scope-note"
+                activeOpacity={0.85}
+                onPress={() => {
+                  animateLayout();
+                  setProgressInfoOpen(false);
+                }}
+                style={[
+                  styles.scopeNoteBox,
+                  {
+                    backgroundColor: theme.background,
+                    borderColor: theme.border,
+                    flexDirection: rowDir,
+                  },
+                ]}
+              >
+                <InfoIcon size={14} color={theme.primary} />
+                <Text
+                  style={[
+                    styles.scopeNoteText,
+                    { color: theme.textSecondary, textAlign },
+                  ]}
+                >
+                  {t('semester_progress_scope_note')}
+                </Text>
+              </TouchableOpacity>
+            )}
 
             {progressMenuOpen && (
               <View
@@ -1262,25 +1311,18 @@ export default function DashboardScreen() {
                 {(
                   [
                     {
-                      key: 'lectures' as const,
-                      label: t('mode_lectures'),
-                      ...progressStats.lectures,
-                      accent: '#3b82f6',
-                      gradientColors: ['#3b82f6', '#60a5fa'] as [string, string],
-                    },
-                    {
-                      key: 'recitations' as const,
-                      label: t('mode_recitations'),
-                      ...progressStats.recitations,
-                      accent: '#8b5cf6',
-                      gradientColors: ['#8b5cf6', '#a78bfa'] as [string, string],
-                    },
-                    {
                       key: 'assignments' as const,
                       label: t('mode_assignments'),
                       ...progressStats.assignments,
                       accent: theme.primary,
                       gradientColors: [theme.primary, theme.warning] as [string, string],
+                    },
+                    {
+                      key: 'recordings' as const,
+                      label: t('mode_recordings'),
+                      ...progressStats.recordings,
+                      accent: '#3b82f6',
+                      gradientColors: ['#3b82f6', '#60a5fa'] as [string, string],
                     },
                     {
                       key: 'total' as const,
@@ -1667,6 +1709,31 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     flexWrap: 'wrap',
     gap: 10,
+  },
+  semesterTitleRow: {
+    alignItems: 'center',
+    gap: 6,
+  },
+  infoIconBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scopeNoteBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    alignItems: 'center',
+    gap: 8,
+  },
+  scopeNoteText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '500',
   },
   sectionTitle: {
     fontSize: 16,

@@ -147,7 +147,7 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
         panoptoSyncFromDate: '2026-11-24',
         showPanoptoFolderOverride: true,
         showEmptySections: true,
-        semesterProgressMode: 'lectures',
+        semesterProgressMode: 'recordings',
         coursesViewMode: 'list',
         trackedCourseIds: [101],
         coursesColorMap: { 101: '#c27044', 202: '#48785e' },
@@ -173,7 +173,7 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
     expect(updated.panoptoSyncFromDate).toBe('2026-11-24');
     expect(updated.showPanoptoFolderOverride).toBe(true);
     expect(updated.showEmptySections).toBe(true);
-    expect(updated.semesterProgressMode).toBe('lectures');
+    expect(updated.semesterProgressMode).toBe('recordings');
     expect(updated.coursesViewMode).toBe('list');
     // Inactive course 202 color and nickname are preserved in preferences JSON
     expect(updated.coursesColorMap).toEqual({ 101: '#c27044', 202: '#48785e' });
@@ -183,6 +183,25 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
     expect(updated.watchedRecordings).toEqual(['rec-1']);
     expect(updated.hiddenRecordings).toEqual(['rec-2']);
     expect(mockPrefs.get('settings_timestamps')).toBeTruthy();
+  });
+
+  it('normalizes legacy lectures and recitations semesterProgressMode values to recordings (#54)', async () => {
+    mockPrefs.set('semester_progress_mode', 'lectures');
+    expect(getLocalSettingsSnapshot().semesterProgressMode).toBe('recordings');
+
+    mockPrefs.set('semester_progress_mode', 'recitations');
+    expect(getLocalSettingsSnapshot().semesterProgressMode).toBe('recordings');
+
+    mockPrefs.clear();
+    await importConfigBackupJson(
+      JSON.stringify({
+        version: 'TauTrackerConfig-v1',
+        settings: {
+          semesterProgressMode: 'recitations',
+        },
+      })
+    );
+    expect(getLocalSettingsSnapshot().semesterProgressMode).toBe('recordings');
   });
 
   it('exports TauTrackerConfig-v1 JSON and imports with data.settings.coursesColorMap and both c.id and c.moodle_id', async () => {
@@ -1356,6 +1375,109 @@ describe('M2 Iteration 2: SsoWebViewModal origin/visibleRef guards, SyncProgress
         topLevelAuthMock.getStoredCredentials.mockImplementation(async () => null);
         jest.useRealTimers();
         RN.Platform.OS = originalPlatformOs;
+      }
+    });
+  });
+
+  it('wires buildSafeCourseDisplayNameMap in AppStateProvider with collision preservation and custom nickname precedence (#55)', async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('react', () => React);
+      jest.doMock('react-native', () => RN);
+      mockStoredToken = null;
+
+      const sampleCourses = [
+        {
+          id: 101,
+          courseId: '0368-2160',
+          shortname: '0368-2160-01-2026a',
+          fullname: '0368-2160-01 - אלגוריתמים - סמסטר א',
+          semester: 'A',
+          year: '2026',
+        },
+        {
+          id: 102,
+          courseId: '0368-2158',
+          shortname: '0368-2158-01-2026a',
+          fullname: 'מבני נתונים - סמסטר א',
+          semester: 'A',
+          year: '2026',
+        },
+        {
+          id: 103,
+          courseId: '0368-2159',
+          shortname: '0368-2159-01-2026b',
+          fullname: 'מבני נתונים - סמסטר ב',
+          semester: 'B',
+          year: '2026',
+        },
+        {
+          id: 104,
+          courseId: '0366-1101',
+          shortname: '0366-1101-01-2026a',
+          fullname: '0366-1101-01 - חדו"א 1 - סמסטר א',
+          semester: 'A',
+          year: '2026',
+        },
+      ];
+
+      mockPrefs.set('enrolled_courses_cache', JSON.stringify(sampleCourses));
+
+      const mockRefreshPreferences = jest.fn();
+      jest.doMock('@/hooks/use-preferences', () => ({
+        usePreferences: () => ({
+          refreshPreferences: mockRefreshPreferences,
+        }),
+      }));
+      jest.doMock('@/services/backgroundSync', () => ({
+        isTokenAuthError: () => false,
+        registerBackgroundSyncTask: jest.fn(async () => {}),
+        triggerForegroundSync: jest.fn(async () => null),
+        unregisterBackgroundSyncTask: jest.fn(async () => {}),
+      }));
+      jest.doMock('@/services/settingsSyncService', () => {
+        const actual = jest.requireActual('@/services/settingsSyncService');
+        return {
+          ...actual,
+          getLocalSettingsSnapshot: () => ({
+            ...actual.DEFAULT_MOBILE_SETTINGS,
+            trackedCourseIds: [101, 102, 103, 104],
+            coursesCustomNames: { 104: 'Calc 1' },
+          }),
+          performSettingsSync: jest.fn(async () => false),
+          resetSettingsSyncThrottle: jest.fn(),
+        };
+      });
+
+      jest.dontMock('@/hooks/use-app-state');
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { AppStateProvider, useAppState } = require('@/hooks/use-app-state');
+
+      let latestAppState: any = null;
+      function Probe() {
+        latestAppState = useAppState();
+        return null;
+      }
+
+      const view = render(
+        React.createElement(AppStateProvider, null, React.createElement(Probe, null))
+      );
+
+      try {
+        await act(async () => {
+          for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+          }
+        });
+
+        // Safe cleanup strips code & semester suffix for non-colliding course
+        expect(latestAppState.getCourseDisplayName(101)).toBe('אלגוריתמים');
+        // Colliding tracked courses BOTH preserve their full original names
+        expect(latestAppState.getCourseDisplayName(102)).toBe('מבני נתונים - סמסטר א');
+        expect(latestAppState.getCourseDisplayName(103)).toBe('מבני נתונים - סמסטר ב');
+        // User-set custom nickname ALWAYS wins
+        expect(latestAppState.getCourseDisplayName(104)).toBe('Calc 1');
+      } finally {
+        view.unmount();
       }
     });
   });

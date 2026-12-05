@@ -17,7 +17,9 @@ import {
   PanoptoRecordingType,
   SyncProgressState,
   SyncResult,
+  buildSafeCourseDisplayNameMap,
   expandTrackedCourseIds,
+  formatSafeCourseDisplayName,
   getActivityUid,
   getZoomMeetingKey,
   groupEnrolledCourses,
@@ -133,6 +135,8 @@ export interface AppStateContextValue {
   trackedCourseIds: number[];
   coursesColorMap: Record<number, string>;
   coursesCustomNames: Record<number, string>;
+  safeCourseDisplayNames: Record<number, string>;
+  getCourseDisplayName: (courseId: number, fallbackName?: string) => string;
   hiddenAssignments: (number | string)[];
   completedAssignments: (number | string)[];
   uncompletedAssignments: (number | string)[];
@@ -435,6 +439,115 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const groupedCourses = useMemo<GroupedCoursesResult>(
     () => groupEnrolledCourses(enrolledCourses),
     [enrolledCourses]
+  );
+
+  const safeCourseDisplayNames = useMemo<Record<number, string>>(() => {
+    const trackedSet = new Set(settings.trackedCourseIds);
+    const useAll = trackedSet.size === 0;
+    const distinctCourses: Array<{ id: number; name: string }> = [];
+    const aliasGroups: Array<{ primaryId: number; memberIds: number[] }> = [];
+    const coveredIds = new Set<number>();
+
+    const allKnownById = new Map<number, MoodleCourse>();
+    for (const c of enrolledCourses) {
+      allKnownById.set(c.id, c);
+    }
+    for (const c of syncResult.courses || []) {
+      if (!allKnownById.has(c.id)) {
+        allKnownById.set(c.id, c);
+      }
+    }
+
+    for (const u of groupedCourses.academicCourses) {
+      const subIds = u.subCourses.map((s) => s.courseId);
+      const isTracked =
+        useAll ||
+        trackedSet.has(u.id) ||
+        subIds.some((sid) => trackedSet.has(sid));
+      if (!isTracked) continue;
+
+      const rawCourse =
+        allKnownById.get(u.id) ||
+        subIds.map((sid) => allKnownById.get(sid)).find(Boolean);
+      const sourceName = rawCourse?.fullname || u.fullname;
+
+      distinctCourses.push({ id: u.id, name: sourceName });
+      const memberIds = Array.from(new Set([u.id, ...subIds]));
+      aliasGroups.push({ primaryId: u.id, memberIds });
+      for (const mid of memberIds) {
+        coveredIds.add(mid);
+      }
+    }
+
+    const admin = groupedCourses.administrativeUmbrella;
+    if (admin) {
+      const subIds = admin.subCourses.map((s) => s.courseId);
+      const isTracked =
+        useAll ||
+        trackedSet.has(admin.id) ||
+        subIds.some((sid) => trackedSet.has(sid));
+      if (isTracked) {
+        distinctCourses.push({ id: admin.id, name: admin.fullname });
+        const memberIds = Array.from(new Set([admin.id, ...subIds]));
+        aliasGroups.push({ primaryId: admin.id, memberIds });
+        for (const mid of memberIds) {
+          coveredIds.add(mid);
+        }
+      }
+    }
+
+    const remainingIds = useAll
+      ? Array.from(allKnownById.keys())
+      : settings.trackedCourseIds;
+    for (const cid of remainingIds) {
+      if (coveredIds.has(cid)) continue;
+      const meta = allKnownById.get(cid);
+      if (meta?.fullname) {
+        distinctCourses.push({ id: cid, name: meta.fullname });
+        coveredIds.add(cid);
+      }
+    }
+
+    const safeMap = buildSafeCourseDisplayNameMap(distinctCourses);
+    for (const group of aliasGroups) {
+      const resolved = safeMap[group.primaryId];
+      if (!resolved) continue;
+      for (const mid of group.memberIds) {
+        if (!safeMap[mid]) {
+          safeMap[mid] = resolved;
+        }
+      }
+    }
+
+    return safeMap;
+  }, [settings.trackedCourseIds, groupedCourses, enrolledCourses, syncResult.courses]);
+
+  const getCourseDisplayName = useCallback(
+    (courseId: number, fallbackName?: string): string => {
+      const directCustom = settings.coursesCustomNames[courseId];
+      if (directCustom && directCustom.trim()) {
+        return directCustom.trim();
+      }
+      const memberIds = getUnifiedMemberIds(courseId, groupedCourses);
+      for (const mid of memberIds) {
+        const memberCustom = settings.coursesCustomNames[mid];
+        if (memberCustom && memberCustom.trim()) {
+          return memberCustom.trim();
+        }
+      }
+
+      const safeName = safeCourseDisplayNames[courseId];
+      if (safeName && safeName.trim()) {
+        return safeName.trim();
+      }
+
+      if (fallbackName && fallbackName.trim()) {
+        return formatSafeCourseDisplayName(fallbackName) || fallbackName.trim();
+      }
+
+      return `Course ${courseId}`;
+    },
+    [settings.coursesCustomNames, groupedCourses, safeCourseDisplayNames]
   );
 
   const refreshFromLocal = useCallback(async () => {
@@ -1540,6 +1653,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       trackedCourseIds: settings.trackedCourseIds,
       coursesColorMap: settings.coursesColorMap,
       coursesCustomNames: settings.coursesCustomNames,
+      safeCourseDisplayNames,
+      getCourseDisplayName,
       hiddenAssignments: settings.hiddenAssignments,
       completedAssignments: settings.completedAssignments,
       uncompletedAssignments: settings.uncompletedAssignments,
@@ -1593,6 +1708,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       syncWarnings,
       tourStep,
       settings,
+      safeCourseDisplayNames,
+      getCourseDisplayName,
       userFullname,
       sessionExpired,
       clearSessionExpired,
