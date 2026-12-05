@@ -142,6 +142,136 @@ function formatPanoptoDateForDisplay(isoDate: string | null | undefined, lang: '
   return lang === 'he' ? `${d}/${m}/${y}` : norm;
 }
 
+function classifySsoLoginError(
+  rawMessage: string | undefined | null,
+  t: (key: keyof typeof translations['en']) => string
+): string {
+  const msg = (rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+
+  if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('abort') ||
+    lower.includes('offline') ||
+    lower.includes('unreachable') ||
+    lower.includes('err_') ||
+    lower.includes('econn') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504')
+  ) {
+    return t('sso_error_network_timeout');
+  }
+
+  if (
+    lower.includes('invalid') ||
+    lower.includes('incorrect') ||
+    lower.includes('wrong') ||
+    lower.includes('credential') ||
+    lower.includes('password') ||
+    lower.includes('username') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('failed to generate token') ||
+    lower.includes('login failed') ||
+    lower.includes('authentication') ||
+    msg.includes('שגוי') ||
+    msg.includes('לא תקינים') ||
+    msg.includes('סיסמה')
+  ) {
+    return t('sso_error_invalid_credentials');
+  }
+
+  return msg ? `${t('sso_error_generic')} (${msg})` : t('sso_error_generic');
+}
+
+function isLabCourseMatch(
+  fullname?: string,
+  shortname?: string,
+  subCourses?: { fullname?: string; shortname?: string }[]
+): boolean {
+  if ((fullname && fullname.includes('מעבדה')) || (shortname && shortname.includes('מעבדה'))) {
+    return true;
+  }
+  if (Array.isArray(subCourses)) {
+    return subCourses.some(
+      (s) =>
+        (s.fullname && s.fullname.includes('מעבדה')) ||
+        (s.shortname && s.shortname.includes('מעבדה'))
+    );
+  }
+  return false;
+}
+
+function buildOnboardingSemesterSections(
+  academicCourses: GroupedCoursesResult['academicCourses'],
+  lang: 'he' | 'en'
+): {
+  semesterKey: string;
+  year: string;
+  semester: string;
+  label: string;
+  courses: GroupedCoursesResult['academicCourses'];
+}[] {
+  const groups: Record<
+    string,
+    {
+      semesterKey: string;
+      year: string;
+      semester: string;
+      label: string;
+      courses: GroupedCoursesResult['academicCourses'];
+    }
+  > = {};
+
+  for (const u of academicCourses) {
+    const year = u.year || '';
+    const sem = u.semester || 'Other';
+    const key = year ? `${year}-${sem}` : 'Other';
+    if (!groups[key]) {
+      let label = '';
+      if (key === 'Other') {
+        label = lang === 'he' ? 'קורסים נוספים' : 'Other Courses';
+      } else {
+        const semName =
+          sem === 'SemesterA'
+            ? (lang === 'he' ? "סמסטר א'" : 'Semester A')
+            : sem === 'SemesterB'
+              ? (lang === 'he' ? "סמסטר ב'" : 'Semester B')
+              : sem === 'Summer'
+                ? (lang === 'he' ? 'סמסטר קיץ' : 'Summer Semester')
+                : sem === 'Yearly'
+                  ? (lang === 'he' ? 'שנתי' : 'Yearly')
+                  : (lang === 'he' ? 'קורסים כלליים' : 'General');
+        label = `${semName} (${year})`;
+      }
+      groups[key] = { semesterKey: key, year, semester: sem, label, courses: [] };
+    }
+    groups[key].courses.push(u);
+  }
+
+  const getSemValue = (sem: string) => {
+    if (sem === 'Summer') return 4;
+    if (sem === 'SemesterB') return 3;
+    if (sem === 'SemesterA') return 2;
+    if (sem === 'Yearly') return 1;
+    return 0;
+  };
+
+  return Object.values(groups).sort((a, b) => {
+    if (a.semesterKey === 'Other') return 1;
+    if (b.semesterKey === 'Other') return -1;
+    const yearDiff = (parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0);
+    if (yearDiff !== 0) return yearDiff;
+    return getSemValue(b.semester) - getSemValue(a.semester);
+  });
+}
+
 interface GroupedCourses {
   semesterKey: string;
   year: string;
@@ -958,11 +1088,15 @@ export default function App() {
   const [moodleId, setMoodleId] = useState<string>('');
   const [moodlePassword, setMoodlePassword] = useState<string>('');
   const [rememberMe, setRememberMe] = useState<boolean>(true);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [validatingToken, setValidatingToken] = useState<boolean>(false);
   const [availableCourses, setAvailableCourses] = useState<any[]>([]);
   const [onboardingStep, setOnboardingStep] = useState<number>(1); // 1 = connect moodle, 2 = select courses
-  const [onboardingPanoptoPreset, setOnboardingPanoptoPreset] = useState<PanoptoStartPreset>('7d');
-  const [onboardingPanoptoCustomDate, setOnboardingPanoptoCustomDate] = useState<string>(() => computePanoptoDateDaysAgo(7));
+  const [onboardingPanoptoPreset, setOnboardingPanoptoPreset] = useState<PanoptoStartPreset>('14d');
+  const [onboardingPanoptoCustomDate, setOnboardingPanoptoCustomDate] = useState<string>(() => computePanoptoDateDaysAgo(14));
+  const [onboardingPanoptoPickerOpen, setOnboardingPanoptoPickerOpen] = useState<boolean>(false);
+  const [panoptoJustEnabled, setPanoptoJustEnabled] = useState<boolean>(false);
+  const hasAutoPreselectedOnboardingRef = useRef<boolean>(false);
 
   // Settings tab states
   const [googleSyncStatus, setGoogleSyncStatus] = useState<string | null>(null);
@@ -1349,6 +1483,35 @@ export default function App() {
   }, [token, trackedCourseIds, settings]);
 
   const groupedCoursesResult = useMemo(() => groupEnrolledCourses(availableCourses), [availableCourses]);
+
+  // Zero-Decision Onboarding Step 2: auto-preselect latest active semester's academic courses once on entry
+  useEffect(() => {
+    if (onboardingStep === 1) {
+      hasAutoPreselectedOnboardingRef.current = false;
+      return;
+    }
+    if (
+      onboardingStep === 2 &&
+      !validatingToken &&
+      !hasAutoPreselectedOnboardingRef.current &&
+      trackedCourseIds.length === 0 &&
+      groupedCoursesResult.academicCourses.length > 0
+    ) {
+      const sections = buildOnboardingSemesterSections(groupedCoursesResult.academicCourses, settings?.language || 'he');
+      const latestSection = sections.find((s) => s.semesterKey !== 'Other') || sections[0];
+      if (latestSection && latestSection.courses.length > 0) {
+        const preselectedIds = latestSection.courses.map((u) => u.id);
+        setTrackedCourseIdsState(preselectedIds);
+        const preselectedLabIds = latestSection.courses
+          .filter((u) => isLabCourseMatch(u.fullname, u.courseCode, u.subCourses))
+          .map((u) => u.id);
+        if (preselectedLabIds.length > 0) {
+          setPendingLabHideCourseIds((prev) => Array.from(new Set([...prev, ...preselectedLabIds])));
+        }
+        hasAutoPreselectedOnboardingRef.current = true;
+      }
+    }
+  }, [onboardingStep, validatingToken, trackedCourseIds.length, groupedCoursesResult, settings?.language]);
   const excludedGpaCourseIds = useMemo(() => {
     const ids = new Set<number>();
     if (groupedCoursesResult.administrativeUmbrella) {
@@ -1621,9 +1784,12 @@ export default function App() {
   async function handleMoodleLogin(e: React.FormEvent) {
     e.preventDefault();
     if (!moodleUsername || !moodleId || !moodlePassword) return;
+    setLoginError(null);
 
     if (!isValidIsraeliId(moodleId)) {
-      showToast(currentLang === 'he' ? 'מספר תעודת זהות לא תקין' : 'Invalid Israeli ID', 'error');
+      const msg = t('sso_error_invalid_id');
+      setLoginError(msg);
+      showToast(msg, 'error');
       return;
     }
 
@@ -1643,7 +1809,9 @@ export default function App() {
       setToken(fetchedToken);
       await restoreMoodleSettingsForOnboarding(fetchedToken);
     } catch (err: any) {
-      showToast(`Login failed: ${err.message}`, 'error');
+      const friendlyError = classifySsoLoginError(err?.message, t);
+      setLoginError(friendlyError);
+      showToast(friendlyError, 'error');
     } finally {
       setLoading(false);
     }
@@ -1810,34 +1978,60 @@ export default function App() {
   async function handleOnboardingCourseToggle(courseId: number) {
     if (trackedCourseIds.includes(courseId)) {
       setTrackedCourseIdsState(trackedCourseIds.filter((id) => id !== courseId));
+      setPendingLabHideCourseIds((prev) => prev.filter((id) => id !== courseId));
     } else {
       setTrackedCourseIdsState([...trackedCourseIds, courseId]);
-      const course = availableCourses.find((c) => c.id === courseId);
-      if (course && ((course.fullname && course.fullname.includes('מעבדה')) || (course.shortname && course.shortname.includes('מעבדה')))) {
-        setLabModalCourse({
-          id: courseId,
-          name: course.fullname || course.shortname || `Course ${courseId}`,
-        });
+      const unifiedCourse = groupedCoursesResult.academicCourses.find((u) => u.id === courseId);
+      const flatCourse = availableCourses.find((c) => c.id === courseId);
+      const isLab = unifiedCourse
+        ? isLabCourseMatch(unifiedCourse.fullname, unifiedCourse.courseCode, unifiedCourse.subCourses)
+        : isLabCourseMatch(flatCourse?.fullname, flatCourse?.shortname);
+      if (isLab) {
+        // Pre-check quiet inline lab pill without interrupting with a blocking modal
+        setPendingLabHideCourseIds((prev) => Array.from(new Set([...prev, courseId])));
       }
     }
   }
 
+  function handleToggleOnboardingLabHide(courseId: number) {
+    setPendingLabHideCourseIds((prev) =>
+      prev.includes(courseId) ? prev.filter((id) => id !== courseId) : [...prev, courseId]
+    );
+  }
+
   async function handleSaveOnboardingCourses() {
+    const baseSettings = settings || DEFAULT_SETTINGS;
+    const willEnablePanopto = baseSettings.panoptoEnabled ?? true;
+
+    // Issue #48: On Firefox, request Panopto host permission directly inside this user gesture
+    // BEFORE any other async work or first sync so Panopto doesn't stall and fail.
+    if (
+      willEnablePanopto &&
+      typeof navigator !== 'undefined' &&
+      navigator.userAgent.includes('Firefox') &&
+      typeof browser !== 'undefined' &&
+      browser.permissions?.request
+    ) {
+      const granted = await browser.permissions
+        .request({ origins: PANOPTO_ORIGINS })
+        .catch(() => false);
+      setHasPanoptoPermission(Boolean(granted));
+    }
+
     setLoading(true);
     try {
       const expandedIds = expandTrackedCourseIds(trackedCourseIds, groupedCoursesResult);
       setTrackedCourseIdsState(expandedIds);
       await setTrackedCourseIds(expandedIds);
 
-      // Anchor Panopto start date chosen during onboarding (defaults to 7 days ago for new users)
+      // Anchor Panopto start date chosen during onboarding (defaults to 14 days ago for new users)
       const resolvedPanoptoStartDate = resolvePanoptoPresetDate(
         onboardingPanoptoPreset,
         onboardingPanoptoCustomDate
       );
-      const baseSettings = settings || DEFAULT_SETTINGS;
       const onboardingSettings: ExtensionSettings = {
         ...baseSettings,
-        panoptoEnabled: baseSettings.panoptoEnabled ?? true,
+        panoptoEnabled: willEnablePanopto,
         panoptoSyncFromDate: resolvedPanoptoStartDate,
       };
       setSettingsState(onboardingSettings);
@@ -2775,16 +2969,19 @@ export default function App() {
             <p className="subtitle">{t('moodle_credentials_title')}</p>
           </div>
 
-          <div className="form-section" style={{ textAlign: 'center', marginTop: '2rem' }}>
-            <form onSubmit={handleMoodleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center', maxWidth: '300px', margin: '0 auto' }}>
-              <p style={{ marginBottom: '1rem', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+          <div className="form-section" style={{ textAlign: 'center', marginTop: '1.5rem' }}>
+            <form onSubmit={handleMoodleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem', alignItems: 'center', maxWidth: '340px', margin: '0 auto' }}>
+              <p style={{ marginBottom: '0.25rem', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
                 {t('moodle_credentials_desc')}
               </p>
               <input
                 type="text"
                 placeholder={t('username_placeholder')}
                 value={moodleUsername}
-                onChange={(e) => setMoodleUsername(e.target.value)}
+                onChange={(e) => {
+                  setMoodleUsername(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
                 className="noodle-input"
                 style={{ width: '100%' }}
                 required
@@ -2793,7 +2990,10 @@ export default function App() {
                 type="text"
                 placeholder={t('id_placeholder')}
                 value={moodleId}
-                onChange={(e) => setMoodleId(e.target.value)}
+                onChange={(e) => {
+                  setMoodleId(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
                 className="noodle-input"
                 style={{ width: '100%' }}
                 required
@@ -2802,12 +3002,15 @@ export default function App() {
                 type="password"
                 placeholder={t('password_placeholder')}
                 value={moodlePassword}
-                onChange={(e) => setMoodlePassword(e.target.value)}
+                onChange={(e) => {
+                  setMoodlePassword(e.target.value);
+                  if (loginError) setLoginError(null);
+                }}
                 className="noodle-input"
                 style={{ width: '100%' }}
                 required
               />
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', width: '100%', justifyContent: 'flex-start', margin: '0.2rem 0' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', width: '100%', justifyContent: 'flex-start', margin: '0.1rem 0' }}>
                 <input
                   type="checkbox"
                   id="remember-me"
@@ -2819,15 +3022,42 @@ export default function App() {
                   {t('remember_me')}
                 </label>
               </div>
+              {loginError && (
+                <div className="onboarding-login-error" role="alert">
+                  <WarningTriangleIcon size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <span>{loginError}</span>
+                </div>
+              )}
               <button
                 type="submit"
                 className="primary-btn"
-                style={{ padding: '0.8rem 1.5rem', fontSize: '1.1rem', width: '100%' }}
+                style={{ padding: '0.8rem 1.5rem', fontSize: '1.05rem', width: '100%' }}
                 disabled={loading}
               >
                 {loading ? t('connecting') : t('connect_to_moodle')}
               </button>
             </form>
+
+            {/* Issue #46: Concise, reassuring Trust Card */}
+            <div className="onboarding-trust-card">
+              <div className="onboarding-trust-header">
+                <ShieldIcon size={16} style={{ color: 'var(--primary)' }} />
+                <span>{t('trust_card_title')}</span>
+              </div>
+              <ul className="onboarding-trust-list">
+                <li>{t('trust_card_why')}</li>
+                <li>{t('trust_card_privacy')}</li>
+              </ul>
+              <a
+                href="https://github.com/duck-5/Noodle"
+                target="_blank"
+                rel="noreferrer"
+                className="onboarding-trust-link"
+              >
+                <span>{t('trust_card_opensource')}</span>
+                <ExternalLinkIcon size={12} />
+              </a>
+            </div>
           </div>
         </div>
         {signingInToMoodle && (
@@ -2893,103 +3123,247 @@ export default function App() {
           ) : (
             <>
               <div className="courses-grid-selection-grouped" style={{ width: '100%', maxHeight: '450px', overflowY: 'auto', paddingRight: '0.5rem' }}>
-                {groupAndSortCourses(availableCourses, currentLang).map((group) => (
-                  <div key={group.semesterKey} className="semester-group-section" style={{ marginBottom: '2rem' }}>
-                    <h3 className="semester-group-title" style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '0.5rem', marginBottom: '1rem', color: 'var(--text-primary)', textAlign: currentLang === 'he' ? 'right' : 'left' }}>
-                      {group.label}
-                    </h3>
-                    <div className="courses-grid-selection">
-                      {[...group.courses].sort((a, b) => {
-                        const isCheckedA = trackedCourseIds.includes(a.id);
-                        const isCheckedB = trackedCourseIds.includes(b.id);
-                        if (isCheckedA && !isCheckedB) return -1;
-                        if (!isCheckedA && isCheckedB) return 1;
-                        return 0;
-                      }).map((c) => {
-                        const isChecked = trackedCourseIds.includes(c.id);
-                        return (
-                          <div
-                            key={c.id}
-                            className={`course-selection-item glass-panel ${isChecked ? 'selected' : ''}`}
-                            onClick={() => handleOnboardingCourseToggle(c.id)}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              readOnly
-                            />
-                            <div className="course-info-selection">
-                              <span className="course-code">{c.shortname.split('-')[0]}</span>
-                              <h4 className="course-fullname">{c.fullname}</h4>
-                            </div>
+                {(() => {
+                  const academicSections = buildOnboardingSemesterSections(
+                    groupedCoursesResult.academicCourses,
+                    currentLang
+                  );
+                  const adminSubs = groupedCoursesResult.administrativeUmbrella?.subCourses || [];
+                  const hasGrouped = academicSections.length > 0 || adminSubs.length > 0;
+
+                  if (!hasGrouped) {
+                    return groupAndSortCourses(availableCourses, currentLang).map((group) => (
+                      <div key={group.semesterKey} className="semester-group-section" style={{ marginBottom: '2rem' }}>
+                        <h3 className="semester-group-title" style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '0.5rem', marginBottom: '1rem', color: 'var(--text-primary)', textAlign: currentLang === 'he' ? 'right' : 'left' }}>
+                          {group.label}
+                        </h3>
+                        <div className="courses-grid-selection">
+                          {[...group.courses].sort((a, b) => {
+                            const isCheckedA = trackedCourseIds.includes(a.id);
+                            const isCheckedB = trackedCourseIds.includes(b.id);
+                            if (isCheckedA && !isCheckedB) return -1;
+                            if (!isCheckedA && isCheckedB) return 1;
+                            return 0;
+                          }).map((c) => {
+                            const isChecked = trackedCourseIds.includes(c.id);
+                            const isLab = isLabCourseMatch(c.fullname, c.shortname);
+                            const hideLabChecked = pendingLabHideCourseIds.includes(c.id);
+                            return (
+                              <div
+                                key={c.id}
+                                className={`course-selection-item glass-panel ${isChecked ? 'selected' : ''}`}
+                                onClick={() => handleOnboardingCourseToggle(c.id)}
+                              >
+                                <input type="checkbox" checked={isChecked} readOnly />
+                                <div className="course-info-selection">
+                                  <span className="course-code">{c.shortname.split('-')[0]}</span>
+                                  <h4 className="course-fullname">{c.fullname}</h4>
+                                  {isLab && isChecked && (
+                                    <label
+                                      className={`lab-inline-pill ${hideLabChecked ? 'active' : ''}`}
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={hideLabChecked}
+                                        onChange={() => handleToggleOnboardingLabHide(c.id)}
+                                      />
+                                      <FlaskIcon size={12} />
+                                      <span>{t('lab_inline_hide_pill')}</span>
+                                    </label>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ));
+                  }
+
+                  return (
+                    <>
+                      {academicSections.map((section) => (
+                        <div key={section.semesterKey} className="semester-group-section" style={{ marginBottom: '2rem' }}>
+                          <h3 className="semester-group-title" style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '0.5rem', marginBottom: '1rem', color: 'var(--text-primary)', textAlign: currentLang === 'he' ? 'right' : 'left' }}>
+                            {section.label}
+                          </h3>
+                          <div className="courses-grid-selection">
+                            {[...section.courses].sort((a, b) => {
+                              const isCheckedA = trackedCourseIds.includes(a.id);
+                              const isCheckedB = trackedCourseIds.includes(b.id);
+                              if (isCheckedA && !isCheckedB) return -1;
+                              if (!isCheckedA && isCheckedB) return 1;
+                              return 0;
+                            }).map((u) => {
+                              const isChecked = trackedCourseIds.includes(u.id);
+                              const isMultiPortal = u.subCourses.length > 1;
+                              const isLab = isLabCourseMatch(u.fullname, u.courseCode, u.subCourses);
+                              const hideLabChecked = pendingLabHideCourseIds.includes(u.id);
+                              return (
+                                <div
+                                  key={u.id}
+                                  className={`course-selection-item glass-panel ${isChecked ? 'selected' : ''}`}
+                                  onClick={() => handleOnboardingCourseToggle(u.id)}
+                                >
+                                  <input type="checkbox" checked={isChecked} readOnly />
+                                  <div className="course-info-selection">
+                                    <div className="course-code-row">
+                                      <span className="course-code">{u.courseCode}</span>
+                                      {isMultiPortal && (
+                                        <span className="onboarding-portal-badge">
+                                          {t('onboarding_portals_unified_badge').replace('{count}', String(u.subCourses.length))}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <h4 className="course-fullname">{u.fullname}</h4>
+                                    {isLab && isChecked && (
+                                      <label
+                                        className={`lab-inline-pill ${hideLabChecked ? 'active' : ''}`}
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={hideLabChecked}
+                                          onChange={() => handleToggleOnboardingLabHide(u.id)}
+                                        />
+                                        <FlaskIcon size={12} />
+                                        <span>{t('lab_inline_hide_pill')}</span>
+                                      </label>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
+                        </div>
+                      ))}
+
+                      {adminSubs.length > 0 && (
+                        <div className="semester-group-section" style={{ marginBottom: '1rem' }}>
+                          <h3 className="semester-group-title" style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '0.5rem', marginBottom: '1rem', color: 'var(--text-primary)', textAlign: currentLang === 'he' ? 'right' : 'left' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                              <ShieldIcon size={15} />
+                              <span>{currentLang === 'he' ? 'הדרכות בטיחות ומנהלה' : 'Safety & Administrative Tutorials'}</span>
+                            </span>
+                          </h3>
+                          <div className="courses-grid-selection">
+                            {adminSubs.map((sub) => {
+                              const isChecked = trackedCourseIds.includes(sub.courseId);
+                              return (
+                                <div
+                                  key={sub.courseId}
+                                  className={`course-selection-item glass-panel ${isChecked ? 'selected' : ''}`}
+                                  onClick={() => handleOnboardingCourseToggle(sub.courseId)}
+                                >
+                                  <input type="checkbox" checked={isChecked} readOnly />
+                                  <div className="course-info-selection">
+                                    <span className="course-code">{(sub.shortname || '').split('-')[0]}</span>
+                                    <h4 className="course-fullname">{sub.fullname}</h4>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
-              {/* Panopto Recordings Start Date Picker for New Users */}
+              {/* Silent 14-day Panopto default + on-demand picker with warning */}
               {(() => {
                 const resolvedPreview = resolvePanoptoPresetDate(
                   onboardingPanoptoPreset,
                   onboardingPanoptoCustomDate
                 );
                 const formattedPreview = formatPanoptoDateForDisplay(resolvedPreview, currentLang);
-                const presets: { key: PanoptoStartPreset; label: string }[] = [
-                  { key: 'today', label: t('panopto_preset_today') },
+                const stripSummary =
+                  onboardingPanoptoPreset === '14d'
+                    ? t('panopto_onboarding_strip_14d')
+                    : onboardingPanoptoPreset === '7d'
+                      ? t('panopto_onboarding_strip_7d')
+                      : onboardingPanoptoPreset === 'all'
+                        ? t('panopto_onboarding_strip_all')
+                        : t('panopto_onboarding_strip_custom').replace('{date}', formattedPreview);
+                const compactPresets: { key: PanoptoStartPreset; label: string }[] = [
                   { key: '7d', label: t('panopto_preset_7d') },
                   { key: '14d', label: t('panopto_preset_14d') },
-                  { key: '30d', label: t('panopto_preset_30d') },
-                  { key: 'all', label: t('panopto_preset_all') },
+                  { key: 'all', label: t('panopto_preset_all_past') },
                   { key: 'custom', label: t('panopto_preset_custom') },
                 ];
                 return (
-                  <div className="panopto-onboarding-date-card glass-panel">
-                    <div className="panopto-onboarding-date-header">
-                      <VideoIcon size={15} />
-                      <strong>{t('panopto_onboarding_sync_from_title')}</strong>
+                  <div className="panopto-onboarding-strip-wrapper">
+                    <div className="panopto-onboarding-strip">
+                      <span className="panopto-onboarding-strip-text">
+                        <VideoIcon size={14} />
+                        <span>{stripSummary}</span>
+                      </span>
+                      <span className="panopto-onboarding-strip-dot" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        className="panopto-onboarding-change-link"
+                        onClick={() => setOnboardingPanoptoPickerOpen((prev) => !prev)}
+                      >
+                        {onboardingPanoptoPickerOpen
+                          ? t('panopto_onboarding_done_btn')
+                          : t('panopto_onboarding_change_btn')}
+                      </button>
                     </div>
-                    <p className="panopto-onboarding-date-desc">
-                      {t('panopto_onboarding_sync_from_desc')}
-                    </p>
-                    <div className="panopto-date-presets">
-                      {presets.map((p) => (
-                        <button
-                          key={p.key}
-                          type="button"
-                          className={`panopto-preset-btn ${onboardingPanoptoPreset === p.key ? 'active' : ''}`}
-                          onClick={() => {
-                            setOnboardingPanoptoPreset(p.key);
-                            if (p.key !== 'custom' && p.key !== 'all') {
-                              const resolved = resolvePanoptoPresetDate(p.key, onboardingPanoptoCustomDate);
-                              if (resolved) setOnboardingPanoptoCustomDate(resolved);
-                            }
-                          }}
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-                    {onboardingPanoptoPreset === 'custom' && (
-                      <div className="panopto-custom-date-row">
-                        <input
-                          type="date"
-                          id="onboarding-panopto-custom-date"
-                          className="panopto-date-input"
-                          value={onboardingPanoptoCustomDate}
-                          max={computePanoptoDateDaysAgo(0)}
-                          onChange={(e) => setOnboardingPanoptoCustomDate(e.target.value)}
-                          dir="ltr"
-                        />
+
+                    {onboardingPanoptoPickerOpen && (
+                      <div className="panopto-onboarding-date-card glass-panel">
+                        <div className="panopto-date-presets">
+                          {compactPresets.map((p) => (
+                            <button
+                              key={p.key}
+                              type="button"
+                              className={`panopto-preset-btn ${onboardingPanoptoPreset === p.key ? 'active' : ''}`}
+                              onClick={() => {
+                                setOnboardingPanoptoPreset(p.key);
+                                if (p.key !== 'custom' && p.key !== 'all') {
+                                  const resolved = resolvePanoptoPresetDate(p.key, onboardingPanoptoCustomDate);
+                                  if (resolved) setOnboardingPanoptoCustomDate(resolved);
+                                }
+                              }}
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+                        {onboardingPanoptoPreset === 'custom' && (
+                          <div className="panopto-custom-date-row">
+                            <input
+                              type="date"
+                              id="onboarding-panopto-custom-date"
+                              className="panopto-date-input"
+                              value={onboardingPanoptoCustomDate}
+                              max={computePanoptoDateDaysAgo(0)}
+                              onChange={(e) => setOnboardingPanoptoCustomDate(e.target.value)}
+                              dir="ltr"
+                            />
+                          </div>
+                        )}
+                        {onboardingPanoptoPreset === 'all' ? (
+                          <div className="panopto-all-warning-banner" role="note">
+                            <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                            <span>{t('panopto_all_past_warning')}</span>
+                          </div>
+                        ) : (
+                          <div className="panopto-date-hint">
+                            {t('panopto_sync_from_active_hint').replace('{date}', formattedPreview)}
+                          </div>
+                        )}
                       </div>
                     )}
-                    <div className="panopto-date-hint">
-                      {resolvedPreview
-                        ? t('panopto_sync_from_active_hint').replace('{date}', formattedPreview)
-                        : t('panopto_sync_from_all_hint')}
-                    </div>
+
+                    {!onboardingPanoptoPickerOpen && onboardingPanoptoPreset === 'all' && (
+                      <div className="panopto-all-warning-banner" role="note" style={{ marginTop: '0.45rem' }}>
+                        <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                        <span>{t('panopto_all_past_warning')}</span>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -3029,44 +3403,6 @@ export default function App() {
               </svg>
               <span>{t('signing_in_to_moodle')}</span>
             </span>
-          </div>
-        )}
-
-        {labModalCourse && (
-          <div className="modal-overlay" onClick={() => setLabModalCourse(null)}>
-            <div
-              className="modal-content glass-panel"
-              style={{ maxWidth: '480px', padding: '2rem', textAlign: currentLang === 'he' ? 'right' : 'left' }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem' }}>
-                <FlaskIcon size={26} style={{ color: 'var(--primary)' }} />
-                <div>
-                  <h3 style={{ margin: 0, fontSize: '1.25rem' }}>{t('lab_detected_title')}</h3>
-                  <span style={{ fontSize: '0.9rem', color: 'var(--primary)' }}>{labModalCourse.name}</span>
-                </div>
-              </div>
-              <p style={{ margin: '1rem 0 1.5rem', color: 'var(--text-secondary)', fontSize: '0.95rem', lineHeight: '1.5' }}>
-                {t('lab_detected_desc')}
-              </p>
-              <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
-                <button
-                  className="secondary-btn btn-sm"
-                  onClick={() => setLabModalCourse(null)}
-                >
-                  {t('lab_detected_keep_btn')}
-                </button>
-                <button
-                  className="primary-btn btn-sm"
-                  onClick={() => {
-                    handleConfirmHideLabAssignments(labModalCourse.id);
-                    setLabModalCourse(null);
-                  }}
-                >
-                  {t('lab_detected_hide_btn')}
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
@@ -3427,6 +3763,7 @@ export default function App() {
                       setActiveTab('assignments');
                     }}
                     syncResult={mergedSyncView || syncResult}
+                    isSyncing={loading || isSyncing}
                     onToggleCompleted={handleToggleCompleted}
                     onToggleHidden={handleToggleHidden}
                     onLabDetected={(id, name) => setLabModalCourse({ id, name })}
@@ -3502,6 +3839,27 @@ export default function App() {
                     hasPanoptoPermission={hasPanoptoPermission}
                     onRequestPanoptoPermission={handleRequestPanoptoPermission}
                     onOpenSettings={() => setActiveTab('settings')}
+                    onEnablePanoptoWithDate={async (syncFromDate: string | null) => {
+                      if (!settings) return;
+                      if (typeof browser !== 'undefined' && browser.permissions?.request) {
+                        try {
+                          const hasPerm = await browser.permissions.contains({ origins: PANOPTO_ORIGINS });
+                          if (!hasPerm) {
+                            const granted = await browser.permissions.request({ origins: PANOPTO_ORIGINS });
+                            setHasPanoptoPermission(granted);
+                          } else {
+                            setHasPanoptoPermission(true);
+                          }
+                        } catch (err) {
+                          console.warn('[Panopto] Error requesting permissions:', err);
+                        }
+                      }
+                      const normalized = normalizePanoptoSyncFromDate(syncFromDate);
+                      const updated = { ...settings, panoptoEnabled: true, panoptoSyncFromDate: normalized };
+                      setSettingsState(updated);
+                      await setSettings({ panoptoEnabled: true, panoptoSyncFromDate: normalized });
+                      handleManualSync();
+                    }}
                     focusedRecordingId={focusedRecordingId}
                     onClearFocusedRecording={() => setFocusedRecordingId(null)}
                     onFocusAssignment={(assignId) => {
@@ -3586,6 +3944,7 @@ export default function App() {
                     }}
                     onUpdatePanoptoSyncFromDate={async (nextDate: string | null) => {
                       if (!settings) return;
+                      setPanoptoJustEnabled(false);
                       const normalizedNext = normalizePanoptoSyncFromDate(nextDate);
                       const prevDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
                       const updated = { ...settings, panoptoSyncFromDate: normalizedNext };
@@ -3607,6 +3966,7 @@ export default function App() {
                     }}
                     onTogglePanopto={async (enabled: boolean) => {
                       if (!settings) return;
+                      const wasDisabled = !(settings.panoptoEnabled ?? true);
                       if (enabled && typeof browser !== 'undefined' && browser.permissions?.request) {
                         try {
                           const hasPerm = await browser.permissions.contains({ origins: PANOPTO_ORIGINS });
@@ -3620,13 +3980,27 @@ export default function App() {
                           console.warn('[Panopto] Error requesting permissions:', err);
                         }
                       }
-                      const updated = { ...settings, panoptoEnabled: enabled };
+                      const shouldDefaultDate = enabled && wasDisabled && !settings.panoptoSyncFromDate;
+                      const nextSyncFromDate = shouldDefaultDate
+                        ? computePanoptoDateDaysAgo(14)
+                        : settings.panoptoSyncFromDate;
+                      setPanoptoJustEnabled(shouldDefaultDate);
+                      const updated = {
+                        ...settings,
+                        panoptoEnabled: enabled,
+                        panoptoSyncFromDate: nextSyncFromDate,
+                      };
                       setSettingsState(updated);
-                      await setSettings(updated);
+                      await setSettings(
+                        shouldDefaultDate
+                          ? { panoptoEnabled: enabled, panoptoSyncFromDate: nextSyncFromDate }
+                          : { panoptoEnabled: enabled }
+                      );
                       if (enabled) {
                         handleManualSync();
                       }
                     }}
+                    panoptoJustEnabled={panoptoJustEnabled}
                     onToggleNotifications={async (enabled: boolean) => {
                       if (!settings) return;
                       const updated = { ...settings, notificationsEnabled: enabled };
@@ -5047,7 +5421,7 @@ function DashboardTab({
   showHiddenZoomCourseIds: _showHiddenZoomCourseIds,
   onToggleShowHiddenZoom: _onToggleShowHiddenZoom,
   trackedCourseIds,
-  enrolledCourses: _enrolledCourses,
+  enrolledCourses,
   onUpdateColor: _onUpdateColor,
   onUpdateCustomName: _onUpdateCustomName,
   onUpdatePanopto: _onUpdatePanopto,
@@ -5056,6 +5430,7 @@ function DashboardTab({
   onGoToCourse,
   onViewCourseAssignments,
   syncResult,
+  isSyncing = false,
   onToggleCompleted,
   onToggleHidden,
   onLabDetected: _onLabDetected,
@@ -5091,6 +5466,7 @@ function DashboardTab({
   onGoToCourse: (courseId: number) => void;
   onViewCourseAssignments: (courseId: number) => void;
   syncResult: SyncResult | null;
+  isSyncing?: boolean;
   onToggleCompleted?: (assignmentId: number | string) => void;
   onToggleHidden?: (assignmentId: number | string) => void;
   onLabDetected?: (id: number, name: string) => void;
@@ -5162,6 +5538,8 @@ function DashboardTab({
   };
 
 
+
+  const isInitialSync = Boolean(isSyncing && !syncResult);
 
   const visibleAssignments = assignments.filter((a) => !isActivityHidden(a, settings?.hiddenAssignments));
   const now = new Date();
@@ -5449,11 +5827,26 @@ function DashboardTab({
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 11 12 14 22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
                   <span>{t('upcoming_tasks')}</span>
                 </div>
-                <span className="queue-count">{upcomingTasks.length} {t('tasks_count')}</span>
+                <span className="queue-count">
+                  {isInitialSync ? t('syncing') : `${upcomingTasks.length} ${t('tasks_count')}`}
+                </span>
               </div>
 
               <div className="queue-list">
-                {upcomingTasks.length === 0 ? (
+                {isInitialSync ? (
+                  <div className="skeleton-list" aria-busy="true" aria-label={t('initial_sync_loading')}>
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="skeleton-card skeleton-queue-item">
+                        <span className="skeleton-dot" />
+                        <div className="skeleton-texts">
+                          <span className="skeleton-line skeleton-line-short" />
+                          <span className="skeleton-line skeleton-line-long" />
+                        </div>
+                        <span className="skeleton-pill" />
+                      </div>
+                    ))}
+                  </div>
+                ) : upcomingTasks.length === 0 ? (
                   <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem', textAlign: 'center', padding: '1.5rem 0' }}>
                     {t('all_caught_up')}
                   </div>
@@ -5793,11 +6186,26 @@ function DashboardTab({
                 </svg>
                 <span>{t('catch_up_title')}</span>
               </div>
-              <span className="queue-count">{unwatchedCatchUpRecordings.length} {t('tasks_count')}</span>
+              <span className="queue-count">
+                {isInitialSync ? t('syncing') : `${unwatchedCatchUpRecordings.length} ${t('tasks_count')}`}
+              </span>
             </div>
 
             <div className="queue-list">
-              {unwatchedCatchUpRecordings.length === 0 ? (
+              {isInitialSync ? (
+                <div className="skeleton-list" aria-busy="true" aria-label={t('initial_sync_loading')}>
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="skeleton-card skeleton-queue-item">
+                      <span className="skeleton-dot" />
+                      <div className="skeleton-texts">
+                        <span className="skeleton-line skeleton-line-short" />
+                        <span className="skeleton-line skeleton-line-long" />
+                      </div>
+                      <span className="skeleton-pill" />
+                    </div>
+                  ))}
+                </div>
+              ) : unwatchedCatchUpRecordings.length === 0 ? (
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem', textAlign: 'center', padding: '1.5rem 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.35rem' }}>
                   <CheckIcon size={14} />
                   <span>{t('all_recordings_watched')}</span>
@@ -6053,7 +6461,21 @@ function DashboardTab({
         </div>
 
         <div className={`courses-rows-container ${coursesViewMode === 'cards' ? 'courses-cards-grid' : ''} ${(tourStep === 3 && activeMeetings.length === 0) || tourStep === 5 ? 'tour-highlight' : ''}`}>
-          {displayCourseIds.length === 0 ? (
+          {isInitialSync && displayCourseIds.length === 0 ? (
+            [0, 1, 2].map((i) => (
+              <div key={i} className={`course-row-card glass-panel skeleton-card skeleton-course-card ${coursesViewMode === 'cards' ? 'course-grid-card' : ''}`} aria-busy="true">
+                <div className="skeleton-course-header">
+                  <span className="skeleton-dot" />
+                  <div className="skeleton-texts">
+                    <span className="skeleton-line skeleton-line-medium" />
+                    <span className="skeleton-line skeleton-line-short" />
+                  </div>
+                </div>
+                <span className="skeleton-line skeleton-line-long" />
+                <span className="skeleton-line skeleton-line-bar" />
+              </div>
+            ))
+          ) : displayCourseIds.length === 0 ? (
             <div className="empty-state">{t('empty_state_pending')}</div>
           ) : (
             displayCourseIds.map((cid, idx) => {
@@ -6124,8 +6546,37 @@ function DashboardTab({
               const nextTaskDue = nextTaskDueInfo ? nextTaskDueInfo.deadlineText : '';
               const nextTaskColorClass = nextTaskDueInfo?.timeColorClass || '';
 
-              const rawCourseName = courseAssigns[0]?.courseName || courseMeetings[0]?.courseName || `Course ${cid}`;
+              const enrolledMatch = enrolledCourses?.find((c: any) => c.id === cid);
+              const rawCourseName =
+                courseAssigns[0]?.courseName ||
+                courseMeetings[0]?.courseName ||
+                enrolledMatch?.fullname ||
+                `Course ${cid}`;
               const courseDisplayName = getCourseDisplayName(cid, rawCourseName);
+
+              if (isInitialSync) {
+                return (
+                  <div
+                    key={cid}
+                    className={`course-row-card glass-panel skeleton-card skeleton-course-card ${coursesViewMode === 'cards' ? 'course-grid-card' : ''}`}
+                    style={{ borderInlineStartColor: color }}
+                    aria-busy="true"
+                  >
+                    <div className="course-card-row-top">
+                      <div className="course-card-title-group">
+                        <span className="course-color-dot" style={{ backgroundColor: color }} />
+                        <div className="course-card-titles">
+                          <h4 className="course-row-title" style={{ color }} title={courseDisplayName}>
+                            {courseDisplayName}
+                          </h4>
+                        </div>
+                      </div>
+                    </div>
+                    <span className="skeleton-line skeleton-line-long" />
+                    <span className="skeleton-line skeleton-line-bar" />
+                  </div>
+                );
+              }
 
               return (
                 <div
@@ -7405,6 +7856,7 @@ function RecordingsTab({
   hasPanoptoPermission = true,
   onRequestPanoptoPermission,
   onOpenSettings,
+  onEnablePanoptoWithDate,
   focusedRecordingId,
   onClearFocusedRecording,
   onFocusAssignment,
@@ -7421,6 +7873,7 @@ function RecordingsTab({
   hasPanoptoPermission?: boolean;
   onRequestPanoptoPermission?: () => void;
   onOpenSettings?: () => void;
+  onEnablePanoptoWithDate?: (syncFromDate: string | null) => Promise<void>;
   focusedRecordingId?: string | null;
   onClearFocusedRecording?: () => void;
   onFocusAssignment?: (assignmentId: number) => void;
@@ -7435,6 +7888,9 @@ function RecordingsTab({
   const [showHiddenDrawer, setShowHiddenDrawer] = useState<boolean>(false);
   const [activeFocusedRecId, setActiveFocusedRecId] = useState<string | null>(null);
   const [alsoShowAssignments, setAlsoShowAssignments] = useState<boolean>(false);
+  const [enablePickerOpen, setEnablePickerOpen] = useState<boolean>(false);
+  const [enablePreset, setEnablePreset] = useState<PanoptoStartPreset>('14d');
+  const [enableCustomDate, setEnableCustomDate] = useState<string>(() => computePanoptoDateDaysAgo(14));
   const [showCalendarView, setShowCalendarView] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('noodle_show_recordings_calendar_view');
@@ -7635,6 +8091,14 @@ function RecordingsTab({
   }
 
   if (!settings?.panoptoEnabled) {
+    const resolvedEnableDate = resolvePanoptoPresetDate(enablePreset, enableCustomDate);
+    const formattedEnableDate = formatPanoptoDateForDisplay(resolvedEnableDate, lang);
+    const enablePresets: { key: PanoptoStartPreset; label: string }[] = [
+      { key: '7d', label: t('panopto_preset_7d') },
+      { key: '14d', label: t('panopto_preset_14d') },
+      { key: 'all', label: t('panopto_preset_all_past') },
+      { key: 'custom', label: t('panopto_preset_custom') },
+    ];
     return (
       <div className="tab-recordings">
         <div className="glass-panel empty-state panopto-disabled-empty-card" style={{ padding: '3rem 2rem', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.85rem' }}>
@@ -7645,7 +8109,96 @@ function RecordingsTab({
           <p style={{ margin: 0, maxWidth: '460px', color: 'var(--text-secondary)' }}>
             {t('panopto_disabled_tab_desc')}
           </p>
-          {onOpenSettings && (
+
+          {onEnablePanoptoWithDate && !enablePickerOpen && (
+            <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => {
+                  if (settings?.panoptoSyncFromDate) {
+                    onEnablePanoptoWithDate(settings.panoptoSyncFromDate);
+                  } else {
+                    setEnablePickerOpen(true);
+                  }
+                }}
+              >
+                {t('panopto_enable_now_btn')}
+              </button>
+              {onOpenSettings && (
+                <button type="button" className="secondary-btn" onClick={onOpenSettings}>
+                  {t('open_settings_btn')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {onEnablePanoptoWithDate && enablePickerOpen && (
+            <div className="panopto-onboarding-date-card glass-panel" style={{ maxWidth: '460px', marginTop: '0.5rem' }}>
+              <div className="panopto-onboarding-date-header">
+                <VideoIcon size={15} />
+                <strong>{t('panopto_onboarding_sync_from_title')}</strong>
+              </div>
+              <div className="panopto-date-presets">
+                {enablePresets.map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    className={`panopto-preset-btn ${enablePreset === p.key ? 'active' : ''}`}
+                    onClick={() => {
+                      setEnablePreset(p.key);
+                      if (p.key !== 'custom' && p.key !== 'all') {
+                        const resolved = resolvePanoptoPresetDate(p.key, enableCustomDate);
+                        if (resolved) setEnableCustomDate(resolved);
+                      }
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {enablePreset === 'custom' && (
+                <div className="panopto-custom-date-row">
+                  <input
+                    type="date"
+                    className="panopto-date-input"
+                    value={enableCustomDate}
+                    max={computePanoptoDateDaysAgo(0)}
+                    onChange={(e) => setEnableCustomDate(e.target.value)}
+                    dir="ltr"
+                  />
+                </div>
+              )}
+              {enablePreset === 'all' ? (
+                <div className="panopto-all-warning-banner" role="note">
+                  <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                  <span>{t('panopto_all_past_warning')}</span>
+                </div>
+              ) : (
+                <div className="panopto-date-hint">
+                  {t('panopto_sync_from_active_hint').replace('{date}', formattedEnableDate)}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.45rem' }}>
+                <button
+                  type="button"
+                  className="secondary-btn btn-sm"
+                  onClick={() => setEnablePickerOpen(false)}
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn btn-sm"
+                  onClick={() => onEnablePanoptoWithDate(resolvedEnableDate)}
+                >
+                  {t('panopto_confirm_enable_btn')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!onEnablePanoptoWithDate && onOpenSettings && (
             <button type="button" className="primary-btn" onClick={onOpenSettings}>
               {t('open_settings_btn')}
             </button>
@@ -8105,6 +8658,7 @@ function SettingsTab({
   onTogglePanopto,
   onTogglePanoptoFolderOverride,
   onUpdatePanoptoSyncFromDate,
+  panoptoJustEnabled = false,
   onToggleNotifications,
   onAddMockCourse,
   tourStep,
@@ -8141,6 +8695,7 @@ function SettingsTab({
   onTogglePanopto?: (enabled: boolean) => void;
   onTogglePanoptoFolderOverride?: (enabled: boolean) => void;
   onUpdatePanoptoSyncFromDate?: (date: string | null) => void;
+  panoptoJustEnabled?: boolean;
   onToggleNotifications?: (enabled: boolean) => void;
   onAddMockCourse?: () => void;
   t: (key: any) => string;
@@ -8732,7 +9287,10 @@ function SettingsTab({
           };
           const formattedActive = formatPanoptoDateForDisplay(currentFromDate, lang);
           return (
-            <div className="panopto-sync-from-setting" style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem' }}>
+            <div
+              className={`panopto-sync-from-setting ${panoptoJustEnabled ? 'panopto-sync-from-highlighted' : ''}`}
+              style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem' }}
+            >
               <div style={{ marginBottom: '0.55rem' }}>
                 <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
                   {t('panopto_sync_from_title')}
@@ -8788,11 +9346,16 @@ function SettingsTab({
                   aria-label={t('panopto_sync_from_title')}
                 />
               </div>
-              <div className="panopto-date-hint">
-                {currentFromDate
-                  ? t('panopto_sync_from_active_hint').replace('{date}', formattedActive)
-                  : t('panopto_sync_from_all_hint')}
-              </div>
+              {!currentFromDate ? (
+                <div className="panopto-all-warning-banner" role="note" style={{ marginTop: '0.5rem' }}>
+                  <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                  <span>{t('panopto_all_past_warning')}</span>
+                </div>
+              ) : (
+                <div className="panopto-date-hint">
+                  {t('panopto_sync_from_active_hint').replace('{date}', formattedActive)}
+                </div>
+              )}
             </div>
           );
         })()}
