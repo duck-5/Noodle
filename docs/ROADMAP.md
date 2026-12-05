@@ -8,7 +8,7 @@ This roadmap organizes Noodle's upcoming work around **student adoption**: getti
 
 ---
 
-## Milestone 1: Extension Distributable v1 (`extension-launch`)
+## Milestone 1: Extension Distributable v1 (`extension-launch`) — COMPLETED (`#44`–`#56`)
 *Goal: Ship a browser extension & landing page that any TAU student can install from WhatsApp, connect safely, and immediately love on day one and week one.*
 
 ### Tier 1A — The First 60 Seconds (Install -> Wow)
