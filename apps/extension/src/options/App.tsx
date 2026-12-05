@@ -20,6 +20,7 @@ import type {
 } from '@tautracker/moodle-client';
 import {
   parseTauCourseMetadata,
+  buildSafeCourseDisplayNameMap,
   MoodleClient,
   isValidIsraeliId,
   isZoomUrl,
@@ -1154,6 +1155,8 @@ export default function App() {
   const [showDisconnectModal, setShowDisconnectModal] = useState<boolean>(false);
   const [deletePermanently, setDeletePermanently] = useState<boolean>(false);
   const [isManageModalOpen, setIsManageModalOpen] = useState<boolean>(false);
+  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState<boolean>(false);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState<boolean>(false);
 
 
 
@@ -2916,8 +2919,97 @@ export default function App() {
     return settings?.coursesColorMap[courseId] || '#e07a5f';
   };
 
+  const safeCourseNameMap = useMemo(() => {
+    const allById = new Map<number, string>();
+    for (const c of availableCourses) {
+      if (c && typeof c.id === 'number' && c.fullname) {
+        allById.set(c.id, c.fullname);
+      }
+    }
+    for (const a of assignmentsList) {
+      if (!allById.has(a.courseId) && a.courseName) {
+        allById.set(a.courseId, a.courseName);
+      }
+    }
+    for (const f of filesList) {
+      if (!allById.has(f.courseId) && f.courseName) {
+        allById.set(f.courseId, f.courseName);
+      }
+    }
+    for (const r of recordingsList) {
+      if (!allById.has(r.courseId) && r.courseName) {
+        allById.set(r.courseId, r.courseName);
+      }
+    }
+    const allList = Array.from(allById.entries()).map(([id, name]) => ({ id, name }));
+    if (trackedCourseIds.length === 0) {
+      return buildSafeCourseDisplayNameMap(allList);
+    }
+    const trackedSet = new Set(trackedCourseIds);
+    const trackedList = allList.filter((item) => trackedSet.has(item.id));
+    const untrackedList = allList.filter((item) => !trackedSet.has(item.id));
+    return {
+      ...buildSafeCourseDisplayNameMap(untrackedList),
+      ...buildSafeCourseDisplayNameMap(trackedList),
+    };
+  }, [availableCourses, assignmentsList, filesList, recordingsList, trackedCourseIds]);
+
   const getCourseDisplayName = (courseId: number, defaultName: string) => {
-    return settings?.coursesCustomNames[courseId] || defaultName;
+    const customName = settings?.coursesCustomNames[courseId];
+    if (customName) return customName;
+    if (!defaultName) return '';
+    return safeCourseNameMap[courseId] || defaultName;
+  };
+
+  const buildDiagnosticsPayload = () => {
+    let version = 'unknown';
+    try {
+      version = browser.runtime.getManifest().version || 'unknown';
+    } catch {
+      // Ignore outside extension runtime
+    }
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    let browserFamily = 'Unknown';
+    if (/Zen\//i.test(ua)) browserFamily = 'Zen';
+    else if (/Firefox\//i.test(ua)) browserFamily = 'Firefox';
+    else if (/Edg\//i.test(ua)) browserFamily = 'Edge';
+    else if (/OPR\//i.test(ua)) browserFamily = 'Opera';
+    else if (/Chrome\//i.test(ua)) browserFamily = 'Chrome';
+    else if (/Safari\//i.test(ua)) browserFamily = 'Safari';
+
+    const platform = typeof navigator !== 'undefined' ? (navigator.platform || 'unknown') : 'unknown';
+    const payload = {
+      app: 'Noodle Extension',
+      version,
+      browser: browserFamily,
+      platform,
+      trackedCoursesCount: trackedCourseIds.length,
+      panoptoEnabled: Boolean(settings?.panoptoEnabled),
+      lastSyncAt: syncResult?.syncedAt || null,
+      lastSyncErrorCount: Array.isArray(syncResult?.errors) ? syncResult.errors.length : 0,
+    };
+    return JSON.stringify(payload, null, 2);
+  };
+
+  const handleCopyDiagnostics = async () => {
+    const text = buildDiagnosticsPayload();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+    setDiagnosticsCopied(true);
+    setTimeout(() => setDiagnosticsCopied(false), 2500);
   };
 
   const currentLang = settings?.language || 'he';
@@ -3568,6 +3660,18 @@ export default function App() {
           )}
 
           <div className="sidebar-footer">
+            <button
+              type="button"
+              className="text-btn sidebar-feedback-btn"
+              onClick={() => {
+                setDiagnosticsCopied(false);
+                setIsFeedbackModalOpen(true);
+              }}
+              title={t('send_feedback')}
+            >
+              <MessageSquareIcon size={15} />
+              <span>{t('send_feedback')}</span>
+            </button>
             <a
               href="https://noodle.mantin.dev/"
               target="_blank"
@@ -3611,21 +3715,27 @@ export default function App() {
             <main className="main-content">
               <header className="content-header">
                 <div className="header-title">
-                  <h2>
-                    {selectedCourseId !== null
-                      ? getCourseDisplayName(
-                        selectedCourseId,
-                        assignmentsList.find((a) => a.courseId === selectedCourseId)?.courseName ||
-                        filesList.find((f) => f.courseId === selectedCourseId)?.courseName ||
-                        `Course ${selectedCourseId}`
-                      )
-                      : t(activeTab as any)}
-                  </h2>
-                  <p className="subtitle">
-                    {t('last_synced')}: {syncResult ? new Date(syncResult.syncedAt).toLocaleString() : t('never')}
-                  </p>
+                  {(() => {
+                    const selectedRawName =
+                      selectedCourseId !== null
+                        ? assignmentsList.find((a) => a.courseId === selectedCourseId)?.courseName ||
+                          filesList.find((f) => f.courseId === selectedCourseId)?.courseName ||
+                          availableCourses.find((c) => c.id === selectedCourseId)?.fullname ||
+                          `Course ${selectedCourseId}`
+                        : undefined;
+                    return (
+                      <h2 title={selectedRawName}>
+                        {selectedCourseId !== null && selectedRawName
+                          ? getCourseDisplayName(selectedCourseId, selectedRawName)
+                          : t(activeTab as any)}
+                      </h2>
+                    );
+                  })()}
                 </div>
-                <div className="header-actions" style={{ position: 'relative', display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                <div className="header-actions" style={{ position: 'relative', display: 'flex', gap: '0.65rem', alignItems: 'center' }}>
+                  <span className="header-last-synced">
+                    {t('last_synced')}: {syncResult ? new Date(syncResult.syncedAt).toLocaleString() : t('never')}
+                  </span>
                   <button
                     className={`primary-btn btn-sm header-sync-btn ${tourStep === 1 ? 'tour-highlight' : ''}`}
                     onClick={() => {
@@ -3773,6 +3883,7 @@ export default function App() {
                     googleSyncLoading={googleSyncLoading}
                     onToggleRecordingWatched={handleToggleRecordingWatched}
                     onToggleRecordingHidden={handleToggleRecordingHidden}
+                    onToggleTrackHost={handleToggleTrackHost}
                     groupedCoursesResult={groupedCoursesResult}
                     hasPanoptoPermission={hasPanoptoPermission}
                     onRequestPanoptoPermission={handleRequestPanoptoPermission}
@@ -4156,6 +4267,81 @@ export default function App() {
                 </button>
                 <button className="primary-btn btn-sm" style={{ background: 'var(--error-color, #ef4444)' }} onClick={confirmDisconnect}>
                   {t('disconnect_confirm_btn')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isFeedbackModalOpen && (
+          <div className="modal-overlay" onClick={() => setIsFeedbackModalOpen(false)}>
+            <div
+              className="modal-content glass-panel feedback-modal"
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="feedback-modal-title"
+            >
+              <div className="feedback-modal-header">
+                <h3 id="feedback-modal-title" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <MessageSquareIcon size={17} style={{ color: 'var(--primary)' }} />
+                  <span>{t('feedback_modal_title')}</span>
+                </h3>
+                <button
+                  type="button"
+                  className="tour-close-btn"
+                  onClick={() => setIsFeedbackModalOpen(false)}
+                  aria-label={t('cancel_btn')}
+                  style={{ fontSize: '1.15rem', cursor: 'pointer' }}
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="feedback-modal-desc">
+                {t('feedback_modal_desc')}
+              </p>
+              <div className="feedback-modal-actions">
+                <a
+                  href="mailto:noodle.d3v@gmail.com?subject=Noodle%20Feedback"
+                  className="primary-btn btn-sm feedback-action-link"
+                >
+                  <MailIcon size={14} />
+                  <span>{t('feedback_email_btn')}</span>
+                </a>
+                <button
+                  type="button"
+                  className={`secondary-btn btn-sm feedback-copy-btn ${diagnosticsCopied ? 'is-copied' : ''}`}
+                  onClick={handleCopyDiagnostics}
+                >
+                  {diagnosticsCopied ? <CheckIcon size={14} /> : (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                  )}
+                  <span>{diagnosticsCopied ? t('copied_btn') : t('feedback_copy_diagnostics_btn')}</span>
+                </button>
+              </div>
+              <p className="feedback-modal-privacy">
+                <ShieldIcon size={13} />
+                <span>{t('feedback_diagnostics_privacy_note')}</span>
+              </p>
+              <div className="feedback-modal-footer">
+                <a
+                  href="https://noodle.mantin.dev/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="feedback-secondary-link"
+                >
+                  <span>noodle.mantin.dev</span>
+                  <ExternalLinkIcon size={12} />
+                </a>
+                <button
+                  type="button"
+                  className="secondary-btn btn-sm"
+                  onClick={() => setIsFeedbackModalOpen(false)}
+                >
+                  {t('cancel_btn')}
                 </button>
               </div>
             </div>
@@ -4629,6 +4815,25 @@ const QuestionCircleIcon = ({ size = 12, style }: { size?: number; style?: React
     <circle cx="12" cy="12" r="10" />
     <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
     <line x1="12" y1="17" x2="12.01" y2="17" />
+  </svg>
+);
+
+const InfoIcon = ({ size = 13, style }: { size?: number; style?: React.CSSProperties }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    style={{ verticalAlign: 'middle', flexShrink: 0, ...style }}
+  >
+    <circle cx="12" cy="12" r="10" />
+    <line x1="12" y1="16" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12.01" y2="8" />
   </svg>
 );
 
@@ -5405,6 +5610,111 @@ function CoursesConfigTable({
   );
 }
 
+const DISMISSED_LECTURER_PROMPTS_KEY = 'noodle_dismissed_lecturer_prompts';
+
+interface MultiHostCoursePrompt {
+  courseId: number;
+  rawCourseName: string;
+  totalRecordings: number;
+  hosts: Array<{
+    hostName: string;
+    recordingType: PanoptoRecordingType;
+    count: number;
+  }>;
+}
+
+function loadDismissedLecturerPromptIds(): Set<number> {
+  try {
+    const raw = localStorage.getItem(DISMISSED_LECTURER_PROMPTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is number => typeof v === 'number'));
+    }
+  } catch {
+    // Ignore storage parse failures
+  }
+  return new Set();
+}
+
+function saveDismissedLecturerPromptIds(ids: Set<number>): void {
+  try {
+    localStorage.setItem(DISMISSED_LECTURER_PROMPTS_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+function getMultiHostCoursePrompts(
+  recordings: PanoptoRecording[],
+  coursesPanoptoStaff: Record<number, CoursePanoptoStaffEntry[]> | undefined,
+  dismissedCourseIds: Set<number>,
+  maxCourses?: number
+): MultiHostCoursePrompt[] {
+  const byCourse = new Map<
+    number,
+    {
+      rawCourseName: string;
+      totalRecordings: number;
+      hostMap: Map<string, { hostName: string; lectureCount: number; recitationCount: number; total: number }>;
+    }
+  >();
+
+  for (const rec of recordings) {
+    const hostRaw = (rec.host || '').trim();
+    if (!hostRaw) continue;
+    const norm = normalizePersonName(hostRaw);
+    if (!norm) continue;
+
+    if (dismissedCourseIds.has(rec.courseId)) continue;
+    const configuredStaff =
+      coursesPanoptoStaff?.[rec.courseId] ||
+      (coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(rec.courseId)];
+    if (Array.isArray(configuredStaff) && configuredStaff.length > 0) continue;
+
+    let entry = byCourse.get(rec.courseId);
+    if (!entry) {
+      entry = {
+        rawCourseName: rec.courseName || `Course ${rec.courseId}`,
+        totalRecordings: 0,
+        hostMap: new Map(),
+      };
+      byCourse.set(rec.courseId, entry);
+    }
+    entry.totalRecordings += 1;
+
+    let hostStats = entry.hostMap.get(norm);
+    if (!hostStats) {
+      hostStats = { hostName: hostRaw, lectureCount: 0, recitationCount: 0, total: 0 };
+      entry.hostMap.set(norm, hostStats);
+    }
+    hostStats.total += 1;
+    if (rec.type === 'Recitation') hostStats.recitationCount += 1;
+    else hostStats.lectureCount += 1;
+  }
+
+  const prompts: MultiHostCoursePrompt[] = [];
+  for (const [courseId, entry] of byCourse.entries()) {
+    if (entry.hostMap.size <= 1) continue;
+    const hosts = Array.from(entry.hostMap.values())
+      .sort((a, b) => b.total - a.total || a.hostName.localeCompare(b.hostName))
+      .map((h) => ({
+        hostName: h.hostName,
+        recordingType: (h.recitationCount > h.lectureCount ? 'Recitation' : 'Lecture') as PanoptoRecordingType,
+        count: h.total,
+      }));
+    prompts.push({
+      courseId,
+      rawCourseName: entry.rawCourseName,
+      totalRecordings: entry.totalRecordings,
+      hosts,
+    });
+  }
+
+  prompts.sort((a, b) => b.totalRecordings - a.totalRecordings || a.courseId - b.courseId);
+  return typeof maxCourses === 'number' ? prompts.slice(0, maxCourses) : prompts;
+}
+
 // 1. DASHBOARD TAB
 function DashboardTab({
   assignments,
@@ -5440,6 +5750,7 @@ function DashboardTab({
   googleSyncLoading,
   onToggleRecordingWatched,
   onToggleRecordingHidden,
+  onToggleTrackHost,
   groupedCoursesResult,
   hasPanoptoPermission = true,
   onRequestPanoptoPermission,
@@ -5476,6 +5787,7 @@ function DashboardTab({
   googleSyncLoading?: boolean;
   onToggleRecordingWatched?: (recordingId: string) => void;
   onToggleRecordingHidden?: (recordingId: string) => void;
+  onToggleTrackHost?: (courseId: number, hostName: string, recordingType: PanoptoRecordingType) => void;
   groupedCoursesResult?: GroupedCoursesResult;
   hasPanoptoPermission?: boolean;
   onRequestPanoptoPermission?: () => void;
@@ -5492,10 +5804,13 @@ function DashboardTab({
       return 'cards';
     }
   });
-  const [semesterProgressMode, setSemesterProgressMode] = useState<'lectures' | 'recitations' | 'assignments' | 'total' | 'all'>(() => {
+  const [semesterProgressMode, setSemesterProgressMode] = useState<'assignments' | 'recordings' | 'total' | 'all'>(() => {
     try {
       const saved = localStorage.getItem('noodle_semester_progress_mode');
-      if (saved === 'lectures' || saved === 'recitations' || saved === 'assignments' || saved === 'total' || saved === 'all') {
+      if (saved === 'lectures' || saved === 'recitations' || saved === 'recordings') {
+        return 'recordings';
+      }
+      if (saved === 'assignments' || saved === 'total' || saved === 'all') {
         return saved;
       }
       return 'total';
@@ -5503,6 +5818,16 @@ function DashboardTab({
       return 'total';
     }
   });
+  const [dismissedLecturerCourseIds, setDismissedLecturerCourseIds] = useState<Set<number>>(() => loadDismissedLecturerPromptIds());
+
+  const handleDismissLecturerPrompt = (courseId: number) => {
+    setDismissedLecturerCourseIds((prev) => {
+      const next = new Set(prev);
+      next.add(courseId);
+      saveDismissedLecturerPromptIds(next);
+      return next;
+    });
+  };
 
   const displayCourseIds = useMemo(() => {
     const multiPortalGroups = (groupedCoursesResult?.academicCourses || []).filter((u: any) => u.subCourses.length > 1);
@@ -5528,7 +5853,7 @@ function DashboardTab({
     }
   };
 
-  const handleSetSemesterProgressMode = (mode: 'lectures' | 'recitations' | 'assignments' | 'total' | 'all') => {
+  const handleSetSemesterProgressMode = (mode: 'assignments' | 'recordings' | 'total' | 'all') => {
     setSemesterProgressMode(mode);
     try {
       localStorage.setItem('noodle_semester_progress_mode', mode);
@@ -5632,46 +5957,42 @@ function DashboardTab({
       return a.publishedDate.localeCompare(b.publishedDate);
     });
 
-  // Semester progress calculation across Lectures, Recitations, Assignments, and Total
-  const trackedLectures = isPanoptoActive ? allTrackedRecordings.filter((r) => r.type === 'Lecture') : [];
-  const trackedRecitations = isPanoptoActive ? allTrackedRecordings.filter((r) => r.type === 'Recitation') : [];
-  const totalLecturesCount = trackedLectures.length;
-  const completedLecturesCount = trackedLectures.filter((r) => watchedRecordingsSet.has(r.id)).length;
-  const lecturesPercent = totalLecturesCount > 0 ? Math.round((completedLecturesCount / totalLecturesCount) * 100) : 0;
+  const catchUpLecturerPrompts = useMemo(() => {
+    if (!isPanoptoActive || !onToggleTrackHost) return [];
+    const trackedNonHidden = (syncResult?.recordings || []).filter(
+      (r) => trackedCourseIds.includes(r.courseId) && !(settings?.hiddenRecordings || []).includes(r.id)
+    );
+    return getMultiHostCoursePrompts(
+      trackedNonHidden,
+      settings?.coursesPanoptoStaff,
+      dismissedLecturerCourseIds,
+      2
+    );
+  }, [
+    isPanoptoActive,
+    onToggleTrackHost,
+    syncResult?.recordings,
+    trackedCourseIds,
+    settings?.hiddenRecordings,
+    settings?.coursesPanoptoStaff,
+    dismissedLecturerCourseIds,
+  ]);
 
-  const totalRecitationsCount = trackedRecitations.length;
-  const completedRecitationsCount = trackedRecitations.filter((r) => watchedRecordingsSet.has(r.id)).length;
-  const recitationsPercent = totalRecitationsCount > 0 ? Math.round((completedRecitationsCount / totalRecitationsCount) * 100) : 0;
+  // Semester progress calculation across Assignments, Recordings, and Total
+  const trackedRecordingsForProgress = isPanoptoActive ? allTrackedRecordings : [];
+  const totalRecordingsCount = trackedRecordingsForProgress.length;
+  const completedRecordingsCount = trackedRecordingsForProgress.filter((r) => watchedRecordingsSet.has(r.id)).length;
+  const recordingsPercent = totalRecordingsCount > 0 ? Math.round((completedRecordingsCount / totalRecordingsCount) * 100) : 0;
 
   const totalAssignCount = visibleAssignments.length;
   const completedAssignCount = visibleAssignments.filter((a) => a.isCompleted).length;
   const assignPercent = totalAssignCount > 0 ? Math.round((completedAssignCount / totalAssignCount) * 100) : 0;
 
-  const totalOverallCount = totalLecturesCount + totalRecitationsCount + totalAssignCount;
-  const completedTotalCount = completedLecturesCount + completedRecitationsCount + completedAssignCount;
+  const totalOverallCount = totalRecordingsCount + totalAssignCount;
+  const completedTotalCount = completedRecordingsCount + completedAssignCount;
   const semProgressPercent = totalOverallCount > 0 ? Math.round((completedTotalCount / totalOverallCount) * 100) : 0;
 
   const semesterProgressCategories = [
-    {
-      key: 'lectures' as const,
-      label: t('lectures'),
-      completed: completedLecturesCount,
-      total: totalLecturesCount,
-      percent: lecturesPercent,
-      icon: <VideoIcon size={13} />,
-      fillClass: 'fill-lectures',
-      isTotal: false,
-    },
-    {
-      key: 'recitations' as const,
-      label: t('recitations'),
-      completed: completedRecitationsCount,
-      total: totalRecitationsCount,
-      percent: recitationsPercent,
-      icon: <BookOpenIcon size={13} />,
-      fillClass: 'fill-recitations',
-      isTotal: false,
-    },
     {
       key: 'assignments' as const,
       label: t('assignments'),
@@ -5680,6 +6001,16 @@ function DashboardTab({
       percent: assignPercent,
       icon: <AssignmentsIcon size={13} />,
       fillClass: 'fill-assignments',
+      isTotal: false,
+    },
+    {
+      key: 'recordings' as const,
+      label: t('recordings'),
+      completed: completedRecordingsCount,
+      total: totalRecordingsCount,
+      percent: recordingsPercent,
+      icon: <VideoIcon size={13} />,
+      fillClass: 'fill-recordings',
       isTotal: false,
     },
     {
@@ -5694,125 +6025,78 @@ function DashboardTab({
     },
   ];
   const activeSemesterProgressCategory =
-    semesterProgressCategories.find((item) => item.key === semesterProgressMode) ?? semesterProgressCategories[3];
+    semesterProgressCategories.find((item) => item.key === semesterProgressMode) ?? semesterProgressCategories[2];
+
+  const dashboardAlerts: Array<{
+    key: string;
+    tone: 'danger' | 'warning';
+    icon: React.ReactNode;
+    label: string;
+    tooltip: string;
+    actionLabel?: string;
+    onAction?: () => void;
+    actionDisabled?: boolean;
+  }> = [];
+
+  if (settings?.googleTasksEnabled && (!hasGoogleTasksToken || googleTasksAuthError)) {
+    dashboardAlerts.push({
+      key: 'google-tasks',
+      tone: 'danger',
+      icon: <WarningTriangleIcon size={14} />,
+      label: t('google_tasks_auth_warning_title'),
+      tooltip: t('google_tasks_auth_warning_desc'),
+      actionLabel: onSyncGoogle ? (googleSyncLoading ? t('syncing') : t('connect_now')) : undefined,
+      onAction: onSyncGoogle,
+      actionDisabled: googleSyncLoading,
+    });
+  }
+  if (isPanoptoActive && !hasPanoptoPermission) {
+    dashboardAlerts.push({
+      key: 'panopto-perm',
+      tone: 'warning',
+      icon: <VideoIcon size={14} />,
+      label: t('panopto_perm_needed_title'),
+      tooltip: t('panopto_perm_needed_desc'),
+      actionLabel: onRequestPanoptoPermission ? t('panopto_grant_perm_btn') : undefined,
+      onAction: onRequestPanoptoPermission,
+    });
+  }
+  if (localFsConfig?.enabled && localFsStatus?.state === 'needs_permission') {
+    dashboardAlerts.push({
+      key: 'local-fs',
+      tone: 'warning',
+      icon: <FolderIcon size={14} />,
+      label: t('local_fs_perm_banner_title'),
+      tooltip: t('local_fs_perm_banner_desc'),
+      actionLabel: onReconnectLocalFs ? t('local_fs_reconnect_btn') : undefined,
+      onAction: onReconnectLocalFs,
+    });
+  }
 
   return (
     <div className="tab-dashboard">
-      {settings?.googleTasksEnabled && (!hasGoogleTasksToken || googleTasksAuthError) && (
-        <div
-          className="google-tasks-auth-banner glass-panel"
-          style={{
-            marginBottom: '1rem',
-            padding: '0.85rem 1.25rem',
-            border: '1px solid rgba(239, 68, 68, 0.35)',
-            background: 'rgba(239, 68, 68, 0.1)',
-            borderRadius: 'var(--radius-lg)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '1rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <WarningTriangleIcon size={20} style={{ color: 'var(--accent-red, #ef4444)' }} />
-            <div>
-              <div style={{ fontWeight: 600, color: 'var(--accent-red, #ef4444)' }}>
-                {t('google_tasks_auth_warning_title')}
-              </div>
-              <div style={{ fontSize: '0.82rem', opacity: 0.85 }}>
-                {t('google_tasks_auth_warning_desc')}
-              </div>
-            </div>
-          </div>
-          {onSyncGoogle && (
-            <button
-              className="primary-btn btn-sm"
-              onClick={onSyncGoogle}
-              disabled={googleSyncLoading}
-              style={{ whiteSpace: 'nowrap' }}
+      {dashboardAlerts.length > 0 && (
+        <div className="dashboard-alert-strip glass-panel" role="status">
+          {dashboardAlerts.map((alert) => (
+            <div
+              key={alert.key}
+              className={`dashboard-alert-item tone-${alert.tone}`}
+              title={alert.tooltip}
             >
-              {googleSyncLoading ? t('syncing') : t('connect_now')}
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Panopto missing browser host permissions warning */}
-      {isPanoptoActive && !hasPanoptoPermission && (
-        <div
-          className="panopto-perm-warning-banner glass-panel"
-          style={{
-            marginBottom: '1rem',
-            padding: '0.85rem 1.25rem',
-            border: '1px solid rgba(245, 158, 11, 0.35)',
-            background: 'rgba(245, 158, 11, 0.1)',
-            borderRadius: 'var(--radius-lg)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '1rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <VideoIcon size={20} />
-            <div>
-              <div style={{ fontWeight: 600, color: 'var(--accent-orange, #f59e0b)' }}>
-                {t('panopto_perm_needed_title')}
-              </div>
-              <div style={{ fontSize: '0.82rem', opacity: 0.85 }}>
-                {t('panopto_perm_needed_desc')}
-              </div>
+              <span className="dashboard-alert-icon">{alert.icon}</span>
+              <span className="dashboard-alert-label">{alert.label}</span>
+              {alert.actionLabel && alert.onAction && (
+                <button
+                  type="button"
+                  className="dashboard-alert-chip-btn"
+                  onClick={alert.onAction}
+                  disabled={alert.actionDisabled}
+                >
+                  {alert.actionLabel}
+                </button>
+              )}
             </div>
-          </div>
-          {onRequestPanoptoPermission && (
-            <button
-              className="primary-btn btn-sm"
-              onClick={onRequestPanoptoPermission}
-              style={{ whiteSpace: 'nowrap' }}
-            >
-              {t('panopto_grant_perm_btn')}
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Local Filesystem Sync missing folder permission warning */}
-      {localFsConfig?.enabled && localFsStatus?.state === 'needs_permission' && (
-        <div
-          className="local-fs-perm-warning-banner glass-panel"
-          style={{
-            marginBottom: '1rem',
-            padding: '0.85rem 1.25rem',
-            border: '1px solid rgba(245, 158, 11, 0.35)',
-            background: 'rgba(245, 158, 11, 0.1)',
-            borderRadius: 'var(--radius-lg)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '1rem',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <FolderIcon size={20} style={{ color: 'var(--accent-orange, #f59e0b)' }} />
-            <div>
-              <div style={{ fontWeight: 600, color: 'var(--accent-orange, #f59e0b)' }}>
-                {t('local_fs_perm_banner_title')}
-              </div>
-              <div style={{ fontSize: '0.82rem', opacity: 0.85 }}>
-                {t('local_fs_perm_banner_desc')}
-              </div>
-            </div>
-          </div>
-          {onReconnectLocalFs && (
-            <button
-              type="button"
-              className="primary-btn btn-sm"
-              onClick={onReconnectLocalFs}
-              style={{ whiteSpace: 'nowrap' }}
-            >
-              {t('local_fs_reconnect_btn')}
-            </button>
-          )}
+          ))}
         </div>
       )}
 
@@ -6191,6 +6475,51 @@ function DashboardTab({
               </span>
             </div>
 
+            {!isInitialSync && catchUpLecturerPrompts.length > 0 && onToggleTrackHost && (
+              <div className="lecturer-picker-strip is-compact">
+                {catchUpLecturerPrompts.map((prompt) => {
+                  const courseName = getCourseDisplayName(prompt.courseId, prompt.rawCourseName);
+                  const courseColor = getCourseColor(prompt.courseId);
+                  return (
+                    <div key={prompt.courseId} className="lecturer-picker-pill">
+                      <div className="lecturer-picker-pill-top">
+                        <span className="lecturer-picker-label" title={prompt.rawCourseName}>
+                          <span className="course-color-dot" style={{ backgroundColor: courseColor }} />
+                          <span>{t('pick_lecturer_prompt').replace('{course}', courseName)}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="lecturer-picker-dismiss"
+                          title={t('pick_lecturer_dismiss')}
+                          aria-label={t('pick_lecturer_dismiss')}
+                          onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                        >
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      </div>
+                      <div className="lecturer-picker-chips">
+                        {prompt.hosts.map((host) => (
+                          <button
+                            key={host.hostName}
+                            type="button"
+                            className="lecturer-picker-chip"
+                            onClick={() => onToggleTrackHost(prompt.courseId, host.hostName, host.recordingType)}
+                            title={t('panopto_track_host')}
+                          >
+                            <span>{host.hostName}</span>
+                            <span className="lecturer-picker-chip-count">{host.count}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="queue-list">
               {isInitialSync ? (
                 <div className="skeleton-list" aria-busy="true" aria-label={t('initial_sync_loading')}>
@@ -6287,122 +6616,139 @@ function DashboardTab({
         )}
       </div>
 
-      {/* 2. Multi-Active Zoom Sessions Strip */}
-      {activeMeetings.length > 0 && (
-        <div className={`multi-zoom-strip ${tourStep === 3 ? 'tour-highlight' : ''}`}>
-          {activeMeetings.map((m, idx) => {
-            const courseColor = getCourseColor(m.courseId);
-            const courseDisplayName = getCourseDisplayName(m.courseId, m.courseName);
-            return (
-              <div key={idx} className="live-session-banner">
-                <div className="live-session-left">
-                  <div className="live-pulse-dot" />
-                  <div>
-                    <div className="live-session-title">
-                      <span style={{ color: courseColor }}>{courseDisplayName}</span> — {m.title}
-                    </div>
-                    <div className="live-session-time">
-                      {m.startTime ? `${t('starts_at')} ${new Date(m.startTime).toLocaleTimeString(lang === 'he' ? 'he-IL' : 'en-US', { hour: '2-digit', minute: '2-digit' })} · ` : ''}
-                      <span style={{ color: '#10b981', fontWeight: 700 }}>● {t('active_now')}</span>
-                    </div>
-                  </div>
+      {/* 2. Combined Status Row: Semester Progress + Active Zoom Sessions (side-by-side when Zoom is live) */}
+      {(totalOverallCount > 0 || activeMeetings.length > 0) && (
+        <div className={`dashboard-status-row ${activeMeetings.length > 0 && totalOverallCount > 0 ? 'has-live-zoom' : ''}`}>
+          {totalOverallCount > 0 && (
+            <div className="progress-container glass-panel semester-progress-card">
+              <div className="semester-progress-header">
+                <div className="semester-progress-title-group">
+                  <span className="semester-progress-title">{t('semester_progress')}</span>
+                  <span
+                    className="semester-progress-info-trigger"
+                    tabIndex={0}
+                    role="note"
+                    aria-label={t('semester_progress_scope_tooltip')}
+                    title={t('semester_progress_scope_tooltip')}
+                  >
+                    <InfoIcon size={13} />
+                    <span className="semester-progress-info-tooltip" role="tooltip">
+                      {t('semester_progress_scope_tooltip')}
+                    </span>
+                  </span>
                 </div>
-                <a href={m.meetingUrl} target="_blank" rel="noreferrer" className="primary-btn btn-sm" style={{ background: '#10b981', border: 'none' }}>
-                  <span>{t('join_zoom')}</span>
-                </a>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* 3. Semester Cumulative Progress Bar (Multiswitch: Lectures, Recitations, Assignments, Total, All) */}
-      {totalOverallCount > 0 && (
-        <div className="progress-container glass-panel semester-progress-card">
-          <div className="semester-progress-header">
-            <span className="semester-progress-title">{t('semester_progress')}</span>
-            <div
-              className="view-mode-toggle-group semester-progress-switch"
-              role="group"
-              aria-label={t('semester_progress')}
-            >
-              {semesterProgressCategories.map((cat) => (
-                <button
-                  key={cat.key}
-                  type="button"
-                  data-progress-mode={cat.key}
-                  className={`view-mode-btn ${semesterProgressMode === cat.key ? 'active' : ''}`}
-                  aria-pressed={semesterProgressMode === cat.key}
-                  onClick={() => handleSetSemesterProgressMode(cat.key)}
-                >
-                  {cat.icon}
-                  <span>{cat.label}</span>
-                </button>
-              ))}
-              <button
-                type="button"
-                data-progress-mode="all"
-                className={`view-mode-btn ${semesterProgressMode === 'all' ? 'active' : ''}`}
-                aria-pressed={semesterProgressMode === 'all'}
-                onClick={() => handleSetSemesterProgressMode('all')}
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="7" height="7"></rect>
-                  <rect x="14" y="3" width="7" height="7"></rect>
-                  <rect x="14" y="14" width="7" height="7"></rect>
-                  <rect x="3" y="14" width="7" height="7"></rect>
-                </svg>
-                <span>{t('semester_progress_all')}</span>
-              </button>
-            </div>
-          </div>
-
-          {semesterProgressMode === 'all' ? (
-            <div className="semester-progress-grid">
-              {semesterProgressCategories.map((item) => (
                 <div
-                  key={item.key}
-                  data-category={item.key}
-                  className={`semester-progress-item${item.isTotal ? ' is-total' : ''}${item.total === 0 ? ' is-empty' : ''}`}
+                  className="view-mode-toggle-group semester-progress-switch"
+                  role="group"
+                  aria-label={t('semester_progress')}
                 >
-                  <div className="semester-progress-item-top">
+                  {semesterProgressCategories.map((cat) => (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      data-progress-mode={cat.key}
+                      className={`view-mode-btn ${semesterProgressMode === cat.key ? 'active' : ''}`}
+                      aria-pressed={semesterProgressMode === cat.key}
+                      onClick={() => handleSetSemesterProgressMode(cat.key)}
+                    >
+                      {cat.icon}
+                      <span>{cat.label}</span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    data-progress-mode="all"
+                    className={`view-mode-btn ${semesterProgressMode === 'all' ? 'active' : ''}`}
+                    aria-pressed={semesterProgressMode === 'all'}
+                    onClick={() => handleSetSemesterProgressMode('all')}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="3" width="7" height="7"></rect>
+                      <rect x="14" y="3" width="7" height="7"></rect>
+                      <rect x="14" y="14" width="7" height="7"></rect>
+                      <rect x="3" y="14" width="7" height="7"></rect>
+                    </svg>
+                    <span>{t('semester_progress_all')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {semesterProgressMode === 'all' ? (
+                <div className="semester-progress-grid">
+                  {semesterProgressCategories.map((item) => (
+                    <div
+                      key={item.key}
+                      data-category={item.key}
+                      className={`semester-progress-item${item.isTotal ? ' is-total' : ''}${item.total === 0 ? ' is-empty' : ''}`}
+                    >
+                      <div className="semester-progress-item-top">
+                        <span className="semester-progress-item-label">
+                          {item.icon}
+                          <span>{item.label}</span>
+                        </span>
+                        <span className="semester-progress-item-stats">
+                          {item.completed}/{item.total} ({item.percent}%)
+                        </span>
+                      </div>
+                      <div className="progress-bar-bg semester-progress-track">
+                        <div
+                          className={`progress-bar-fill semester-progress-fill ${item.fillClass}`}
+                          style={{ width: `${item.percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className={`semester-progress-single${activeSemesterProgressCategory.total === 0 ? ' is-empty' : ''}`}
+                  data-category={activeSemesterProgressCategory.key}
+                >
+                  <div className="semester-progress-single-top">
                     <span className="semester-progress-item-label">
-                      {item.icon}
-                      <span>{item.label}</span>
+                      {activeSemesterProgressCategory.icon}
+                      <span>{activeSemesterProgressCategory.label}</span>
                     </span>
-                    <span className="semester-progress-item-stats">
-                      {item.completed}/{item.total} ({item.percent}%)
+                    <span className="semester-progress-single-stats">
+                      {activeSemesterProgressCategory.completed}/{activeSemesterProgressCategory.total} ({activeSemesterProgressCategory.percent}%)
                     </span>
                   </div>
-                  <div className="progress-bar-bg semester-progress-track">
+                  <div className="progress-bar-bg semester-progress-track is-single">
                     <div
-                      className={`progress-bar-fill semester-progress-fill ${item.fillClass}`}
-                      style={{ width: `${item.percent}%` }}
+                      className={`progress-bar-fill semester-progress-fill ${activeSemesterProgressCategory.fillClass}`}
+                      style={{ width: `${activeSemesterProgressCategory.percent}%` }}
                     />
                   </div>
                 </div>
-              ))}
+              )}
             </div>
-          ) : (
-            <div
-              className={`semester-progress-single${activeSemesterProgressCategory.total === 0 ? ' is-empty' : ''}`}
-              data-category={activeSemesterProgressCategory.key}
-            >
-              <div className="semester-progress-single-top">
-                <span className="semester-progress-item-label">
-                  {activeSemesterProgressCategory.icon}
-                  <span>{activeSemesterProgressCategory.label}</span>
-                </span>
-                <span className="semester-progress-single-stats">
-                  {activeSemesterProgressCategory.completed}/{activeSemesterProgressCategory.total} ({activeSemesterProgressCategory.percent}%)
-                </span>
-              </div>
-              <div className="progress-bar-bg semester-progress-track is-single">
-                <div
-                  className={`progress-bar-fill semester-progress-fill ${activeSemesterProgressCategory.fillClass}`}
-                  style={{ width: `${activeSemesterProgressCategory.percent}%` }}
-                />
-              </div>
+          )}
+
+          {activeMeetings.length > 0 && (
+            <div className={`multi-zoom-strip ${tourStep === 3 ? 'tour-highlight' : ''}`}>
+              {activeMeetings.map((m, idx) => {
+                const courseColor = getCourseColor(m.courseId);
+                const courseDisplayName = getCourseDisplayName(m.courseId, m.courseName);
+                return (
+                  <div key={idx} className="live-session-banner">
+                    <div className="live-session-left">
+                      <div className="live-pulse-dot" />
+                      <div>
+                        <div className="live-session-title">
+                          <span style={{ color: courseColor }} title={m.courseName}>{courseDisplayName}</span> — {m.title}
+                        </div>
+                        <div className="live-session-time">
+                          {m.startTime ? `${t('starts_at')} ${new Date(m.startTime).toLocaleTimeString(lang === 'he' ? 'he-IL' : 'en-US', { hour: '2-digit', minute: '2-digit' })} · ` : ''}
+                          <span style={{ color: '#10b981', fontWeight: 700 }}>● {t('active_now')}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <a href={m.meetingUrl} target="_blank" rel="noreferrer" className="primary-btn btn-sm" style={{ background: '#10b981', border: 'none' }}>
+                      <span>{t('join_zoom')}</span>
+                    </a>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -6566,7 +6912,7 @@ function DashboardTab({
                       <div className="course-card-title-group">
                         <span className="course-color-dot" style={{ backgroundColor: color }} />
                         <div className="course-card-titles">
-                          <h4 className="course-row-title" style={{ color }} title={courseDisplayName}>
+                          <h4 className="course-row-title" style={{ color }} title={rawCourseName}>
                             {courseDisplayName}
                           </h4>
                         </div>
@@ -6595,7 +6941,7 @@ function DashboardTab({
                         <div className="course-card-title-group">
                           <span className="course-color-dot" style={{ backgroundColor: color }} />
                           <div className="course-card-titles">
-                            <h4 className="course-row-title" style={{ color }} title={courseDisplayName}>
+                            <h4 className="course-row-title" style={{ color }} title={rawCourseName}>
                               {courseDisplayName}
                             </h4>
                             <span className="course-row-code" title={rawCourseName}>
@@ -6670,8 +7016,8 @@ function DashboardTab({
                       <div className="course-row-info">
                         <span className="course-color-dot" style={{ backgroundColor: color }} />
                         <div>
-                          <h4 className="course-row-title" style={{ color }}>{courseDisplayName}</h4>
-                          <span className="course-row-code">{rawCourseName}</span>
+                          <h4 className="course-row-title" style={{ color }} title={rawCourseName}>{courseDisplayName}</h4>
+                          <span className="course-row-code" title={rawCourseName}>{rawCourseName}</span>
                         </div>
                       </div>
 
@@ -7899,6 +8245,16 @@ function RecordingsTab({
       return true;
     }
   });
+  const [dismissedLecturerCourseIds, setDismissedLecturerCourseIds] = useState<Set<number>>(() => loadDismissedLecturerPromptIds());
+
+  const handleDismissLecturerPrompt = (courseId: number) => {
+    setDismissedLecturerCourseIds((prev) => {
+      const next = new Set(prev);
+      next.add(courseId);
+      saveDismissedLecturerPromptIds(next);
+      return next;
+    });
+  };
 
   const watchedSet = useMemo(() => new Set(settings?.watchedRecordings || []), [settings?.watchedRecordings]);
   const manualHiddenSet = useMemo(() => new Set(settings?.hiddenRecordings || []), [settings?.hiddenRecordings]);
@@ -7908,6 +8264,27 @@ function RecordingsTab({
     const trackedSet = new Set(trackedCourseIds);
     return recordings.filter((r) => trackedSet.has(r.courseId));
   }, [recordings, trackedCourseIds]);
+
+  const recordingsLecturerPrompts = useMemo(() => {
+    if (!onToggleTrackHost) return [];
+    const scoped = trackedRecordings.filter((r) => {
+      if (manualHiddenSet.has(r.id)) return false;
+      if (selectedCourseFilter !== 'all' && r.courseId !== selectedCourseFilter) return false;
+      return true;
+    });
+    return getMultiHostCoursePrompts(
+      scoped,
+      settings?.coursesPanoptoStaff,
+      dismissedLecturerCourseIds
+    );
+  }, [
+    onToggleTrackHost,
+    trackedRecordings,
+    manualHiddenSet,
+    selectedCourseFilter,
+    settings?.coursesPanoptoStaff,
+    dismissedLecturerCourseIds,
+  ]);
 
   // Partition tracked recordings by course host filters + manual hidden list
   const recordingPartition = useMemo(() => {
@@ -8459,6 +8836,52 @@ function RecordingsTab({
           </button>
         </div>
       </div>
+
+      {/* Inline 1-Click Lecturer Picker for Multi-Host Courses */}
+      {recordingsLecturerPrompts.length > 0 && onToggleTrackHost && (
+        <div className="lecturer-picker-strip glass-panel">
+          {recordingsLecturerPrompts.map((prompt) => {
+            const courseName = getCourseDisplayName(prompt.courseId, prompt.rawCourseName);
+            const courseColor = getCourseColor(prompt.courseId);
+            return (
+              <div key={prompt.courseId} className="lecturer-picker-pill">
+                <div className="lecturer-picker-pill-top">
+                  <span className="lecturer-picker-label" title={prompt.rawCourseName}>
+                    <span className="course-color-dot" style={{ backgroundColor: courseColor }} />
+                    <span>{t('pick_lecturer_prompt').replace('{course}', courseName)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="lecturer-picker-dismiss"
+                    title={t('pick_lecturer_dismiss')}
+                    aria-label={t('pick_lecturer_dismiss')}
+                    onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+                <div className="lecturer-picker-chips">
+                  {prompt.hosts.map((host) => (
+                    <button
+                      key={host.hostName}
+                      type="button"
+                      className="lecturer-picker-chip"
+                      onClick={() => onToggleTrackHost(prompt.courseId, host.hostName, host.recordingType)}
+                      title={t('panopto_track_host')}
+                    >
+                      <span>{host.hostName}</span>
+                      <span className="lecturer-picker-chip-count">{host.count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Split Workspace: Recordings Feed + Weekly/Monthly Calendar */}
       <div className={`assignments-workspace ${showCalendarView ? 'calendar-open' : ''}`}>
