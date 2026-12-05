@@ -15,8 +15,8 @@ import {
   Assignment,
   CourseFile,
   aggregateUnifiedCourseItems,
-  cleanCourseDisplayName,
   expandTrackedCourseIds,
+  formatSafeCourseDisplayName,
   getActivityUid,
   hasGracePeriod,
   isActivityCompleted,
@@ -106,6 +106,8 @@ export default function AssignmentsScreen() {
     trackedCourseIds,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     hiddenAssignments,
     completedAssignments,
     uncompletedAssignments,
@@ -179,37 +181,41 @@ export default function AssignmentsScreen() {
   const courseNameLookup = useMemo(() => {
     const map = new Map<number, string>();
     for (const c of enrolledCourses) {
-      map.set(c.id, cleanCourseDisplayName(c.fullname) || c.fullname);
+      map.set(c.id, safeCourseDisplayNames?.[c.id] || formatSafeCourseDisplayName(c.fullname) || c.fullname);
     }
     for (const c of syncResult.courses || []) {
       if (!map.has(c.id)) {
-        map.set(c.id, cleanCourseDisplayName(c.fullname) || c.fullname);
+        map.set(c.id, safeCourseDisplayNames?.[c.id] || formatSafeCourseDisplayName(c.fullname) || c.fullname);
       }
     }
     for (const u of groupedCourses.academicCourses) {
-      map.set(u.id, u.fullname);
+      map.set(u.id, safeCourseDisplayNames?.[u.id] || formatSafeCourseDisplayName(u.fullname) || u.fullname);
     }
     if (groupedCourses.administrativeUmbrella) {
       map.set(
         groupedCourses.administrativeUmbrella.id,
-        groupedCourses.administrativeUmbrella.fullname
+        safeCourseDisplayNames?.[groupedCourses.administrativeUmbrella.id] ||
+          groupedCourses.administrativeUmbrella.fullname
       );
     }
     return map;
-  }, [enrolledCourses, syncResult.courses, groupedCourses]);
+  }, [enrolledCourses, syncResult.courses, groupedCourses, safeCourseDisplayNames]);
 
   const resolveCourseName = useCallback(
     (courseId: number, fallback?: string): string => {
+      if (typeof appGetCourseDisplayName === 'function') {
+        return appGetCourseDisplayName(courseId, fallback);
+      }
       const custom = coursesCustomNames[courseId];
       if (custom && custom.trim()) return custom.trim();
       const fromMap = courseNameLookup.get(courseId);
       if (fromMap) return fromMap;
       if (fallback) {
-        return cleanCourseDisplayName(fallback) || fallback;
+        return formatSafeCourseDisplayName(fallback) || fallback;
       }
       return `Course ${courseId}`;
     },
-    [coursesCustomNames, courseNameLookup]
+    [appGetCourseDisplayName, coursesCustomNames, courseNameLookup]
   );
 
   const resolveCourseColor = useCallback(

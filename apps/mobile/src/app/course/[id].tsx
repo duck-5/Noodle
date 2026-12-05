@@ -28,11 +28,11 @@ import {
   aggregateUnifiedCourseItems,
   buildPanoptoFolderUrl,
   calculateGradesSummary,
-  cleanCourseDisplayName,
   collapseRecurringMeetings,
   doesRecordingMatchStaffEntries,
   extractPanoptoFolderId,
   formatFileSize,
+  formatSafeCourseDisplayName,
   getZoomMeetingKey,
   hasGracePeriod,
   isActivityCompleted,
@@ -133,6 +133,8 @@ export default function CourseDetailScreen() {
     settings,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     hiddenAssignments,
     completedAssignments,
     uncompletedAssignments,
@@ -212,7 +214,7 @@ export default function CourseDetailScreen() {
       return {
         id: rawCourse.id,
         courseCode: rawCourse.courseId || String(rawCourse.id),
-        fullname: cleanCourseDisplayName(rawCourse.fullname) || rawCourse.fullname,
+        fullname: safeCourseDisplayNames?.[rawCourse.id] || formatSafeCourseDisplayName(rawCourse.fullname) || rawCourse.fullname,
         shortname: rawCourse.shortname,
         semester: rawCourse.semester,
         year: rawCourse.year,
@@ -239,7 +241,7 @@ export default function CourseDetailScreen() {
       return {
         id: numericId,
         courseCode: String(numericId),
-        fullname: cleanCourseDisplayName(fallbackName || '') || fallbackName || `Course ${numericId}`,
+        fullname: safeCourseDisplayNames?.[numericId] || formatSafeCourseDisplayName(fallbackName || '') || fallbackName || `Course ${numericId}`,
         shortname: String(numericId),
         semester: 'Other',
         year: '',
@@ -289,14 +291,31 @@ export default function CourseDetailScreen() {
   }, [memberCourseIds, coursesColorMap, theme.primary]);
 
   const courseDisplayName = useMemo(() => {
+    if (typeof appGetCourseDisplayName === 'function') {
+      return appGetCourseDisplayName(
+        unifiedCourse?.id ?? numericId,
+        unifiedCourse?.fullname
+      );
+    }
     for (const cid of memberCourseIds) {
       if (coursesCustomNames[cid]) return coursesCustomNames[cid];
     }
     if (unifiedCourse) {
-      return cleanCourseDisplayName(unifiedCourse.fullname) || unifiedCourse.fullname;
+      return (
+        safeCourseDisplayNames?.[unifiedCourse.id] ||
+        formatSafeCourseDisplayName(unifiedCourse.fullname) ||
+        unifiedCourse.fullname
+      );
     }
     return `Course ${numericId}`;
-  }, [memberCourseIds, coursesCustomNames, unifiedCourse, numericId]);
+  }, [
+    appGetCourseDisplayName,
+    memberCourseIds,
+    coursesCustomNames,
+    safeCourseDisplayNames,
+    unifiedCourse,
+    numericId,
+  ]);
 
   const courseBaseUrl = useMemo(() => {
     for (const cid of memberCourseIds) {

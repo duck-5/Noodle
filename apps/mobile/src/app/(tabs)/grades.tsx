@@ -12,7 +12,7 @@ import { useRouter } from 'expo-router';
 import {
   Assignment,
   calculateGradesSummary,
-  cleanCourseDisplayName,
+  formatSafeCourseDisplayName,
 } from '@tautracker/moodle-client';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
 import {
@@ -40,6 +40,8 @@ export default function GradesScreen() {
     groupedCourses,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     hiddenAssignments,
     completedAssignments,
     uncompletedAssignments,
@@ -88,14 +90,17 @@ export default function GradesScreen() {
         (unified ? coursesCustomNames[unified.id] : undefined);
 
       const displayName =
-        customName ||
-        (unified ? cleanCourseDisplayName(unified.fullname) || unified.fullname : '') ||
-        cleanCourseDisplayName(fallbackName) ||
-        fallbackName;
+        typeof appGetCourseDisplayName === 'function'
+          ? appGetCourseDisplayName(courseId, unified?.fullname || fallbackName)
+          : customName ||
+            safeCourseDisplayNames?.[courseId] ||
+            (unified ? safeCourseDisplayNames?.[unified.id] || formatSafeCourseDisplayName(unified.fullname) || unified.fullname : '') ||
+            formatSafeCourseDisplayName(fallbackName) ||
+            fallbackName;
 
       return { displayName, color };
     },
-    [groupedCourses, coursesColorMap, coursesCustomNames, theme.primary]
+    [groupedCourses, coursesColorMap, coursesCustomNames, safeCourseDisplayNames, appGetCourseDisplayName, theme.primary]
   );
 
   const courseEntries = useMemo(

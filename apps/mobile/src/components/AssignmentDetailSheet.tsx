@@ -13,7 +13,7 @@ import { Href, useRouter } from 'expo-router';
 import {
   Assignment,
   CourseFile,
-  cleanCourseDisplayName,
+  formatSafeCourseDisplayName,
   getActivityUid,
   hasGracePeriod,
   isActivityCompleted,
@@ -85,6 +85,8 @@ export function AssignmentDetailSheet({
     settings,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     completedAssignments,
     uncompletedAssignments,
     hiddenAssignments,
@@ -124,10 +126,13 @@ export function AssignmentDetailSheet({
     courseColor || coursesColorMap[assignment.courseId] || theme.primary;
   const effectiveCourseName =
     courseDisplayName ||
-    coursesCustomNames[assignment.courseId] ||
-    cleanCourseDisplayName(assignment.courseName) ||
-    assignment.courseName ||
-    `Course ${assignment.courseId}`;
+    (typeof appGetCourseDisplayName === 'function'
+      ? appGetCourseDisplayName(assignment.courseId, assignment.courseName)
+      : coursesCustomNames[assignment.courseId] ||
+        safeCourseDisplayNames?.[assignment.courseId] ||
+        formatSafeCourseDisplayName(assignment.courseName) ||
+        assignment.courseName ||
+        `Course ${assignment.courseId}`);
 
   const uid = assignment.uid || getActivityUid(assignment);
   const isMoodleSubmitted = isMoodleActivitySubmitted(assignment);

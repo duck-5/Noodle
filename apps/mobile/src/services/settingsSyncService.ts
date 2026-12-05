@@ -18,8 +18,29 @@ import {
 } from './database';
 import { getStoredToken, getStoredSesskey, saveToken } from './auth';
 
-export type SemesterProgressMode = 'lectures' | 'recitations' | 'assignments' | 'total' | 'all';
+export type SemesterProgressMode = 'assignments' | 'recordings' | 'total' | 'all';
 export type CoursesViewMode = 'list' | 'cards';
+
+export function normalizeSemesterProgressMode(raw: unknown): SemesterProgressMode {
+  if (raw === 'lectures' || raw === 'recitations' || raw === 'recordings') {
+    return 'recordings';
+  }
+  if (raw === 'assignments' || raw === 'total' || raw === 'all') {
+    return raw;
+  }
+  return 'total';
+}
+
+function isRecognizedSemesterProgressMode(raw: unknown): boolean {
+  return (
+    raw === 'assignments' ||
+    raw === 'recordings' ||
+    raw === 'total' ||
+    raw === 'all' ||
+    raw === 'lectures' ||
+    raw === 'recitations'
+  );
+}
 
 export interface MobileAppSettings {
   theme: ThemeMode;
@@ -92,14 +113,6 @@ const VALID_THEMES: ReadonlySet<string> = new Set([
   'light',
   'time',
   'system',
-]);
-
-const VALID_SEMESTER_MODES: ReadonlySet<string> = new Set([
-  'lectures',
-  'recitations',
-  'assignments',
-  'total',
-  'all',
 ]);
 
 const SHARED_SETTINGS_KEYS: readonly (keyof MobileAppSettings)[] = [
@@ -305,8 +318,8 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
 
   const rawSemesterMode = readPref('semester_progress_mode');
   const semesterProgressMode: SemesterProgressMode =
-    rawSemesterMode && VALID_SEMESTER_MODES.has(rawSemesterMode)
-      ? (rawSemesterMode as SemesterProgressMode)
+    rawSemesterMode && isRecognizedSemesterProgressMode(rawSemesterMode)
+      ? normalizeSemesterProgressMode(rawSemesterMode)
       : DEFAULT_MOBILE_SETTINGS.semesterProgressMode;
 
   const rawCoursesViewMode = readPref('courses_view_mode');
@@ -474,8 +487,8 @@ function writeSettingsToLocalStorage(
     setPreference('show_empty_sections', patch.showEmptySections ? 'true' : 'false');
     updatedKeys.push('showEmptySections');
   }
-  if (patch.semesterProgressMode !== undefined && VALID_SEMESTER_MODES.has(patch.semesterProgressMode)) {
-    setPreference('semester_progress_mode', patch.semesterProgressMode);
+  if (patch.semesterProgressMode !== undefined && isRecognizedSemesterProgressMode(patch.semesterProgressMode)) {
+    setPreference('semester_progress_mode', normalizeSemesterProgressMode(patch.semesterProgressMode));
     updatedKeys.push('semesterProgressMode');
   }
   if (patch.coursesViewMode !== undefined && (patch.coursesViewMode === 'list' || patch.coursesViewMode === 'cards')) {
@@ -664,8 +677,8 @@ function unpackMergedSettings(merged: SharedSettings, newTimestamps: Record<stri
   if (merged.showEmptySections?.value !== undefined) {
     patch.showEmptySections = Boolean(merged.showEmptySections.value);
   }
-  if (merged.semesterProgressMode?.value !== undefined) {
-    patch.semesterProgressMode = merged.semesterProgressMode.value as SemesterProgressMode;
+  if (merged.semesterProgressMode?.value !== undefined && isRecognizedSemesterProgressMode(merged.semesterProgressMode.value)) {
+    patch.semesterProgressMode = normalizeSemesterProgressMode(merged.semesterProgressMode.value);
   }
   if (merged.coursesViewMode?.value !== undefined) {
     patch.coursesViewMode = merged.coursesViewMode.value as CoursesViewMode;
@@ -1045,8 +1058,8 @@ export async function importConfigBackupJson(
     patch.showEmptySections = settingsObj.showEmptySections;
     importedCount++;
   }
-  if (typeof settingsObj.semesterProgressMode === 'string' && VALID_SEMESTER_MODES.has(settingsObj.semesterProgressMode)) {
-    patch.semesterProgressMode = settingsObj.semesterProgressMode as SemesterProgressMode;
+  if (typeof settingsObj.semesterProgressMode === 'string' && isRecognizedSemesterProgressMode(settingsObj.semesterProgressMode)) {
+    patch.semesterProgressMode = normalizeSemesterProgressMode(settingsObj.semesterProgressMode);
     importedCount++;
   }
   if (settingsObj.coursesViewMode === 'list' || settingsObj.coursesViewMode === 'cards') {

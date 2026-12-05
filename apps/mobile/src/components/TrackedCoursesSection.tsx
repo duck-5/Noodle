@@ -10,7 +10,7 @@ import {
   SyncResult,
   UnifiedCourse,
   aggregateUnifiedCourseItems,
-  cleanCourseDisplayName,
+  formatSafeCourseDisplayName,
   isActivityCompleted,
   isActivityHidden,
   partitionPanoptoRecordingsByTrackedHosts,
@@ -152,7 +152,7 @@ export function buildTrackedUnifiedCourses(
     if (coveredIds.has(cid)) continue;
     const meta = fallbackPool.find((c) => c.id === cid);
     const title = meta
-      ? cleanCourseDisplayName(meta.fullname) || meta.fullname
+      ? formatSafeCourseDisplayName(meta.fullname) || meta.fullname
       : coursesCustomNames[cid] || `Course ${cid}`;
     coveredIds.add(cid);
     result.push({
@@ -186,6 +186,8 @@ export function useTrackedCourseSummaries(skip: boolean = false): UnifiedCourseS
     trackedCourseIds,
     coursesColorMap,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    getCourseDisplayName: appGetCourseDisplayName,
     completedAssignments,
     uncompletedAssignments,
     hiddenAssignments,
@@ -219,11 +221,16 @@ export function useTrackedCourseSummaries(skip: boolean = false): UnifiedCourseS
         COURSE_COLOR_PALETTE[idx % COURSE_COLOR_PALETTE.length] ||
         theme.primary;
       const customNick = coursesCustomNames[uc.id]?.trim();
-      const cleanedRealName = cleanCourseDisplayName(uc.fullname) || uc.fullname;
+      const cleanedRealName =
+        safeCourseDisplayNames?.[uc.id] ||
+        formatSafeCourseDisplayName(uc.fullname) ||
+        uc.fullname;
       const displayName =
-        customNick && customNick.length > 0
-          ? customNick
-          : cleanedRealName || uc.fullname || `Course ${uc.id}`;
+        typeof appGetCourseDisplayName === 'function'
+          ? appGetCourseDisplayName(uc.id, uc.fullname)
+          : customNick && customNick.length > 0
+            ? customNick
+            : cleanedRealName || uc.fullname || `Course ${uc.id}`;
       const subtitle =
         customNick && cleanedRealName && customNick !== cleanedRealName
           ? uc.courseCode && !cleanedRealName.includes(uc.courseCode)
@@ -311,6 +318,8 @@ export function useTrackedCourseSummaries(skip: boolean = false): UnifiedCourseS
     syncResult,
     enrolledCourses,
     coursesCustomNames,
+    safeCourseDisplayNames,
+    appGetCourseDisplayName,
     coursesColorMap,
     theme.primary,
     hiddenAssignments,

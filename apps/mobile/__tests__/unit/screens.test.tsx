@@ -304,13 +304,29 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     expect(screen.queryByTestId('dashboard-manage-courses-btn')).toBeNull();
     expect(screen.queryByLabelText(translate('take_tour_btn', undefined, 'en'))).toBeNull();
 
-    // E6: Semester Progress selector opens only on press
+    // E6 & #54: Semester Progress selector opens only on press with 4 simplified modes
     expect(screen.queryByTestId('semester-progress-mode-menu')).toBeNull();
     fireEvent.press(screen.getByTestId('semester-progress-mode-btn'));
     expect(screen.getByTestId('semester-progress-mode-menu')).toBeTruthy();
-    fireEvent.press(screen.getByTestId('semester-progress-option-lectures'));
-    expect(mockAppState.updateSetting).toHaveBeenCalledWith('semesterProgressMode', 'lectures');
+    expect(screen.getByTestId('semester-progress-option-assignments')).toBeTruthy();
+    expect(screen.getByTestId('semester-progress-option-recordings')).toBeTruthy();
+    expect(screen.getByTestId('semester-progress-option-total')).toBeTruthy();
+    expect(screen.getByTestId('semester-progress-option-all')).toBeTruthy();
+    expect(screen.queryByTestId('semester-progress-option-lectures')).toBeNull();
+    expect(screen.queryByTestId('semester-progress-option-recitations')).toBeNull();
+    fireEvent.press(screen.getByTestId('semester-progress-option-recordings'));
+    expect(mockAppState.updateSetting).toHaveBeenCalledWith('semesterProgressMode', 'recordings');
     expect(screen.queryByTestId('semester-progress-mode-menu')).toBeNull();
+
+    // #54: Tap-to-open and tap-to-dismiss Semester Progress scope note
+    expect(screen.queryByTestId('semester-progress-scope-note')).toBeNull();
+    fireEvent.press(screen.getByTestId('semester-progress-info-btn'));
+    expect(screen.getByTestId('semester-progress-scope-note')).toBeTruthy();
+    expect(
+      screen.getByText(translate('semester_progress_scope_note', undefined, 'en'))
+    ).toBeTruthy();
+    fireEvent.press(screen.getByTestId('semester-progress-info-btn'));
+    expect(screen.queryByTestId('semester-progress-scope-note')).toBeNull();
   });
 
   it('renders CoursesScreen on phone/portrait with Manage Courses grouped beside Cards/List switcher', () => {
