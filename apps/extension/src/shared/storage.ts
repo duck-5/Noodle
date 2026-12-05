@@ -522,3 +522,32 @@ export async function setDismissedUpdateVersion(version: string | null): Promise
   }
   await browser.storage.local.set({ [DISMISSED_UPDATE_VERSION_KEY]: version });
 }
+
+// --------------------------------------------------------------------------
+// What's New ("Last Seen") Sync Snapshot (local-only per browser profile)
+// --------------------------------------------------------------------------
+
+export const LAST_SEEN_SNAPSHOT_KEY = 'last_seen_snapshot_local';
+
+export interface LastSeenSnapshot {
+  capturedAt: string;
+  grades: Record<string, number | string>;
+  files: string[];
+  recordings: string[];
+  deadlines: Record<string, string | null>;
+}
+
+export async function getLastSeenSnapshot(): Promise<LastSeenSnapshot | null> {
+  const res = (await browser.storage.local.get(LAST_SEEN_SNAPSHOT_KEY).catch(() => ({}))) as {
+    last_seen_snapshot_local?: LastSeenSnapshot;
+  };
+  return res.last_seen_snapshot_local || null;
+}
+
+export async function setLastSeenSnapshot(snapshot: LastSeenSnapshot | null): Promise<void> {
+  if (!snapshot) {
+    await browser.storage.local.remove(LAST_SEEN_SNAPSHOT_KEY);
+    return;
+  }
+  await browser.storage.local.set({ [LAST_SEEN_SNAPSHOT_KEY]: snapshot });
+}

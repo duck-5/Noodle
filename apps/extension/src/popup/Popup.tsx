@@ -175,7 +175,9 @@ export default function Popup() {
         <img src={logoImg} alt="Noodle Logo" style={{ width: '84px', height: '84px', objectFit: 'contain', marginBottom: '0.75rem' }} />
         <h3>Noodle</h3>
         <p className="subtitle" style={{ margin: '0.5rem 0 1.5rem', textAlign: 'center' }}>
-          {isHe ? 'סנכרן מטלות מודל ישירות ל-Google Tasks' : 'Track Moodle assignments directly on Google Tasks'}
+          {isHe
+            ? 'לוח הבקרה החכם למודל — מטלות ודדליינים, הקלטות Panopto, קבצי קורס וציונים במקום אחד'
+            : 'Your TAU Moodle hub — deadlines, Panopto recordings, course files, and grades in one place'}
         </p>
         <button className="primary-btn" onClick={handleOpenDashboard}>
           {isHe ? 'התחבר למודל' : 'Connect Moodle'}
