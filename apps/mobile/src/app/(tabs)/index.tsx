@@ -19,6 +19,7 @@ import {
   ZoomMeeting,
   aggregateUnifiedCourseItems,
   collapseRecurringMeetings,
+  filterPanoptoRecordingsByStartDate,
   formatSafeCourseDisplayName,
   getActivityUid,
   getZoomMeetingKey,
@@ -76,6 +77,8 @@ import {
   VideoIcon,
 } from '@/components/icons/NoodleIcons';
 
+const HOME_QUEUE_LIMIT = 5;
+
 const isJestEnv =
   typeof process !== 'undefined' && Boolean(process.env?.JEST_WORKER_ID);
 
@@ -121,12 +124,108 @@ function LivePulseDot({ color }: { color: string }) {
   );
 }
 
+function QueueSkeletonRows({
+  count = 3,
+  barColor,
+  borderColor,
+  backgroundColor,
+  rowDir,
+}: {
+  count?: number;
+  barColor: string;
+  borderColor: string;
+  backgroundColor: string;
+  rowDir: 'row' | 'row-reverse';
+}) {
+  const [pulseAnim] = useState(() => new Animated.Value(isJestEnv ? 0.75 : 0.45));
+
+  useEffect(() => {
+    if (isJestEnv) return;
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 0.92,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 0.42,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulseAnim]);
+
+  return (
+    <View style={styles.queueList}>
+      {Array.from({ length: count }, (_, idx) => (
+        <View
+          key={`skeleton-row-${idx}`}
+          style={[
+            styles.queueRow,
+            {
+              backgroundColor,
+              borderColor,
+              borderWidth: 1,
+              flexDirection: rowDir,
+            },
+          ]}
+        >
+          <View style={[styles.queueRowLeft, { flexDirection: rowDir }]}>
+            <Animated.View
+              style={[
+                styles.skeletonDot,
+                { backgroundColor: barColor, opacity: pulseAnim },
+              ]}
+            />
+            <View style={styles.queueTextCol}>
+              <Animated.View
+                style={[
+                  styles.skeletonBarShort,
+                  {
+                    backgroundColor: barColor,
+                    opacity: pulseAnim,
+                    alignSelf: rowDir === 'row-reverse' ? 'flex-end' : 'flex-start',
+                  },
+                ]}
+              />
+              <Animated.View
+                style={[
+                  styles.skeletonBarLong,
+                  {
+                    backgroundColor: barColor,
+                    opacity: pulseAnim,
+                    width: idx === 1 ? '68%' : '85%',
+                    alignSelf: rowDir === 'row-reverse' ? 'flex-end' : 'flex-start',
+                  },
+                ]}
+              />
+            </View>
+          </View>
+          <View style={[styles.queueRowRight, { flexDirection: rowDir }]}>
+            <Animated.View
+              style={[
+                styles.skeletonBadge,
+                { backgroundColor: barColor, opacity: pulseAnim },
+              ]}
+            />
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
 export default function DashboardScreen() {
   const router = useRouter();
   const { width, isLandscapeTablet } = useResponsiveLayout();
   const { theme, language, isRtl, t } = usePreferences();
   const syncProgressCtx = useSyncProgressHook();
   const openSyncWindow = syncProgressCtx?.openSyncWindow;
+  const syncProgress = syncProgressCtx?.syncProgress ?? null;
   const {
     userFullname,
     lastSyncedAt,
@@ -176,9 +275,19 @@ export default function DashboardScreen() {
   const rowDir = isRtl ? 'row-reverse' : 'row';
   const textAlign = isRtl ? 'right' : 'left';
   const panoptoEnabled = Boolean(settings.panoptoEnabled);
+  const panoptoSyncFromDate = settings.panoptoSyncFromDate;
+  const isFirstSyncLoading = !lastSyncedAt && isSyncing;
   const semesterProgressMode: SemesterProgressMode = normalizeSemesterProgressMode(
     settings.semesterProgressMode
   );
+
+  const navigateToTab = (href: '/assignments' | '/recordings') => {
+    if (typeof router.navigate === 'function') {
+      router.navigate(href as Href);
+    } else {
+      router.push(href as Href);
+    }
+  };
 
   const getCourseColor = (courseId: number, fallbackIdx: number = 0): string => {
     return (
@@ -288,9 +397,15 @@ export default function DashboardScreen() {
         }
       }
 
+      const dateFilteredRecs = panoptoEnabled
+        ? filterPanoptoRecordingsByStartDate(
+            aggregated.recordings,
+            panoptoSyncFromDate
+          )
+        : [];
       const visibleRecs = panoptoEnabled
         ? partitionPanoptoRecordingsByTrackedHosts(
-            aggregated.recordings,
+            dateFilteredRecs,
             courseStaffEntries,
             hiddenRecordings
           ).visible
@@ -436,10 +551,17 @@ export default function DashboardScreen() {
     coursesCustomNames,
     safeCourseDisplayNames,
     panoptoEnabled,
+    panoptoSyncFromDate,
   ]);
 
   const { courseSummaries, pendingQueue, catchUpQueue, activeZoomMeetings, progressStats } =
     dashboardData;
+  const visiblePendingQueue = pendingQueue.slice(0, HOME_QUEUE_LIMIT);
+  const visibleCatchUpQueue = catchUpQueue.slice(0, HOME_QUEUE_LIMIT);
+  const showFirstSyncSkeleton =
+    isFirstSyncLoading &&
+    pendingQueue.length === 0 &&
+    catchUpQueue.length === 0;
 
   const badgePalette = {
     'badge-success': { bg: `${theme.secondary}20`, fg: theme.secondary },
@@ -691,6 +813,70 @@ export default function DashboardScreen() {
             </View>
           )}
 
+          {/* First-Sync Loading Status Banner */}
+          {showFirstSyncSkeleton && (
+            <View
+              testID="home-first-sync-skeleton"
+              style={[
+                styles.firstSyncCard,
+                {
+                  backgroundColor: theme.backgroundElement,
+                  borderColor: `${theme.primary}44`,
+                },
+              ]}
+            >
+              <View style={[styles.firstSyncRow, { flexDirection: rowDir }]}>
+                <SpinningIcon spinning={true}>
+                  <RefreshIcon size={16} color={theme.primary} />
+                </SpinningIcon>
+                <View style={styles.firstSyncTextCol}>
+                  <Text
+                    style={[
+                      styles.firstSyncTitle,
+                      { color: theme.text, textAlign },
+                    ]}
+                  >
+                    {t('first_sync_loading_title')}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.firstSyncDesc,
+                      { color: theme.textSecondary, textAlign },
+                    ]}
+                  >
+                    {t('first_sync_loading_desc')}
+                  </Text>
+                </View>
+                {typeof syncProgress?.percent === 'number' && (
+                  <View
+                    style={[
+                      styles.firstSyncPercentPill,
+                      { backgroundColor: `${theme.primary}18` },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.firstSyncPercentText,
+                        { color: theme.primary },
+                      ]}
+                    >
+                      {`${Math.round(syncProgress.percent)}%`}
+                    </Text>
+                  </View>
+                )}
+              </View>
+              {typeof syncProgress?.percent === 'number' && (
+                <AnimatedProgressBar
+                  percent={syncProgress.percent}
+                  color={theme.primary}
+                  trackColor={theme.backgroundSelected}
+                  height={6}
+                  isRtl={isRtl}
+                />
+              )}
+            </View>
+          )}
+
           {/* Hero Action Section: Upcoming To-Do Queue + Panopto Catch-Up Queue / Inline Master-Detail */}
           <View
             style={[
@@ -742,12 +928,22 @@ export default function DashboardScreen() {
                   ]}
                 >
                   <Text style={[styles.countPillText, { color: theme.textSecondary }]}>
-                    {pendingQueue.length}
+                    {isFirstSyncLoading && pendingQueue.length === 0
+                      ? '—'
+                      : pendingQueue.length}
                   </Text>
                 </View>
               </View>
 
-              {pendingQueue.length === 0 ? (
+              {isFirstSyncLoading && pendingQueue.length === 0 ? (
+                <QueueSkeletonRows
+                  count={3}
+                  barColor={theme.backgroundSelected}
+                  borderColor={theme.border}
+                  backgroundColor={theme.background}
+                  rowDir={rowDir}
+                />
+              ) : pendingQueue.length === 0 ? (
                 <View style={styles.emptyQueueBox}>
                   <CheckIcon size={20} color={theme.secondary} />
                   <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
@@ -756,7 +952,7 @@ export default function DashboardScreen() {
                 </View>
               ) : (
                 <View style={styles.queueList}>
-                  {pendingQueue.map((task, idx) => {
+                  {visiblePendingQueue.map((task, idx) => {
                     const taskColor = getCourseColor(task.courseId);
                     const taskCourse = getCourseDisplayName(
                       task.courseId,
@@ -787,6 +983,7 @@ export default function DashboardScreen() {
                         key={uid}
                         active={idx === 0}
                         borderRadius={12}
+                        innerBackgroundColor={theme.background}
                       >
                         <TouchableOpacity
                           onPress={() => {
@@ -809,7 +1006,8 @@ export default function DashboardScreen() {
                                 : idx === 0
                                   ? 'transparent'
                                   : theme.border,
-                              borderWidth: isSelected ? 1.5 : 1,
+                              borderWidth: isSelected ? 1.5 : idx === 0 ? 0 : 1,
+                              borderRadius: idx === 0 ? 10.5 : 12,
                               flexDirection: rowDir,
                             },
                           ]}
@@ -920,6 +1118,36 @@ export default function DashboardScreen() {
                       </ClosestTaskGlowWrap>
                     );
                   })}
+                  {pendingQueue.length > HOME_QUEUE_LIMIT && (
+                    <TouchableOpacity
+                      testID="home-view-all-assignments-btn"
+                      onPress={() => navigateToTab('/assignments')}
+                      activeOpacity={0.75}
+                      accessibilityRole="button"
+                      style={[
+                        styles.viewAllFooterBtn,
+                        {
+                          backgroundColor: theme.background,
+                          borderColor: theme.border,
+                          flexDirection: rowDir,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.viewAllFooterText,
+                          { color: theme.primary },
+                        ]}
+                      >
+                        {t('view_all_count', { count: pendingQueue.length })}
+                      </Text>
+                      {isRtl ? (
+                        <ChevronLeftIcon size={14} color={theme.primary} />
+                      ) : (
+                        <ChevronRightIcon size={14} color={theme.primary} />
+                      )}
+                    </TouchableOpacity>
+                  )}
                 </View>
               )}
               </View>
@@ -975,12 +1203,22 @@ export default function DashboardScreen() {
                     ]}
                   >
                     <Text style={[styles.countPillText, { color: theme.textSecondary }]}>
-                      {catchUpQueue.length}
+                      {isFirstSyncLoading && catchUpQueue.length === 0
+                        ? '—'
+                        : catchUpQueue.length}
                     </Text>
                   </View>
                 </View>
 
-                {catchUpQueue.length === 0 ? (
+                {isFirstSyncLoading && catchUpQueue.length === 0 ? (
+                  <QueueSkeletonRows
+                    count={3}
+                    barColor={theme.backgroundSelected}
+                    borderColor={theme.border}
+                    backgroundColor={theme.background}
+                    rowDir={rowDir}
+                  />
+                ) : catchUpQueue.length === 0 ? (
                   <View style={styles.emptyQueueBox}>
                     <CheckIcon size={20} color={theme.secondary} />
                     <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
@@ -989,7 +1227,7 @@ export default function DashboardScreen() {
                   </View>
                 ) : (
                   <View style={styles.queueList}>
-                    {catchUpQueue.map((rec) => {
+                    {visibleCatchUpQueue.map((rec) => {
                       const recColor = getCourseColor(rec.courseId);
                       const recCourse = getCourseDisplayName(
                         rec.courseId,
@@ -1132,6 +1370,36 @@ export default function DashboardScreen() {
                         </View>
                       );
                     })}
+                    {catchUpQueue.length > HOME_QUEUE_LIMIT && (
+                      <TouchableOpacity
+                        testID="home-view-all-recordings-btn"
+                        onPress={() => navigateToTab('/recordings')}
+                        activeOpacity={0.75}
+                        accessibilityRole="button"
+                        style={[
+                          styles.viewAllFooterBtn,
+                          {
+                            backgroundColor: theme.background,
+                            borderColor: theme.border,
+                            flexDirection: rowDir,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.viewAllFooterText,
+                            { color: theme.primary },
+                          ]}
+                        >
+                          {t('view_all_count', { count: catchUpQueue.length })}
+                        </Text>
+                        {isRtl ? (
+                          <ChevronLeftIcon size={14} color={theme.primary} />
+                        ) : (
+                          <ChevronRightIcon size={14} color={theme.primary} />
+                        )}
+                      </TouchableOpacity>
+                    )}
                   </View>
                 )}
               </View>
@@ -1306,7 +1574,30 @@ export default function DashboardScreen() {
               </View>
             )}
 
-            {semesterProgressMode === 'all' ? (
+            {isFirstSyncLoading && progressStats.total.total === 0 ? (
+              <View style={styles.singleProgressBox}>
+                <View style={[styles.progressMetaRow, { flexDirection: rowDir }]}>
+                  <View
+                    style={[
+                      styles.skeletonBarShort,
+                      { backgroundColor: theme.backgroundSelected, width: 110 },
+                    ]}
+                  />
+                  <View
+                    style={[
+                      styles.skeletonBarShort,
+                      { backgroundColor: theme.backgroundSelected, width: 56 },
+                    ]}
+                  />
+                </View>
+                <View
+                  style={[
+                    styles.progressTrackLarge,
+                    { backgroundColor: theme.backgroundSelected },
+                  ]}
+                />
+              </View>
+            ) : semesterProgressMode === 'all' ? (
               <View style={[styles.allProgressGrid, { flexDirection: rowDir }]}>
                 {(
                   [
@@ -1553,6 +1844,7 @@ const styles = StyleSheet.create({
   },
   heroColumnHalf: {
     flex: 1,
+    minWidth: 0,
   },
   heroDetailPane: {
     flex: 1.15,
@@ -1604,6 +1896,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   queueRow: {
+    width: '100%',
+    overflow: 'hidden',
     borderRadius: 12,
     paddingHorizontal: 11,
     paddingVertical: 10,
@@ -1613,6 +1907,7 @@ const styles = StyleSheet.create({
   },
   queueRowLeft: {
     flex: 1,
+    minWidth: 0,
     alignItems: 'center',
     gap: 9,
   },
@@ -1623,6 +1918,7 @@ const styles = StyleSheet.create({
   },
   queueTextCol: {
     flex: 1,
+    minWidth: 0,
     gap: 3,
   },
   queueCourseRow: {
@@ -1657,6 +1953,78 @@ const styles = StyleSheet.create({
   queueRowRight: {
     alignItems: 'center',
     gap: 6,
+    flexShrink: 0,
+  },
+  viewAllFooterBtn: {
+    width: '100%',
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  viewAllFooterText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  firstSyncCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 10,
+  },
+  firstSyncRow: {
+    alignItems: 'center',
+    gap: 10,
+  },
+  firstSyncTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  firstSyncTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  firstSyncDesc: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '500',
+  },
+  firstSyncPercentPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  firstSyncPercentText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  skeletonDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    flexShrink: 0,
+  },
+  skeletonBarShort: {
+    height: 10,
+    width: '42%',
+    borderRadius: 5,
+  },
+  skeletonBarLong: {
+    height: 13,
+    width: '82%',
+    borderRadius: 6,
+    marginTop: 4,
+  },
+  skeletonBadge: {
+    width: 56,
+    height: 22,
+    borderRadius: 8,
   },
   dueBadge: {
     paddingHorizontal: 8,

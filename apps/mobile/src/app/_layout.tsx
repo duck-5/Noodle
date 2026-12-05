@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { DarkTheme, DefaultTheme, Href, Stack, ThemeProvider, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as WebBrowser from 'expo-web-browser';
@@ -172,6 +173,9 @@ function InnerLayout() {
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
   reconnectOverlay: {
     position: 'absolute',
     left: 16,
@@ -234,11 +238,14 @@ const styles = StyleSheet.create({
 });
 
 export default function RootLayout() {
+  const RootContainer = GestureHandlerRootView ?? View;
   return (
-    <PreferencesProvider>
-      <AppStateProvider>
-        <InnerLayout />
-      </AppStateProvider>
-    </PreferencesProvider>
+    <RootContainer style={styles.root}>
+      <PreferencesProvider>
+        <AppStateProvider>
+          <InnerLayout />
+        </AppStateProvider>
+      </PreferencesProvider>
+    </RootContainer>
   );
 }

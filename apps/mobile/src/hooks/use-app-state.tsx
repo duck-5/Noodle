@@ -75,6 +75,7 @@ import {
 import {
   DEFAULT_MOBILE_SETTINGS,
   MobileAppSettings,
+  applyDefaultPanoptoStartDateForNewUser,
   applyLocalSettingsPatch,
   getLocalSettingsSnapshot,
   performSettingsSync,
@@ -1083,6 +1084,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       hideLabAssignmentsForCourseIds?: number[]
     ): Promise<void> => {
       await saveCoursesConfiguration(selectedIds, nicknames, colors);
+      applyDefaultPanoptoStartDateForNewUser();
+      updateSettingsState(getLocalSettingsSnapshot());
       setHasCompletedOnboarding(true);
       setPreference('onboarding_completed', 'true');
       if (settingsRef.current.notificationsEnabled) {
@@ -1097,7 +1100,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [bulkSetCourseAssignmentsHidden, saveCoursesConfiguration, triggerSync]
+    [bulkSetCourseAssignmentsHidden, saveCoursesConfiguration, triggerSync, updateSettingsState]
   );
 
   const toggleAssignmentDone = useCallback(

@@ -10,19 +10,97 @@ import { DEFAULT_MOBILE_SETTINGS, MobileAppSettings } from '@/services/settingsS
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
 const mockBack = jest.fn();
-let lastTabsProps: any = null;
+let lastPanGesture: any = null;
+
+jest.mock('react-native-gesture-handler', () => {
+  const ReactActual = require('react');
+  const { ScrollView, View } = require('react-native');
+  const makePan = () => {
+    const g: any = {
+      _enabled: true,
+      _activeOffsetX: null,
+      _failOffsetY: null,
+      _onStart: null,
+      _onUpdate: null,
+      _onEnd: null,
+      enabled(v: boolean) {
+        g._enabled = v;
+        return g;
+      },
+      activeOffsetX(v: any) {
+        g._activeOffsetX = v;
+        return g;
+      },
+      failOffsetY(v: any) {
+        g._failOffsetY = v;
+        return g;
+      },
+      onStart(cb: any) {
+        g._onStart = cb;
+        return g;
+      },
+      onUpdate(cb: any) {
+        g._onUpdate = cb;
+        return g;
+      },
+      onEnd(cb: any) {
+        g._onEnd = cb;
+        return g;
+      },
+    };
+    lastPanGesture = g;
+    return g;
+  };
+  return {
+    GestureHandlerRootView: View,
+    ScrollView,
+    GestureDetector: ({ children }: any) =>
+      ReactActual.createElement(ReactActual.Fragment, null, children),
+    Gesture: { Pan: makePan },
+  };
+});
+
+jest.mock('react-native-reanimated', () => {
+  const { View } = require('react-native');
+  return {
+    __esModule: true,
+    default: { View },
+    useSharedValue: (init: any) => {
+      const box = {
+        value: init,
+        get: () => box.value,
+        set: (next: any) => {
+          box.value = next;
+        },
+      };
+      return box;
+    },
+    useAnimatedStyle: (fn: () => any) => fn(),
+    withTiming: (toValue: any) => toValue,
+    withSpring: (toValue: any) => toValue,
+    withRepeat: (anim: any) => anim,
+    cancelAnimation: jest.fn(),
+    Easing: {
+      linear: (v: number) => v,
+      out: (fn: (v: number) => number) => fn,
+      cubic: (v: number) => v,
+    },
+  };
+});
+
+jest.mock('react-native-worklets', () => ({
+  scheduleOnRN: (fn: (...args: any[]) => any, ...args: any[]) => fn(...args),
+}));
 
 jest.mock('expo-router', () => {
   const ReactActual = require('react');
   const { View } = require('react-native');
-  const TabsMock: any = ({ children, tabBar, screenOptions, detachInactiveScreens }: any) => {
-    lastTabsProps = { tabBar, screenOptions, detachInactiveScreens };
-    return ReactActual.createElement(
+  const TabsMock: any = ({ children, tabBar }: any) =>
+    ReactActual.createElement(
       View,
       { testID: tabBar ? 'tabs-no-bottom-bar' : 'tabs-with-bottom-bar' },
       children
     );
-  };
   TabsMock.Screen = ({ name, options }: any) =>
     ReactActual.createElement(View, {
       testID: `tab-screen-${name}`,
@@ -422,9 +500,10 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     const landscape = render(<TabsLayout />);
     expect(landscape.getByTestId('tablet-sidebar')).toBeTruthy();
     expect(landscape.getByTestId('tabs-no-bottom-bar')).toBeTruthy();
+    expect(landscape.queryByTestId('bottom-tab-bar')).toBeNull();
     expect(landscape.getByText('Noodle')).toBeTruthy();
     expect(landscape.queryByTestId('sidebar-nav-courses')).toBeNull();
-    expect(landscape.getByTestId('tab-screen-courses').props.accessibilityState.disabled).toBe(true);
+    expect(landscape.queryByTestId('tab-screen-courses')).toBeNull();
     expect(landscape.getByText(translate('sidebar_collapse', undefined, 'en'))).toBeTruthy();
     expect(landscape.getByTestId('sidebar-tour-btn')).toBeTruthy();
     expect(landscape.getByTestId('sidebar-disconnect-btn')).toBeTruthy();
@@ -441,83 +520,43 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     const portraitTablet = render(<TabsLayout />);
     expect(portraitTablet.queryByTestId('tablet-sidebar')).toBeNull();
     expect(portraitTablet.getByTestId('tabs-with-bottom-bar')).toBeTruthy();
-    expect(portraitTablet.getByTestId('tab-screen-courses').props.accessibilityState.disabled).toBe(false);
+    expect(portraitTablet.getByTestId('bottom-tab-bar')).toBeTruthy();
+    expect(portraitTablet.getByTestId('tab-screen-courses')).toBeTruthy();
     portraitTablet.unmount();
 
     setDims(412, 915);
     const phone = render(<TabsLayout />);
     expect(phone.queryByTestId('tablet-sidebar')).toBeNull();
     expect(phone.getByTestId('tabs-with-bottom-bar')).toBeTruthy();
-    expect(phone.getByTestId('tab-screen-courses').props.accessibilityState.disabled).toBe(false);
+    expect(phone.getByTestId('bottom-tab-bar')).toBeTruthy();
+    expect(phone.getByTestId('bottom-tab-courses')).toBeTruthy();
+    expect(phone.getByTestId('tab-screen-courses')).toBeTruthy();
 
-    const simulateHorizontalSwipe = (container: any, startX: number, endX: number) => {
-      const midX = Math.round((startX + endX) / 2);
-      const mkTouchEvt = (prevX: number, currX: number, prevTs: number, currTs: number) => ({
-        nativeEvent: { touches: [{ identifier: 0 }] },
-        touchHistory: {
-          numberActiveTouches: 1,
-          indexOfSingleActiveTouch: 0,
-          mostRecentTimeStamp: currTs,
-          touchBank: [
-            {
-              touchActive: true,
-              startPageX: startX,
-              startPageY: 100,
-              startTimeStamp: 10,
-              previousPageX: prevX,
-              previousPageY: 100,
-              previousTimeStamp: prevTs,
-              currentPageX: currX,
-              currentPageY: 104,
-              currentTimeStamp: currTs,
-            },
-          ],
-        },
-      });
-      const startEvt = mkTouchEvt(startX, startX, 10, 10);
-      const claimMoveEvt = mkTouchEvt(startX, midX, 10, 80);
-      const dragMoveEvt = mkTouchEvt(midX, endX, 80, 160);
-
-      expect(container.props.onStartShouldSetResponderCapture(startEvt)).toBe(false);
-      expect(container.props.onStartShouldSetResponder(startEvt)).toBe(false);
-      expect(container.props.onMoveShouldSetResponderCapture(claimMoveEvt)).toBe(false);
-      expect(container.props.onMoveShouldSetResponder(claimMoveEvt)).toBe(true);
-      act(() => {
-        container.props.onResponderGrant(claimMoveEvt);
-        container.props.onResponderMove(dragMoveEvt);
-        container.props.onResponderRelease(dragMoveEvt);
-      });
-    };
-
-    // Horizontal swipe LTR -> forward to '/courses'
+    // Anchored bottom bar is outside tabs-swipe-container
     const swipeContainer = phone.getByTestId('tabs-swipe-container');
-    expect(lastTabsProps?.detachInactiveScreens).toBe(false);
-    expect(lastTabsProps?.screenOptions?.animation).toBe('shift');
-    expect(lastTabsProps?.screenOptions?.lazy).toBe(false);
-    expect(lastTabsProps?.screenOptions?.transitionSpec?.animation).toBe('timing');
-    const ltrProgress = new RN.Animated.Value(1);
-    const ltrScene = lastTabsProps?.screenOptions?.sceneStyleInterpolator?.({
-      current: { progress: ltrProgress },
-    })?.sceneStyle;
-    expect(ltrScene?.opacity).toBeDefined();
-    expect(ltrScene?.transform?.[0]?.translateX).toBeDefined();
-    expect(Math.round((ltrScene.transform[0].translateX as any).__getValue())).toBeGreaterThan(0);
+    expect(swipeContainer).toBeTruthy();
+    expect(lastPanGesture?._activeOffsetX).toEqual([-12, 12]);
+    expect(lastPanGesture?._failOffsetY).toEqual([-10, 10]);
 
-    simulateHorizontalSwipe(swipeContainer, 200, 100);
+    // Horizontal swipe LTR (negative translationX -> forward to '/courses')
+    act(() => {
+      lastPanGesture._onStart?.();
+      lastPanGesture._onUpdate?.({ translationX: -160 });
+      lastPanGesture._onEnd?.({ translationX: -160, velocityX: -600 }, true);
+    });
     expect(mockPush).toHaveBeenCalledWith('/courses');
     phone.unmount();
 
-    // Horizontal swipe RTL -> inverted (dx > 0 moves forward to '/courses')
+    // Horizontal swipe RTL (positive translationX -> inverted forward to '/courses')
     mockPush.mockClear();
     mockPreferencesValue.isRtl = true;
     const rtlPhone = render(<TabsLayout />);
-    const rtlProgress = new RN.Animated.Value(1);
-    const rtlScene = lastTabsProps?.screenOptions?.sceneStyleInterpolator?.({
-      current: { progress: rtlProgress },
-    })?.sceneStyle;
-    expect(Math.round((rtlScene.transform[0].translateX as any).__getValue())).toBeLessThan(0);
-    const rtlSwipe = rtlPhone.getByTestId('tabs-swipe-container');
-    simulateHorizontalSwipe(rtlSwipe, 100, 200);
+    expect(rtlPhone.getByTestId('tabs-swipe-container')).toBeTruthy();
+    act(() => {
+      lastPanGesture._onStart?.();
+      lastPanGesture._onUpdate?.({ translationX: 160 });
+      lastPanGesture._onEnd?.({ translationX: 160, velocityX: 600 }, true);
+    });
     expect(mockPush).toHaveBeenCalledWith('/courses');
     rtlPhone.unmount();
     mockPreferencesValue.isRtl = false;
@@ -687,6 +726,110 @@ describe('Mobile v4.1 screens and components integration tests', () => {
       flatStyle.experimental_backgroundImage ?? (flatStyle as any).backgroundImage
     ).toContain('linear-gradient(135deg');
     expect(view.UNSAFE_queryAllByType(require('react-native-svg').default)).toHaveLength(0);
+    view.unmount();
+  });
+
+  it('caps Home Upcoming & Catch-Up queues to top 5 items with "View all (N)" buttons (D1)', () => {
+    const prevSync = mockAppState.syncResult;
+    const futureBase = Date.now() + 86_400_000;
+    const manyAssignments = Array.from({ length: 7 }, (_, i) => ({
+      ...mockSyncData.assignments[0],
+      id: 9000 + i,
+      cmid: 19000 + i,
+      uid: `assign:${9000 + i}`,
+      name: `Queued Assignment ${i + 1}`,
+      deadline: new Date(futureBase + i * 3_600_000).toISOString(),
+      status: 'Not submitted',
+      isHidden: false,
+    }));
+    const manyRecordings = Array.from({ length: 7 }, (_, i) => ({
+      id: `rec-cap-${i}`,
+      courseId: MOCK_COURSE_ID,
+      courseName: 'Data Structures Demo',
+      title: `Queued Recording ${i + 1}`,
+      url: `https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=rec-cap-${i}`,
+      type: 'Lecture' as const,
+      publishedDate: new Date(Date.now() - (7 - i) * 86_400_000).toISOString(),
+      host: 'Prof. Demo',
+    }));
+
+    mockAppState.syncResult = {
+      ...mockSyncData,
+      assignments: manyAssignments,
+      recordings: manyRecordings,
+    };
+
+    const view = render(<DashboardScreen />);
+    expect(view.getByText('Queued Assignment 1')).toBeTruthy();
+    expect(view.getByText('Queued Assignment 5')).toBeTruthy();
+    expect(view.queryByText('Queued Assignment 6')).toBeNull();
+    expect(view.getByText('Queued Recording 1')).toBeTruthy();
+    expect(view.getByText('Queued Recording 5')).toBeTruthy();
+    expect(view.queryByText('Queued Recording 6')).toBeNull();
+
+    const viewAllAssign = view.getByTestId('home-view-all-assignments-btn');
+    const viewAllRec = view.getByTestId('home-view-all-recordings-btn');
+    expect(view.getAllByText(translate('view_all_count', { count: 7 }, 'en')).length).toBe(2);
+
+    mockPush.mockClear();
+    fireEvent.press(viewAllAssign);
+    expect(mockPush).toHaveBeenCalledWith('/assignments');
+    fireEvent.press(viewAllRec);
+    expect(mockPush).toHaveBeenCalledWith('/recordings');
+
+    view.unmount();
+    mockAppState.syncResult = prevSync;
+  });
+
+  it('renders D3 Trust Card on Onboarding, First-Sync skeleton on Home, and Panopto Start Date Picker in Settings', () => {
+    const onboarding = render(<OnboardingScreen />);
+    expect(onboarding.getByTestId('onboarding-trust-card')).toBeTruthy();
+    expect(onboarding.getByText(translate('onboarding_trust_title', undefined, 'en'))).toBeTruthy();
+    expect(onboarding.getByTestId('webview-sso-hint')).toBeTruthy();
+    onboarding.unmount();
+
+    const prevSync = mockAppState.syncResult;
+    const prevLastSyncedAt = mockAppState.lastSyncedAt;
+    const prevIsSyncing = mockAppState.isSyncing;
+    mockAppState.syncResult = {
+      ...mockSyncData,
+      assignments: [],
+      recordings: [],
+      zoomMeetings: [],
+    };
+    mockAppState.lastSyncedAt = null;
+    mockAppState.isSyncing = true;
+
+    const firstSyncDash = render(<DashboardScreen />);
+    expect(firstSyncDash.getByTestId('home-first-sync-skeleton')).toBeTruthy();
+    expect(firstSyncDash.queryByText(translate('no_pending_tasks', undefined, 'en'))).toBeNull();
+    firstSyncDash.unmount();
+
+    mockAppState.syncResult = prevSync;
+    mockAppState.lastSyncedAt = prevLastSyncedAt;
+    mockAppState.isSyncing = prevIsSyncing;
+
+    const settingsView = render(<SettingsScreen />);
+    expect(settingsView.getByTestId('panopto-start-date-picker')).toBeTruthy();
+    expect(settingsView.getByTestId('panopto-start-1w')).toBeTruthy();
+    expect(settingsView.getByTestId('panopto-start-2w')).toBeTruthy();
+    expect(settingsView.getByTestId('panopto-start-all')).toBeTruthy();
+    expect(settingsView.getByTestId('panopto-all-past-warning')).toBeTruthy();
+    settingsView.unmount();
+  });
+
+  it('renders ClosestTaskGlowWrap with immediate 1.5px base hairline and opaque inner mask (D5)', () => {
+    const { ClosestTaskGlowWrap } = require('@/components/ui/NoodleAnimations');
+    const view = render(
+      <ClosestTaskGlowWrap active={true} borderRadius={12} innerBackgroundColor="#FAF5EB">
+        <RN.Text>Closest Task</RN.Text>
+      </ClosestTaskGlowWrap>
+    );
+    const wrap = view.getByTestId('closest-task-glow');
+    const flatStyle = RN.StyleSheet.flatten(wrap.props.style);
+    expect(flatStyle.padding).toBe(1.5);
+    expect(flatStyle.backgroundColor).toBe('rgba(160, 73, 119, 0.16)');
+    expect(view.getByText('Closest Task')).toBeTruthy();
     view.unmount();
   });
 

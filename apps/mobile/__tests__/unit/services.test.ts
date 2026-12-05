@@ -1,8 +1,9 @@
 import React from 'react';
 import * as RN from 'react-native';
 import { act, fireEvent, render } from '@testing-library/react-native';
-import type { Assignment } from '@tautracker/moodle-client';
+import { computePanoptoDateDaysAgo, type Assignment } from '@tautracker/moodle-client';
 import {
+  applyDefaultPanoptoStartDateForNewUser,
   applyLocalSettingsPatch,
   exportConfigBackupJson,
   getLocalSettingsSnapshot,
@@ -288,6 +289,36 @@ describe('settingsSyncService (v4.1 parity & TauTrackerConfig-v1 backup)', () =>
     await expect(importConfigBackupJson(JSON.stringify({ version: 'Other-v2' }))).rejects.toThrow(
       /Unsupported configuration version/i
     );
+  });
+
+  it('applies silent 14-day Panopto start-date default only for brand-new users (#59)', () => {
+    const fixedNow = new Date(2026, 11, 5, 12, 0, 0);
+    const expected14d = computePanoptoDateDaysAgo(14, fixedNow);
+
+    // 1. Brand-new user (no panopto_sync_from_date and no last_synced_at) -> sets 14 days ago
+    const applied = applyDefaultPanoptoStartDateForNewUser(fixedNow);
+    expect(applied).toBe(expected14d);
+    expect(getLocalSettingsSnapshot().panoptoSyncFromDate).toBe(expected14d);
+
+    // 2. Existing user (last_synced_at already present, panopto_sync_from_date unset) -> preserves null (no-op)
+    mockPrefs.clear();
+    mockPrefs.set('last_synced_at', '2026-11-20T10:00:00.000Z');
+    expect(applyDefaultPanoptoStartDateForNewUser(fixedNow)).toBeNull();
+    expect(getLocalSettingsSnapshot().panoptoSyncFromDate).toBeNull();
+    expect(mockPrefs.has('panopto_sync_from_date')).toBe(false);
+
+    // 3. Explicit "All past" ("") already stored -> no-op
+    mockPrefs.clear();
+    applyLocalSettingsPatch({ panoptoSyncFromDate: null }, false);
+    expect(mockPrefs.get('panopto_sync_from_date')).toBe('');
+    expect(applyDefaultPanoptoStartDateForNewUser(fixedNow)).toBeNull();
+    expect(getLocalSettingsSnapshot().panoptoSyncFromDate).toBeNull();
+
+    // 4. Explicit ISO date already stored -> preserved (no-op)
+    mockPrefs.clear();
+    applyLocalSettingsPatch({ panoptoSyncFromDate: '2026-10-01' }, false);
+    expect(applyDefaultPanoptoStartDateForNewUser(fixedNow)).toBeNull();
+    expect(getLocalSettingsSnapshot().panoptoSyncFromDate).toBe('2026-10-01');
   });
 });
 

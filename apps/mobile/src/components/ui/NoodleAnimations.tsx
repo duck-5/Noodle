@@ -11,12 +11,10 @@ import {
   ViewProps,
   ViewStyle,
 } from 'react-native';
-import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
+import Svg, { Defs, LinearGradient, Path, Stop } from 'react-native-svg';
 
 const isJestEnv =
   typeof process !== 'undefined' && Boolean(process.env?.JEST_WORKER_ID);
-
-const AnimatedSvgRect = Animated.createAnimatedComponent(Rect);
 
 /**
  * Legacy helper kept for backward compatibility.
@@ -192,69 +190,123 @@ export function NoodleGradientButton({
   );
 }
 
+const canUseReanimatedGlow =
+  !isJestEnv &&
+  Boolean(reanimatedModule?.default?.View) &&
+  typeof reanimatedModule?.useSharedValue === 'function' &&
+  typeof reanimatedModule?.useAnimatedStyle === 'function' &&
+  typeof reanimatedModule?.withRepeat === 'function' &&
+  typeof reanimatedModule?.withTiming === 'function' &&
+  typeof reanimatedModule?.cancelAnimation === 'function' &&
+  typeof reanimatedModule?.Easing?.linear === 'function';
+
+function GlowBeamSvg({ rotSize, gradId }: { rotSize: number; gradId: string }) {
+  const half = rotSize / 2;
+  const radius = half;
+  // ~144deg (~40% of full 360deg circle) comet-tail sector sweeping smoothly from transparent to #d46337
+  const tailRad = (-144 * Math.PI) / 180;
+  const tailX = half + radius * Math.cos(tailRad);
+  const tailY = half + radius * Math.sin(tailRad);
+  const headX = rotSize;
+  const headY = half;
+  const wedgePath = `M ${half} ${half} L ${tailX.toFixed(2)} ${tailY.toFixed(2)} A ${radius} ${radius} 0 0 1 ${headX.toFixed(2)} ${headY.toFixed(2)} Z`;
+
+  return (
+    <Svg width={rotSize} height={rotSize} viewBox={`0 0 ${rotSize} ${rotSize}`}>
+      <Defs>
+        <LinearGradient id={gradId} x1="10%" y1="20%" x2="100%" y2="52%">
+          <Stop offset="0%" stopColor="#5b48b6" stopOpacity={0} />
+          <Stop offset="28%" stopColor="#5b48b6" stopOpacity={0.72} />
+          <Stop offset="66%" stopColor="#a04977" stopOpacity={0.95} />
+          <Stop offset="95%" stopColor="#d46337" stopOpacity={1} />
+          <Stop offset="100%" stopColor="#d46337" stopOpacity={0.35} />
+        </LinearGradient>
+      </Defs>
+      <Path d={wedgePath} fill={`url(#${gradId})`} />
+    </Svg>
+  );
+}
+
+function ReanimatedGlowLayer({
+  rotSize,
+  gradId,
+}: {
+  rotSize: number;
+  gradId: string;
+}) {
+  const reanimated = reanimatedModule!;
+  const ReanimatedView = reanimated.default.View;
+  const ReanimatedEasing = reanimated.Easing;
+  const angle = reanimated.useSharedValue(0);
+
+  useEffect(() => {
+    angle.set(0);
+    angle.set(
+      reanimated.withRepeat(
+        reanimated.withTiming(360, {
+          duration: 4000,
+          easing: ReanimatedEasing.linear,
+        }),
+        -1,
+        false
+      )
+    );
+    return () => {
+      reanimated.cancelAnimation(angle);
+    };
+  }, [angle, reanimated, ReanimatedEasing]);
+
+  const animatedStyle = reanimated.useAnimatedStyle(() => {
+    'worklet';
+    return {
+      transform: [{ rotate: `${angle.value}deg` }],
+    };
+  });
+
+  return (
+    <ReanimatedView
+      pointerEvents="none"
+      style={[{ width: rotSize, height: rotSize }, animatedStyle]}
+    >
+      <GlowBeamSvg rotSize={rotSize} gradId={gradId} />
+    </ReanimatedView>
+  );
+}
+
 export interface ClosestTaskGlowWrapProps {
   active: boolean;
   borderRadius?: number;
+  innerBackgroundColor?: string;
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   testID?: string;
 }
 
 /**
- * Traveling perimeter beam glow frame for the #1 main pending assignment,
- * matching `.queue-item.closest-task-glow` in the Extension without Android elevation artifacts.
+ * UI-thread rotating gradient perimeter glow frame for the #1 main pending assignment,
+ * matching `.queue-item.closest-task-glow` in the Extension with zero corner fading or layout flash.
  */
 export function ClosestTaskGlowWrap({
   active,
   borderRadius = 12,
+  innerBackgroundColor = '#ffffff',
   children,
   style,
   testID,
 }: ClosestTaskGlowWrapProps) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const gradId = `closestGlowGrad_${reactId}`;
-  const [beamAnim] = useState(() => new Animated.Value(0));
-  const [boxSize, setBoxSize] = useState<{ w: number; h: number } | null>(null);
-
-  const perimeter = useMemo(() => {
-    if (!boxSize) return 0;
-    const rw = Math.max(1, boxSize.w - 1.5);
-    const rh = Math.max(1, boxSize.h - 1.5);
-    const r = Math.min(borderRadius, rw / 2, rh / 2);
-    return 2 * (rw + rh - 2 * r) + 2 * Math.PI * r;
-  }, [boxSize, borderRadius]);
-
-  useEffect(() => {
-    if (!active || isJestEnv || perimeter <= 0) {
-      beamAnim.setValue(0);
-      return;
-    }
-    beamAnim.setValue(0);
-    const loop = Animated.loop(
-      Animated.timing(beamAnim, {
-        toValue: 1,
-        duration: 4500,
-        easing: Easing.linear,
-        useNativeDriver: false,
-      })
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [active, beamAnim, perimeter]);
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({
+    w: 320,
+    h: 96,
+  });
 
   if (!active) {
     return style ? <View style={style}>{children}</View> : <>{children}</>;
   }
 
-  const beamLength = Math.max(36, Math.round(perimeter * 0.18));
-  const gapLength = Math.max(1, perimeter - beamLength);
-  const dashOffset =
-    perimeter > 0
-      ? beamAnim.interpolate({
-          inputRange: [0, 1],
-          outputRange: [0, -perimeter],
-        })
-      : 0;
+  const rotSize = Math.ceil(Math.hypot(boxSize.w, boxSize.h)) + 24;
+  const innerRadius = Math.max(0, borderRadius - 1.5);
 
   return (
     <View
@@ -262,53 +314,39 @@ export function ClosestTaskGlowWrap({
       onLayout={(e) => {
         const w = Math.round(e.nativeEvent.layout.width);
         const h = Math.round(e.nativeEvent.layout.height);
-        if (w > 0 && h > 0 && (!boxSize || Math.abs(boxSize.w - w) > 1 || Math.abs(boxSize.h - h) > 1)) {
+        if (
+          w > 0 &&
+          h > 0 &&
+          (Math.abs(boxSize.w - w) > 1 || Math.abs(boxSize.h - h) > 1)
+        ) {
           setBoxSize({ w, h });
         }
       }}
       style={[styles.glowOuter, { borderRadius }, style]}
     >
-      {children}
-      {boxSize && (
-        <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-          <Svg width={boxSize.w} height={boxSize.h}>
-            <Defs>
-              <LinearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-                <Stop offset="0%" stopColor="#5b48b6" stopOpacity={0.15} />
-                <Stop offset="50%" stopColor="#a04977" stopOpacity={0.55} />
-                <Stop offset="100%" stopColor="#d46337" stopOpacity={0.15} />
-              </LinearGradient>
-            </Defs>
-            {/* Subtle permanent base hairline border */}
-            <Rect
-              x={0.75}
-              y={0.75}
-              width={Math.max(1, boxSize.w - 1.5)}
-              height={Math.max(1, boxSize.h - 1.5)}
-              rx={borderRadius}
-              ry={borderRadius}
-              stroke="rgba(160, 73, 119, 0.14)"
-              strokeWidth={1}
-              fill="none"
-            />
-            {/* Traveling gradient beam around the perimeter */}
-            <AnimatedSvgRect
-              x={0.75}
-              y={0.75}
-              width={Math.max(1, boxSize.w - 1.5)}
-              height={Math.max(1, boxSize.h - 1.5)}
-              rx={borderRadius}
-              ry={borderRadius}
-              stroke={`url(#${gradId})`}
-              strokeWidth={1.25}
-              strokeLinecap="round"
-              strokeDasharray={`${beamLength} ${gapLength}`}
-              strokeDashoffset={dashOffset}
-              fill="none"
-            />
-          </Svg>
-        </View>
-      )}
+      <View pointerEvents="none" style={styles.glowRotatorCenter}>
+        {canUseReanimatedGlow ? (
+          <ReanimatedGlowLayer rotSize={rotSize} gradId={gradId} />
+        ) : (
+          <View
+            pointerEvents="none"
+            style={{ width: rotSize, height: rotSize }}
+          >
+            <GlowBeamSvg rotSize={rotSize} gradId={gradId} />
+          </View>
+        )}
+      </View>
+      <View
+        style={[
+          styles.glowInnerMask,
+          {
+            borderRadius: innerRadius,
+            backgroundColor: innerBackgroundColor,
+          },
+        ]}
+      >
+        {children}
+      </View>
     </View>
   );
 }
@@ -476,7 +514,22 @@ const styles = StyleSheet.create({
   },
   glowOuter: {
     position: 'relative',
-    padding: 0,
+    padding: 1.5,
+    backgroundColor: 'rgba(160, 73, 119, 0.16)',
+    overflow: 'hidden',
+  },
+  glowRotatorCenter: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  glowInnerMask: {
+    width: '100%',
+    overflow: 'hidden',
   },
   progressTrack: {
     width: '100%',

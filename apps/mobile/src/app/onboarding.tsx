@@ -618,6 +618,30 @@ export default function OnboardingScreen() {
                 </Text>
               </View>
 
+              <View
+                testID="onboarding-trust-card"
+                style={[
+                  styles.trustCard,
+                  {
+                    backgroundColor: `${theme.secondary}12`,
+                    borderColor: `${theme.secondary}38`,
+                    flexDirection: rowDir,
+                  },
+                ]}
+              >
+                <View style={styles.trustIconWrap}>
+                  <ShieldIcon size={16} color={theme.secondary} />
+                </View>
+                <View style={styles.trustTextCol}>
+                  <Text style={[styles.trustTitle, { color: theme.text, textAlign }]}>
+                    {t('onboarding_trust_title')}
+                  </Text>
+                  <Text style={[styles.trustBody, { color: theme.textSecondary, textAlign }]}>
+                    {t('onboarding_trust_body')}
+                  </Text>
+                </View>
+              </View>
+
               {loginError && (
                 <View
                   style={[
@@ -775,6 +799,12 @@ export default function OnboardingScreen() {
                     {t('webview_sso_btn')}
                   </Text>
                 </TouchableOpacity>
+                <Text
+                  testID="webview-sso-hint"
+                  style={[styles.ssoHintText, { color: theme.textSecondary }]}
+                >
+                  {t('webview_sso_hint')}
+                </Text>
 
                 {/* Expandable Manual Token Entry */}
                 <TouchableOpacity
@@ -1700,6 +1730,29 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     textAlign: 'center',
   },
+  trustCard: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  trustIconWrap: {
+    marginTop: 2,
+  },
+  trustTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  trustTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  trustBody: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
   alertBox: {
     borderWidth: 1,
     borderRadius: 12,
@@ -1776,6 +1829,12 @@ const styles = StyleSheet.create({
   secondaryBtnText: {
     fontSize: 14,
     fontWeight: '700',
+  },
+  ssoHintText: {
+    fontSize: 12,
+    lineHeight: 17,
+    textAlign: 'center',
+    marginTop: -4,
   },
   manualToggleBtn: {
     paddingVertical: 8,

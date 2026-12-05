@@ -1,11 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  Animated,
-  Easing,
   Image,
   LayoutChangeEvent,
-  PanResponder,
   Platform,
   ScrollView,
   StyleSheet,
@@ -14,7 +11,29 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { Href, Tabs, usePathname, useRouter } from 'expo-router';
+import { Href, usePathname, useRouter, withLayoutContext } from 'expo-router';
+import {
+  DefaultNavigatorOptions,
+  NavigationAction,
+  NavigationProp,
+  ParamListBase,
+  TabActionHelpers,
+  TabActions,
+  TabNavigationState,
+  TabRouter,
+  TabRouterOptions,
+  useNavigationBuilder,
+} from 'expo-router/react-navigation';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Reanimated, {
+  cancelAnimation,
+  Easing as ReanimatedEasing,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAppState } from '@/hooks/use-app-state';
 import { usePreferences } from '@/hooks/use-preferences';
@@ -72,13 +91,103 @@ const ALL_NAV_ITEMS: {
   { key: 'settings', href: '/settings', labelKey: 'settings' },
 ];
 
-const TAB_TRANSITION_MS = 260;
+const CANONICAL_ROUTE_ORDER: readonly string[] = ALL_NAV_ITEMS.map((item) => item.key);
+const TAP_TRANSITION_MS = 240;
+const EDGE_RUBBER_BAND_FACTOR = 0.25;
+const SWIPE_DISTANCE_RATIO = 0.25;
+const SWIPE_VELOCITY_THRESHOLD = 450;
+const SWIPE_VELOCITY_MIN_DX = 12;
 
-export default function TabsLayout() {
+type SwipeableTabNavigationOptions = {
+  title?: string;
+  href?: Href | null;
+};
+
+type SwipeableTabNavigationEventMap = {
+  tabPress: {
+    data: undefined;
+    canPreventDefault: true;
+  };
+};
+
+interface MinimalTabRoute {
+  key: string;
+  name: string;
+  params?: object;
+}
+
+interface MinimalTabState {
+  key?: string;
+  index: number;
+  routes: readonly MinimalTabRoute[];
+}
+
+interface MinimalTabDescriptor {
+  render: () => React.ReactNode;
+}
+
+interface MinimalTabNavigation {
+  dispatch: (action: NavigationAction) => void;
+  emit: (event: {
+    type: 'tabPress';
+    target?: string;
+    canPreventDefault: true;
+  }) => { defaultPrevented: boolean };
+}
+
+interface SwipeableTabsViewProps {
+  state: MinimalTabState;
+  descriptors: Record<string, MinimalTabDescriptor | undefined>;
+  navigation?: MinimalTabNavigation;
+}
+
+function renderNavIcon(key: NavKey, color: string, size: number) {
+  switch (key) {
+    case 'index':
+      return <DashboardIcon color={color} size={size} />;
+    case 'courses':
+      return <CourseIcon color={color} size={size} />;
+    case 'assignments':
+      return <AssignmentsIcon color={color} size={size} />;
+    case 'recordings':
+      return <RecordingsIcon color={color} size={size} />;
+    case 'grades':
+      return <GradesIcon color={color} size={size} />;
+    case 'settings':
+      return <SettingsIcon color={color} size={size} />;
+  }
+}
+
+function resolveRouteKeyFromPathname(pathname: string): NavKey {
+  if (
+    pathname === '/' ||
+    pathname === '/index' ||
+    pathname === '/(tabs)' ||
+    pathname === '/(tabs)/index'
+  ) {
+    return 'index';
+  }
+  for (const item of ALL_NAV_ITEMS) {
+    if (item.key === 'index') continue;
+    if (
+      pathname === `/${item.key}` ||
+      pathname.startsWith(`/${item.key}/`) ||
+      pathname === `/(tabs)/${item.key}`
+    ) {
+      return item.key;
+    }
+  }
+  return 'index';
+}
+
+function SwipeableTabsView({
+  state,
+  descriptors,
+  navigation,
+}: SwipeableTabsViewProps) {
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const router = useRouter();
-  const pathname = usePathname() || '/';
   const { isLandscapeTablet } = useResponsiveLayout();
   const { theme, isRtl, t } = usePreferences();
   const { disconnectAccount, startTour, tourActive } = useAppState();
@@ -91,6 +200,34 @@ export default function TabsLayout() {
     [isLandscapeTablet]
   );
 
+  const visibleRoutes = useMemo(() => {
+    const filtered = state.routes.filter(
+      (route) => !(isLandscapeTablet && route.name === 'courses')
+    );
+    return [...filtered].sort((a, b) => {
+      const ia = CANONICAL_ROUTE_ORDER.indexOf(a.name);
+      const ib = CANONICAL_ROUTE_ORDER.indexOf(b.name);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+  }, [state.routes, isLandscapeTablet]);
+
+  // Visual left-to-right page order: reversed in RTL so visualIndex * viewportWidth
+  // maps deterministically to flexDirection: 'row' in both LTR and RTL.
+  const orderedRoutes = useMemo(
+    () => (isRtl ? [...visibleRoutes].reverse() : visibleRoutes),
+    [visibleRoutes, isRtl]
+  );
+
+  const focusedRoute = state.routes[state.index];
+  const activeRouteName = (focusedRoute?.name as NavKey | undefined) ?? 'index';
+
+  const activeVisualIndex = useMemo(() => {
+    const idx = orderedRoutes.findIndex((route) => route.name === activeRouteName);
+    if (idx >= 0) return idx;
+    const homeIdx = orderedRoutes.findIndex((route) => route.name === 'index');
+    return homeIdx >= 0 ? homeIdx : 0;
+  }, [orderedRoutes, activeRouteName]);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return getPreference('sidebar_collapsed') === 'true';
@@ -99,6 +236,7 @@ export default function TabsLayout() {
     }
   });
   const [disconnecting, setDisconnecting] = useState<boolean>(false);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
 
   const toggleSidebar = useCallback(() => {
     animateLayout();
@@ -113,26 +251,7 @@ export default function TabsLayout() {
     });
   }, []);
 
-  const isNavActive = useCallback(
-    (routeKey: NavKey): boolean => {
-      if (routeKey === 'index') {
-        return (
-          pathname === '/' ||
-          pathname === '/index' ||
-          pathname === '/(tabs)' ||
-          pathname === '/(tabs)/index'
-        );
-      }
-      return (
-        pathname === `/${routeKey}` ||
-        pathname.startsWith(`/${routeKey}/`) ||
-        pathname === `/(tabs)/${routeKey}`
-      );
-    },
-    [pathname]
-  );
-
-  const navigateTo = useCallback(
+  const navigateByRouter = useCallback(
     (href: NavHref) => {
       const navRouter = router as {
         navigate?: (target: string) => void;
@@ -147,114 +266,268 @@ export default function TabsLayout() {
     [router]
   );
 
+  const handleSelectTab = useCallback(
+    (key: NavKey, href: NavHref) => {
+      if (navigation) {
+        const targetRoute = state.routes.find((route) => route.name === key);
+        if (targetRoute) {
+          const event = navigation.emit({
+            type: 'tabPress',
+            target: targetRoute.key,
+            canPreventDefault: true,
+          });
+          if (!event.defaultPrevented && focusedRoute?.key !== targetRoute.key) {
+            navigation.dispatch({
+              ...TabActions.jumpTo(targetRoute.name, targetRoute.params),
+              target: state.key,
+            });
+          }
+          return;
+        }
+      }
+      navigateByRouter(href);
+    },
+    [navigation, state.routes, state.key, focusedRoute?.key, navigateByRouter]
+  );
+
+  // Redirect away from Courses when rotating into landscape tablet (where Courses is embedded on Home)
   useEffect(() => {
-    if (isLandscapeTablet && isNavActive('courses')) {
-      navigateTo('/');
+    if (isLandscapeTablet && activeRouteName === 'courses') {
+      handleSelectTab('index', '/');
     }
-  }, [isLandscapeTablet, isNavActive, navigateTo]);
+  }, [isLandscapeTablet, activeRouteName, handleSelectTab]);
 
-  const activeIndex = useMemo(() => {
-    const idx = navItems.findIndex((item) => isNavActive(item.key));
-    return idx >= 0 ? idx : 0;
-  }, [navItems, isNavActive]);
+  const bottomPadding = Math.max(8, insets.bottom);
+  const sidebarWidth =
+    (sidebarCollapsed ? 68 : 220) + (isRtl ? insets.right : insets.left);
+  const rowDir = isRtl ? 'row-reverse' : 'row';
+  const showChevronRight = isRtl ? !sidebarCollapsed : sidebarCollapsed;
 
-  const [swipeTranslateX] = useState(() => new Animated.Value(0));
-  const [containerWidth, setContainerWidth] = useState<number>(0);
+  const fallbackViewportWidth = Math.max(
+    240,
+    Math.round(windowWidth - (isLandscapeTablet ? sidebarWidth : 0))
+  );
+  const viewportWidth =
+    containerWidth > 0 ? containerWidth : fallbackViewportWidth;
 
-  const handleTabsLayout = useCallback((e: LayoutChangeEvent) => {
+  const handleViewportLayout = useCallback((e: LayoutChangeEvent) => {
     const measured = Math.round(e.nativeEvent.layout.width);
     if (measured > 0) {
-      setContainerWidth((prev) => (Math.abs(prev - measured) > 1 ? measured : prev));
+      setContainerWidth((prev) =>
+        Math.abs(prev - measured) > 1 ? measured : prev
+      );
     }
   }, []);
 
-  const resetSwipeTranslate = useCallback(() => {
-    if (isJestEnv) {
-      swipeTranslateX.setValue(0);
-    } else {
-      Animated.spring(swipeTranslateX, {
-        toValue: 0,
-        useNativeDriver: true,
-        bounciness: 0,
-      }).start();
-    }
-  }, [swipeTranslateX]);
+  // Reanimated UI-thread shared state for 1:1 finger tracking
+  // (uses .get()/.set() for full React Compiler compatibility)
+  const translateX = useSharedValue(-activeVisualIndex * viewportWidth);
+  const dragStartX = useSharedValue(-activeVisualIndex * viewportWidth);
+  const viewportWidthSV = useSharedValue(viewportWidth);
+  const activeVisualIndexSV = useSharedValue(activeVisualIndex);
+  const routeCountSV = useSharedValue(orderedRoutes.length);
+  const orderedRouteNamesSV = useSharedValue<string[]>(
+    orderedRoutes.map((route) => route.name)
+  );
+  const swipeCommittedRouteSV = useSharedValue<string | null>(null);
 
-  const settleSwipeAfterNavigation = useCallback(() => {
-    if (isJestEnv) {
-      swipeTranslateX.setValue(0);
-    } else {
-      // Match the tab transition curve so release handoff glides forward without recoiling
-      Animated.timing(swipeTranslateX, {
-        toValue: 0,
-        duration: TAB_TRANSITION_MS,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start();
-    }
-  }, [swipeTranslateX]);
+  const prevLayoutRef = useRef({
+    viewportWidth,
+    isRtl,
+    routeCount: orderedRoutes.length,
+    mounted: false,
+  });
 
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onStartShouldSetPanResponderCapture: () => false,
-        onMoveShouldSetPanResponderCapture: () => false,
-        onMoveShouldSetPanResponder: (_evt, g) =>
-          !tourActive &&
-          g.numberActiveTouches <= 1 &&
-          Math.abs(g.dx) > 24 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
-        onPanResponderTerminationRequest: () => true,
-        onPanResponderMove: (_evt, g) => {
-          const step = isRtl ? (g.dx > 0 ? 1 : -1) : g.dx < 0 ? 1 : -1;
-          const target = activeIndex + step;
-          const canMove = target >= 0 && target < navItems.length;
-          const damped = Math.max(
-            -72,
-            Math.min(72, g.dx * (canMove ? 0.42 : 0.16))
-          );
-          swipeTranslateX.setValue(damped);
-        },
-        onPanResponderRelease: (_evt, g) => {
-          const step = isRtl ? (g.dx > 0 ? 1 : -1) : g.dx < 0 ? 1 : -1;
-          const targetIndex = activeIndex + step;
-          const passedDistance = Math.abs(g.dx) > 56;
-          const passedVelocity = Math.abs(g.vx) > 0.45 && Math.abs(g.dx) > 16;
+  useEffect(() => {
+    viewportWidthSV.set(viewportWidth);
+    activeVisualIndexSV.set(activeVisualIndex);
+    routeCountSV.set(orderedRoutes.length);
+    orderedRouteNamesSV.set(orderedRoutes.map((route) => route.name));
 
-          if (
-            (passedDistance || passedVelocity) &&
-            targetIndex >= 0 &&
-            targetIndex < navItems.length
-          ) {
-            navigateTo(navItems[targetIndex].href);
-            settleSwipeAfterNavigation();
-            return;
-          }
-          resetSwipeTranslate();
-        },
-        onPanResponderTerminate: () => {
-          resetSwipeTranslate();
-        },
-      }),
-    [
-      activeIndex,
+    const targetX = -activeVisualIndex * viewportWidth;
+    const prev = prevLayoutRef.current;
+    const geometryChanged =
+      !prev.mounted ||
+      prev.viewportWidth !== viewportWidth ||
+      prev.isRtl !== isRtl ||
+      prev.routeCount !== orderedRoutes.length;
+
+    prevLayoutRef.current = {
+      viewportWidth,
       isRtl,
-      navItems,
-      navigateTo,
-      resetSwipeTranslate,
-      settleSwipeAfterNavigation,
-      swipeTranslateX,
-      tourActive,
-    ]
+      routeCount: orderedRoutes.length,
+      mounted: true,
+    };
+
+    if (geometryChanged) {
+      swipeCommittedRouteSV.set(null);
+      cancelAnimation(translateX);
+      translateX.set(targetX);
+      return;
+    }
+
+    // If this tab change came from an interactive swipe, let the velocity-inherited
+    // spring animation finish undisturbed instead of replacing it with withTiming.
+    if (swipeCommittedRouteSV.get() === activeRouteName) {
+      swipeCommittedRouteSV.set(null);
+      return;
+    }
+    swipeCommittedRouteSV.set(null);
+
+    if (isJestEnv) {
+      translateX.set(targetX);
+    } else {
+      translateX.set(
+        withTiming(targetX, {
+          duration: TAP_TRANSITION_MS,
+          easing: ReanimatedEasing.out(ReanimatedEasing.cubic),
+        })
+      );
+    }
+  }, [
+    activeRouteName,
+    activeVisualIndex,
+    activeVisualIndexSV,
+    isRtl,
+    orderedRouteNamesSV,
+    orderedRoutes,
+    routeCountSV,
+    swipeCommittedRouteSV,
+    translateX,
+    viewportWidth,
+    viewportWidthSV,
+  ]);
+
+  const commitTabByName = useCallback(
+    (targetRouteName: string) => {
+      if (navigation) {
+        const targetRoute = state.routes.find(
+          (route) => route.name === targetRouteName
+        );
+        if (targetRoute) {
+          navigation.dispatch({
+            ...TabActions.jumpTo(targetRoute.name, targetRoute.params),
+            target: state.key,
+          });
+          return;
+        }
+      }
+      const navItem = ALL_NAV_ITEMS.find((item) => item.key === targetRouteName);
+      if (navItem) {
+        navigateByRouter(navItem.href);
+      }
+    },
+    [navigation, state.routes, state.key, navigateByRouter]
   );
 
+  const hasGestureHandler =
+    Boolean(GestureDetector) &&
+    Boolean(Gesture) &&
+    typeof Gesture.Pan === 'function';
+
+  const panGesture = useMemo(() => {
+    if (!hasGestureHandler) return null;
+    return Gesture.Pan()
+      .enabled(!tourActive && orderedRoutes.length > 1)
+      .activeOffsetX([-12, 12])
+      .failOffsetY([-10, 10])
+      .onStart(() => {
+        'worklet';
+        cancelAnimation(translateX);
+        dragStartX.set(translateX.get());
+      })
+      .onUpdate((e) => {
+        'worklet';
+        const w = viewportWidthSV.get();
+        const maxIdx = routeCountSV.get() - 1;
+        if (w <= 0 || maxIdx <= 0) return;
+
+        const minX = -maxIdx * w;
+        const rawX = dragStartX.get() + e.translationX;
+        if (rawX > 0) {
+          translateX.set(rawX * EDGE_RUBBER_BAND_FACTOR);
+        } else if (rawX < minX) {
+          translateX.set(minX + (rawX - minX) * EDGE_RUBBER_BAND_FACTOR);
+        } else {
+          translateX.set(rawX);
+        }
+      })
+      .onEnd((e, success) => {
+        'worklet';
+        const w = viewportWidthSV.get();
+        const maxIdx = routeCountSV.get() - 1;
+        if (w <= 0 || maxIdx <= 0) return;
+
+        const currentIdx = activeVisualIndexSV.get();
+        let targetIdx = currentIdx;
+
+        if (success) {
+          const dx = e.translationX;
+          const vx = e.velocityX;
+          const passedVelocity =
+            Math.abs(vx) > SWIPE_VELOCITY_THRESHOLD &&
+            Math.abs(dx) > SWIPE_VELOCITY_MIN_DX;
+          const passedDistance = Math.abs(dx) > w * SWIPE_DISTANCE_RATIO;
+
+          if (passedVelocity) {
+            if (vx < 0 && dx < 0) {
+              targetIdx = Math.min(maxIdx, currentIdx + 1);
+            } else if (vx > 0 && dx > 0) {
+              targetIdx = Math.max(0, currentIdx - 1);
+            }
+          } else if (passedDistance) {
+            if (dx < 0) {
+              targetIdx = Math.min(maxIdx, currentIdx + 1);
+            } else if (dx > 0) {
+              targetIdx = Math.max(0, currentIdx - 1);
+            }
+          }
+        }
+
+        translateX.set(
+          withSpring(-targetIdx * w, {
+            velocity: e.velocityX,
+            damping: 26,
+            stiffness: 280,
+            overshootClamping: true,
+          })
+        );
+
+        const routeNames = orderedRouteNamesSV.get();
+        const targetName = routeNames[targetIdx];
+        if (targetIdx !== currentIdx && targetName) {
+          activeVisualIndexSV.set(targetIdx);
+          swipeCommittedRouteSV.set(targetName);
+          scheduleOnRN(commitTabByName, targetName);
+        }
+      });
+  }, [
+    activeVisualIndexSV,
+    commitTabByName,
+    dragStartX,
+    hasGestureHandler,
+    orderedRouteNamesSV,
+    orderedRoutes.length,
+    routeCountSV,
+    swipeCommittedRouteSV,
+    tourActive,
+    translateX,
+    viewportWidthSV,
+  ]);
+
+  const trackAnimatedStyle = useAnimatedStyle(() => {
+    'worklet';
+    return {
+      transform: [{ translateX: translateX.get() }],
+    };
+  });
+
   const handleTakeTour = useCallback(() => {
-    if (!isNavActive('index')) {
-      navigateTo('/');
+    if (activeRouteName !== 'index') {
+      handleSelectTab('index', '/');
     }
     startTour();
-  }, [isNavActive, navigateTo, startTour]);
+  }, [activeRouteName, handleSelectTab, startTour]);
 
   const performDisconnect = useCallback(async () => {
     setDisconnecting(true);
@@ -270,7 +543,9 @@ export default function TabsLayout() {
     if (Platform.OS === 'web') {
       const confirmed =
         typeof window !== 'undefined' && typeof window.confirm === 'function'
-          ? window.confirm(`${t('disconnect_confirm_title')}\n\n${t('disconnect_confirm_desc')}`)
+          ? window.confirm(
+              `${t('disconnect_confirm_title')}\n\n${t('disconnect_confirm_desc')}`
+            )
           : true;
       if (confirmed) {
         performDisconnect().catch(() => {});
@@ -288,68 +563,6 @@ export default function TabsLayout() {
       },
     ]);
   }, [performDisconnect, t]);
-
-  const renderNavIcon = (key: NavKey, color: string, size: number) => {
-    switch (key) {
-      case 'index':
-        return <DashboardIcon color={color} size={size} />;
-      case 'courses':
-        return <CourseIcon color={color} size={size} />;
-      case 'assignments':
-        return <AssignmentsIcon color={color} size={size} />;
-      case 'recordings':
-        return <RecordingsIcon color={color} size={size} />;
-      case 'grades':
-        return <GradesIcon color={color} size={size} />;
-      case 'settings':
-        return <SettingsIcon color={color} size={size} />;
-    }
-  };
-
-  const bottomPadding = Math.max(8, insets.bottom);
-  const sidebarWidth = (sidebarCollapsed ? 68 : 220) + (isRtl ? insets.right : insets.left);
-  const rowDir = isRtl ? 'row-reverse' : 'row';
-  const showChevronRight = isRtl ? !sidebarCollapsed : sidebarCollapsed;
-  const fallbackTabsWidth = Math.max(
-    240,
-    windowWidth - (isLandscapeTablet ? sidebarWidth : 0)
-  );
-  const slideWidth = containerWidth > 0 ? containerWidth : fallbackTabsWidth;
-
-  const tabTransitionSpec = useMemo(
-    () => ({
-      animation: 'timing' as const,
-      config: {
-        duration: isJestEnv ? 0 : TAB_TRANSITION_MS,
-        easing: Easing.out(Easing.cubic),
-      },
-    }),
-    []
-  );
-
-  const tabSceneInterpolator = useCallback(
-    ({ current }: { current: { progress: Animated.Value } }) => ({
-      sceneStyle: {
-        opacity: current.progress.interpolate({
-          inputRange: [-1, -0.85, 0, 0.85, 1],
-          outputRange: [0, 0.92, 1, 0.92, 0],
-          extrapolate: 'clamp',
-        }),
-        transform: [
-          {
-            translateX: current.progress.interpolate({
-              inputRange: [-1, 0, 1],
-              outputRange: isRtl
-                ? [slideWidth, 0, -slideWidth]
-                : [-slideWidth, 0, slideWidth],
-              extrapolate: 'clamp',
-            }),
-          },
-        ],
-      },
-    }),
-    [isRtl, slideWidth]
-  );
 
   return (
     <View
@@ -405,7 +618,10 @@ export default function TabsLayout() {
                 resizeMode="contain"
               />
               {!sidebarCollapsed && (
-                <Text style={[styles.brandTitle, { color: theme.text }]} numberOfLines={1}>
+                <Text
+                  style={[styles.brandTitle, { color: theme.text }]}
+                  numberOfLines={1}
+                >
                   Noodle
                 </Text>
               )}
@@ -419,13 +635,13 @@ export default function TabsLayout() {
             showsVerticalScrollIndicator={false}
           >
             {navItems.map((item) => {
-              const active = isNavActive(item.key);
+              const active = activeRouteName === item.key;
               const color = active ? theme.primary : theme.textSecondary;
               return (
                 <TouchableOpacity
                   key={item.key}
                   testID={`sidebar-nav-${item.key}`}
-                  onPress={() => navigateTo(item.href)}
+                  onPress={() => handleSelectTab(item.key, item.href)}
                   accessibilityRole="tab"
                   accessibilityState={{ selected: active }}
                   accessibilityLabel={t(item.labelKey)}
@@ -466,7 +682,9 @@ export default function TabsLayout() {
               testID="sidebar-toggle-btn"
               onPress={toggleSidebar}
               accessibilityRole="button"
-              accessibilityLabel={sidebarCollapsed ? t('sidebar_expand') : t('sidebar_collapse')}
+              accessibilityLabel={
+                sidebarCollapsed ? t('sidebar_expand') : t('sidebar_collapse')
+              }
               style={[
                 styles.footerBtn,
                 {
@@ -552,123 +770,225 @@ export default function TabsLayout() {
         </View>
       )}
 
-      <Animated.View
-        testID="tabs-swipe-container"
-        onLayout={handleTabsLayout}
-        style={[
-          styles.tabsWrap,
-          { transform: [{ translateX: swipeTranslateX }] },
-        ]}
-        {...panResponder.panHandlers}
+      <View
+        testID={isLandscapeTablet ? 'tabs-no-bottom-bar' : 'tabs-with-bottom-bar'}
+        style={styles.mainColumn}
       >
-        <Tabs
-          detachInactiveScreens={false}
-          tabBar={isLandscapeTablet ? () => null : undefined}
-          screenOptions={{
-            headerShown: false,
-            lazy: false,
-            animation: 'shift',
-            transitionSpec: tabTransitionSpec,
-            sceneStyleInterpolator: tabSceneInterpolator,
-            sceneStyle: { backgroundColor: theme.background },
-            tabBarActiveTintColor: theme.primary,
-            tabBarInactiveTintColor: theme.textSecondary,
-            tabBarStyle: isLandscapeTablet
-              ? { display: 'none' }
-              : {
-                  backgroundColor: theme.backgroundElement,
-                  borderTopColor: theme.border,
-                  borderTopWidth: 1,
-                  paddingBottom: bottomPadding,
-                  paddingTop: 6,
-                  height: 58 + bottomPadding,
-                },
-            tabBarItemStyle: {
-              paddingHorizontal: 0,
-            },
-            tabBarLabelStyle: {
-              fontSize: 10.5,
-              fontWeight: '700',
-            },
-          }}
-        >
-          <Tabs.Screen
-            name="index"
-            options={{
-              title: t('home'),
-              tabBarIcon: ({ color, size }) => (
-                <DashboardIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-          <Tabs.Screen
-            name="courses"
-            options={{
-              title: t('courses'),
-              lazy: isLandscapeTablet,
-              href: isLandscapeTablet ? null : undefined,
-              tabBarIcon: ({ color, size }) => (
-                <CourseIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-          <Tabs.Screen
-            name="assignments"
-            options={{
-              title: t('assignments'),
-              tabBarIcon: ({ color, size }) => (
-                <AssignmentsIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-          <Tabs.Screen
-            name="recordings"
-            options={{
-              title: t('recordings'),
-              tabBarIcon: ({ color, size }) => (
-                <RecordingsIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-          <Tabs.Screen
-            name="grades"
-            options={{
-              title: t('grades'),
-              tabBarIcon: ({ color, size }) => (
-                <GradesIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-          <Tabs.Screen
-            name="settings"
-            options={{
-              title: t('settings'),
-              tabBarIcon: ({ color, size }) => (
-                <SettingsIcon
-                  color={typeof color === 'string' ? color : theme.primary}
-                  size={size ?? 20}
-                />
-              ),
-            }}
-          />
-        </Tabs>
-      </Animated.View>
+        {/* 1:1 UI-Thread Swipeable Viewport — bottom tab bar is outside so it stays anchored */}
+        {(() => {
+          const viewport = (
+            <View
+              testID="tabs-swipe-container"
+              onLayout={handleViewportLayout}
+              style={styles.viewport}
+            >
+              <Reanimated.View
+                style={[
+                  styles.track,
+                  { width: orderedRoutes.length * viewportWidth },
+                  trackAnimatedStyle,
+                ]}
+              >
+                {orderedRoutes.map((route) => {
+                  const descriptor = descriptors[route.key];
+                  return (
+                    <View
+                      key={route.key}
+                      style={[
+                        styles.pagePane,
+                        {
+                          width: viewportWidth,
+                          backgroundColor: theme.background,
+                        },
+                      ]}
+                    >
+                      {descriptor ? descriptor.render() : null}
+                    </View>
+                  );
+                })}
+              </Reanimated.View>
+            </View>
+          );
+
+          return hasGestureHandler && panGesture ? (
+            <GestureDetector gesture={panGesture}>{viewport}</GestureDetector>
+          ) : (
+            viewport
+          );
+        })()}
+
+        {/* Anchored Bottom Tab Bar (phones & portrait tablets) */}
+        {!isLandscapeTablet && (
+          <View
+            testID="bottom-tab-bar"
+            style={[
+              styles.bottomTabBar,
+              {
+                backgroundColor: theme.backgroundElement,
+                borderTopColor: theme.border,
+                paddingBottom: bottomPadding,
+                height: 58 + bottomPadding,
+                flexDirection: rowDir,
+              },
+            ]}
+          >
+            {navItems.map((item) => {
+              const active = activeRouteName === item.key;
+              const color = active ? theme.primary : theme.textSecondary;
+              return (
+                <TouchableOpacity
+                  key={item.key}
+                  testID={`bottom-tab-${item.key}`}
+                  onPress={() => handleSelectTab(item.key, item.href)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={t(item.labelKey)}
+                  style={styles.bottomTabItem}
+                  activeOpacity={0.7}
+                >
+                  {renderNavIcon(item.key, color, 20)}
+                  <Text
+                    style={[styles.bottomTabLabel, { color }]}
+                    numberOfLines={1}
+                  >
+                    {t(item.labelKey)}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
+      </View>
     </View>
+  );
+}
+
+type SwipeableTabNavigatorProps = DefaultNavigatorOptions<
+  ParamListBase,
+  string | undefined,
+  TabNavigationState<ParamListBase>,
+  SwipeableTabNavigationOptions,
+  SwipeableTabNavigationEventMap,
+  NavigationProp<ParamListBase>
+> &
+  TabRouterOptions;
+
+function SwipeableTabNavigator({
+  id,
+  initialRouteName,
+  backBehavior,
+  children,
+  screenListeners,
+  screenOptions,
+  screenLayout,
+}: SwipeableTabNavigatorProps) {
+  const { state, descriptors, navigation, NavigationContent } = useNavigationBuilder<
+    TabNavigationState<ParamListBase>,
+    TabRouterOptions,
+    TabActionHelpers<ParamListBase>,
+    SwipeableTabNavigationOptions,
+    SwipeableTabNavigationEventMap
+  >(TabRouter, {
+    id,
+    initialRouteName,
+    backBehavior,
+    children,
+    screenListeners,
+    screenOptions,
+    screenLayout,
+  });
+
+  return (
+    <NavigationContent>
+      <SwipeableTabsView
+        state={state}
+        descriptors={descriptors}
+        navigation={navigation}
+      />
+    </NavigationContent>
+  );
+}
+
+const SwipeableTabs =
+  typeof withLayoutContext === 'function'
+    ? withLayoutContext<
+        SwipeableTabNavigationOptions,
+        typeof SwipeableTabNavigator,
+        TabNavigationState<ParamListBase>,
+        SwipeableTabNavigationEventMap
+      >(SwipeableTabNavigator)
+    : null;
+
+function FallbackSwipeableTabs() {
+  const pathname = usePathname() || '/';
+  const activeKey = resolveRouteKeyFromPathname(pathname);
+
+  const syntheticState = useMemo<MinimalTabState>(() => {
+    const routes: MinimalTabRoute[] = ALL_NAV_ITEMS.map((item) => ({
+      key: item.key,
+      name: item.key,
+    }));
+    const index = Math.max(
+      0,
+      routes.findIndex((route) => route.name === activeKey)
+    );
+    return {
+      key: 'fallback-tabs',
+      index,
+      routes,
+    };
+  }, [activeKey]);
+
+  const syntheticDescriptors = useMemo<Record<string, MinimalTabDescriptor>>(() => {
+    const map: Record<string, MinimalTabDescriptor> = {};
+    for (const item of ALL_NAV_ITEMS) {
+      map[item.key] = {
+        render: () => <View testID={`tab-screen-${item.key}`} />,
+      };
+    }
+    return map;
+  }, []);
+
+  return (
+    <SwipeableTabsView
+      state={syntheticState}
+      descriptors={syntheticDescriptors}
+    />
+  );
+}
+
+export default function TabsLayout() {
+  const { t } = usePreferences();
+  const { isLandscapeTablet } = useResponsiveLayout();
+
+  if (!SwipeableTabs) {
+    return <FallbackSwipeableTabs />;
+  }
+
+  return (
+    <SwipeableTabs>
+      <SwipeableTabs.Screen name="index" options={{ title: t('home') }} />
+      <SwipeableTabs.Screen
+        name="courses"
+        options={{
+          title: t('courses'),
+          href: isLandscapeTablet ? null : undefined,
+        }}
+      />
+      <SwipeableTabs.Screen
+        name="assignments"
+        options={{ title: t('assignments') }}
+      />
+      <SwipeableTabs.Screen
+        name="recordings"
+        options={{ title: t('recordings') }}
+      />
+      <SwipeableTabs.Screen name="grades" options={{ title: t('grades') }} />
+      <SwipeableTabs.Screen
+        name="settings"
+        options={{ title: t('settings') }}
+      />
+    </SwipeableTabs>
   );
 }
 
@@ -676,9 +996,40 @@ const styles = StyleSheet.create({
   shell: {
     flex: 1,
   },
-  tabsWrap: {
+  mainColumn: {
     flex: 1,
     minWidth: 0,
+  },
+  viewport: {
+    flex: 1,
+    overflow: 'hidden',
+    direction: 'ltr',
+  },
+  track: {
+    flex: 1,
+    flexDirection: 'row',
+    direction: 'ltr',
+  },
+  pagePane: {
+    height: '100%',
+    overflow: 'hidden',
+  },
+  bottomTabBar: {
+    borderTopWidth: 1,
+    paddingTop: 6,
+    alignItems: 'stretch',
+  },
+  bottomTabItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 0,
+    gap: 3,
+  },
+  bottomTabLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    textAlign: 'center',
   },
   sidebar: {
     justifyContent: 'space-between',

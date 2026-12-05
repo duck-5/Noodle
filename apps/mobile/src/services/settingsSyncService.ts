@@ -4,6 +4,7 @@ import {
   SharedSettings,
   TrackedValue,
   CoursePanoptoStaffEntry,
+  computePanoptoDateDaysAgo,
   normalizePanoptoSyncFromDate,
 } from '@tautracker/moodle-client';
 import { ThemeMode } from '@/constants/theme';
@@ -590,6 +591,23 @@ export function applyLocalSettingsPatch(
       console.warn('[Mobile Sync] Background settings sync failed:', err);
     });
   }
+}
+
+/**
+ * Applies a silent 14-day Panopto start-date cutoff for brand-new users ONLY
+ * (never synced before and no panopto_sync_from_date preference yet).
+ * Preserves existing users' `null` (All past) and any explicit user/remote value.
+ */
+export function applyDefaultPanoptoStartDateForNewUser(now?: Date): string | null {
+  if (getPreference('panopto_sync_from_date') !== null) {
+    return null;
+  }
+  if (getPreference('last_synced_at')) {
+    return null;
+  }
+  const defaultDate = computePanoptoDateDaysAgo(14, now);
+  applyLocalSettingsPatch({ panoptoSyncFromDate: defaultDate }, true);
+  return defaultDate;
 }
 
 function packLocalSharedSettings(timestamps: Record<string, number>): SharedSettings {

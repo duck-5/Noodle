@@ -1,5 +1,9 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { ScrollView, ScrollViewProps } from 'react-native';
+import { ScrollView as GestureScrollView } from 'react-native-gesture-handler';
+
+const isJestEnv =
+  typeof process !== 'undefined' && Boolean(process.env?.JEST_WORKER_ID);
 
 export interface RtlHorizontalScrollViewProps extends ScrollViewProps {
   isRtl: boolean;
@@ -10,12 +14,15 @@ export interface RtlHorizontalScrollViewProps extends ScrollViewProps {
  * Horizontal ScrollView wrapper that handles RTL chip/tab rows cleanly on Android & iOS:
  * reverses flex direction and scrolls to the right start edge automatically on initial layout
  * and content size changes when `isRtl` is true.
+ * Uses react-native-gesture-handler's ScrollView outside Jest so horizontal filter strips
+ * natively retain gesture priority over parent horizontal tab pan gestures.
  */
 export function RtlHorizontalScrollView({
   isRtl,
   contentContainerStyle,
   onContentSizeChange,
   showsHorizontalScrollIndicator = false,
+  nestedScrollEnabled = true,
   children,
   ...rest
 }: RtlHorizontalScrollViewProps) {
@@ -41,10 +48,14 @@ export function RtlHorizontalScrollView({
     [isRtl, onContentSizeChange]
   );
 
+  const ScrollComponent =
+    !isJestEnv && Boolean(GestureScrollView) ? GestureScrollView : ScrollView;
+
   return (
-    <ScrollView
+    <ScrollComponent
       ref={scrollRef}
       horizontal
+      nestedScrollEnabled={nestedScrollEnabled}
       showsHorizontalScrollIndicator={showsHorizontalScrollIndicator}
       onContentSizeChange={handleContentSizeChange}
       contentContainerStyle={[
@@ -57,6 +68,6 @@ export function RtlHorizontalScrollView({
       {...rest}
     >
       {children}
-    </ScrollView>
+    </ScrollComponent>
   );
 }

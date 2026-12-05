@@ -19,6 +19,7 @@ import {
   aggregateUnifiedCourseItems,
   doesRecordingMatchStaffEntries,
   expandTrackedCourseIds,
+  filterPanoptoRecordingsByStartDate,
   formatSafeCourseDisplayName,
   isActivityCompleted,
   isActivityHidden,
@@ -83,7 +84,12 @@ function formatDuration(seconds: number | undefined, lang: 'he' | 'en'): string 
 
 export default function RecordingsScreen() {
   const router = useRouter();
-  const { isLandscapeTablet } = useResponsiveLayout();
+  const { width, isLandscapeTablet } = useResponsiveLayout();
+  const containerMaxWidth = isLandscapeTablet
+    ? 1280
+    : width >= 600
+      ? 860
+      : 680;
 
   const { theme, language, isRtl, t } = usePreferences();
   const { syncWarnings, openSyncWindow } = useSyncProgress();
@@ -260,15 +266,20 @@ export default function RecordingsScreen() {
       assignments = assignments.filter((a) => a.courseId !== u.id).concat(agg.assignments);
     }
 
+    const dateFilteredRecordings = filterPanoptoRecordingsByStartDate(
+      recordings,
+      settings.panoptoSyncFromDate
+    );
+
     const reclassified =
-      recordings.length > 0
+      dateFilteredRecordings.length > 0
         ? reclassifyPanoptoRecordings(
-            recordings,
+            dateFilteredRecordings,
             coursesPanoptoStaff,
             syncResult.courseStaff,
             aliasMap
           )
-        : recordings;
+        : dateFilteredRecordings;
 
     const sorted = [...reclassified].sort((a, b) => {
       const pa = parseRecordingDateKey(a.publishedDate);
@@ -283,7 +294,13 @@ export default function RecordingsScreen() {
       sortedRecordings: sorted,
       mergedAssignments: assignments,
     };
-  }, [syncResult, groupedCourses, trackedCourseIds, coursesPanoptoStaff]);
+  }, [
+    syncResult,
+    groupedCourses,
+    trackedCourseIds,
+    coursesPanoptoStaff,
+    settings.panoptoSyncFromDate,
+  ]);
 
   const watchedSet = useMemo(() => new Set(watchedRecordings), [watchedRecordings]);
   const manualHiddenSet = useMemo(() => new Set(hiddenRecordings), [hiddenRecordings]);
@@ -789,7 +806,7 @@ export default function RecordingsScreen() {
     );
   };
 
-  // Disabled Beta Opt-In CTA
+  // Disabled Panopto Opt-In CTA
   if (!settings.panoptoEnabled) {
     return (
       <SafeAreaView
@@ -1048,7 +1065,7 @@ export default function RecordingsScreen() {
           />
         }
       >
-        <View style={[styles.container, { maxWidth: isLandscapeTablet ? 1280 : 680 }]}>
+        <View style={[styles.container, { maxWidth: containerMaxWidth }]}>
           {/* Top Header */}
           <View style={[styles.headerBar, { flexDirection: rowDir }]}>
             <View style={[styles.headerTitleGroup, { flexDirection: rowDir }]}>
@@ -1595,16 +1612,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  betaPill: {
-    borderRadius: 999,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-  },
-  betaPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
   disabledTitle: {
     fontSize: 19,
     fontWeight: '800',
@@ -1668,15 +1675,6 @@ const styles = StyleSheet.create({
   headerTitle: {
     fontSize: 22,
     fontWeight: '800',
-  },
-  betaPillSmall: {
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-  },
-  betaPillSmallText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
   headerCountBadge: {
     borderRadius: 999,
@@ -1773,9 +1771,12 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   feedCol: {
+    width: '100%',
     gap: 10,
   },
   card: {
+    width: '100%',
+    overflow: 'hidden',
     borderRadius: 14,
     padding: 13,
     gap: 9,
@@ -1800,6 +1801,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 5,
     maxWidth: '100%',
+    minWidth: 0,
+    flexShrink: 1,
   },
   courseChipText: {
     fontSize: 12,
@@ -1831,6 +1834,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   cardTitle: {
     fontSize: 15,
@@ -1850,6 +1854,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
     maxWidth: '100%',
+    minWidth: 0,
+    flexShrink: 1,
   },
   metaChipText: {
     fontSize: 11,

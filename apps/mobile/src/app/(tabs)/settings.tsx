@@ -18,6 +18,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
+import { computePanoptoDateDaysAgo } from '@tautracker/moodle-client';
 import type * as FileSystemTypes from 'expo-file-system';
 import type * as SharingTypes from 'expo-sharing';
 import { ManageCoursesModal } from '@/components/ManageCoursesModal';
@@ -70,6 +71,21 @@ import {
 } from '@/services/settingsSyncService';
 
 const SYNC_INTERVAL_OPTIONS = [15, 30, 60, 120] as const;
+
+type PanoptoStartPreset = '1w' | '2w' | 'all';
+
+function resolvePanoptoStartPreset(dateStr: string | null): PanoptoStartPreset | 'custom' {
+  if (!dateStr) return 'all';
+  const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return 'custom';
+  const today = new Date();
+  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const targetUtc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const diffDays = Math.round((todayUtc - targetUtc) / (24 * 60 * 60 * 1000));
+  if (diffDays >= 0 && diffDays <= 10) return '1w';
+  if (diffDays >= 11 && diffDays <= 21) return '2w';
+  return 'custom';
+}
 
 interface NumberStepperProps {
   label: string;
@@ -233,6 +249,8 @@ export default function SettingsScreen() {
   // Modal state
   const [manageCoursesVisible, setManageCoursesVisible] = useState<boolean>(false);
   const [panoptoSsoVisible, setPanoptoSsoVisible] = useState<boolean>(false);
+  const [panoptoEnablePromptOpen, setPanoptoEnablePromptOpen] = useState<boolean>(false);
+  const [panoptoEnablePreset, setPanoptoEnablePreset] = useState<PanoptoStartPreset>('2w');
 
   // Local editable states synced from settings & preferences
   const [listNameDraft, setListNameDraft] = useState<string | null>(null);
@@ -347,6 +365,53 @@ export default function SettingsScreen() {
     },
     [isRtl, updateSetting]
   );
+
+  const activePanoptoPreset = useMemo(
+    () => resolvePanoptoStartPreset(settings.panoptoSyncFromDate),
+    [settings.panoptoSyncFromDate]
+  );
+
+  const handlePanoptoStartPresetChange = useCallback(
+    async (preset: PanoptoStartPreset) => {
+      const nextVal =
+        preset === '1w'
+          ? computePanoptoDateDaysAgo(7)
+          : preset === '2w'
+            ? computePanoptoDateDaysAgo(14)
+            : null;
+      await updateSetting('panoptoSyncFromDate', nextVal);
+      if (settings.panoptoEnabled) {
+        triggerSync({ manual: false }).catch(() => {});
+      }
+    },
+    [settings.panoptoEnabled, triggerSync, updateSetting]
+  );
+
+  const handlePanoptoToggle = useCallback(
+    (nextVal: boolean) => {
+      if (nextVal && !settings.panoptoEnabled) {
+        setPanoptoEnablePreset('2w');
+        setPanoptoEnablePromptOpen(true);
+        return;
+      }
+      setPanoptoEnablePromptOpen(false);
+      updateSetting('panoptoEnabled', false).catch(() => {});
+    },
+    [settings.panoptoEnabled, updateSetting]
+  );
+
+  const handleConfirmEnablePanopto = useCallback(async () => {
+    const nextVal =
+      panoptoEnablePreset === '1w'
+        ? computePanoptoDateDaysAgo(7)
+        : panoptoEnablePreset === '2w'
+          ? computePanoptoDateDaysAgo(14)
+          : null;
+    setPanoptoEnablePromptOpen(false);
+    await updateSetting('panoptoSyncFromDate', nextVal);
+    await updateSetting('panoptoEnabled', true);
+    triggerSync({ manual: false }).catch(() => {});
+  }, [panoptoEnablePreset, triggerSync, updateSetting]);
 
   const handleSaveClientId = useCallback((val: string) => {
     setCustomClientId(val);
@@ -979,7 +1044,7 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        {/* 3. Panopto (Beta) */}
+        {/* 3. Panopto */}
         <View
           style={[
             styles.card,
@@ -1002,12 +1067,202 @@ export default function SettingsScreen() {
               </Text>
             </View>
             <Switch
+              testID="panopto-enable-switch"
               value={settings.panoptoEnabled}
-              onValueChange={(v) => updateSetting('panoptoEnabled', v).catch(() => {})}
+              onValueChange={handlePanoptoToggle}
               trackColor={{ false: theme.border, true: theme.primary }}
               thumbColor="#ffffff"
             />
           </View>
+
+          {panoptoEnablePromptOpen ? (
+            <View
+              testID="panopto-enable-prompt"
+              style={[
+                styles.subBox,
+                {
+                  backgroundColor: theme.background,
+                  borderColor: `${theme.primary}44`,
+                },
+              ]}
+            >
+              <Text style={[styles.switchLabel, { color: theme.text, textAlign }]}>
+                {t('panopto_enable_prompt_title')}
+              </Text>
+              <View style={[styles.pillGroup, { flexDirection: rowDir }]}>
+                {(
+                  [
+                    { id: '1w', label: t('panopto_start_1w') },
+                    { id: '2w', label: t('panopto_start_2w') },
+                    { id: 'all', label: t('panopto_start_all') },
+                  ] as const
+                ).map((opt) => {
+                  const active = panoptoEnablePreset === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      testID={`panopto-enable-preset-${opt.id}`}
+                      onPress={() => setPanoptoEnablePreset(opt.id)}
+                      style={[
+                        styles.choicePill,
+                        {
+                          backgroundColor: active ? theme.primary : theme.backgroundElement,
+                          borderColor: active ? theme.primary : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.choicePillText,
+                          { color: active ? theme.onPrimary : theme.text },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {panoptoEnablePreset === 'all' ? (
+                <View
+                  style={[
+                    styles.panoptoWarningRow,
+                    {
+                      backgroundColor: `${theme.warning}14`,
+                      borderColor: `${theme.warning}44`,
+                      flexDirection: rowDir,
+                    },
+                  ]}
+                >
+                  <InfoIcon size={14} color={theme.warning} />
+                  <Text
+                    style={[
+                      styles.panoptoWarningText,
+                      { color: theme.warning, textAlign },
+                    ]}
+                  >
+                    {t('panopto_start_all_warning')}
+                  </Text>
+                </View>
+              ) : null}
+              <View style={[styles.btnRow, { flexDirection: rowDir }]}>
+                <Pressable
+                  onPress={() => setPanoptoEnablePromptOpen(false)}
+                  style={({ pressed }) => [
+                    styles.secondaryActionBtn,
+                    {
+                      flex: 1,
+                      backgroundColor: theme.backgroundElement,
+                      borderColor: theme.border,
+                      flexDirection: rowDir,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.secondaryActionText, { color: theme.text }]}>
+                    {t('cancel')}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="panopto-enable-confirm-btn"
+                  onPress={() => handleConfirmEnablePanopto().catch(() => {})}
+                  style={({ pressed }) => [
+                    styles.primaryActionBtn,
+                    {
+                      flex: 1,
+                      backgroundColor: theme.primary,
+                      flexDirection: rowDir,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <CheckIcon size={15} color={theme.onPrimary} />
+                  <Text style={[styles.primaryActionText, { color: theme.onPrimary }]}>
+                    {t('panopto_enable_confirm')}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <View testID="panopto-start-date-picker" style={styles.panoptoPickerSection}>
+              <View style={[styles.panoptoLabelRow, { flexDirection: rowDir }]}>
+                <Text style={[styles.subLabel, { color: theme.textSecondary, textAlign }]}>
+                  {t('panopto_start_date_label')}
+                </Text>
+                {activePanoptoPreset === 'custom' && settings.panoptoSyncFromDate ? (
+                  <Text
+                    style={[
+                      styles.customDateTag,
+                      {
+                        color: theme.primary,
+                        backgroundColor: `${theme.primary}16`,
+                        borderColor: `${theme.primary}38`,
+                      },
+                    ]}
+                  >
+                    {settings.panoptoSyncFromDate}
+                  </Text>
+                ) : null}
+              </View>
+              <View style={[styles.pillGroup, { flexDirection: rowDir }]}>
+                {(
+                  [
+                    { id: '1w', testID: 'panopto-start-1w', label: t('panopto_start_1w') },
+                    { id: '2w', testID: 'panopto-start-2w', label: t('panopto_start_2w') },
+                    { id: 'all', testID: 'panopto-start-all', label: t('panopto_start_all') },
+                  ] as const
+                ).map((opt) => {
+                  const active = activePanoptoPreset === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      testID={opt.testID}
+                      onPress={() => handlePanoptoStartPresetChange(opt.id).catch(() => {})}
+                      style={[
+                        styles.choicePill,
+                        {
+                          backgroundColor: active ? theme.primary : theme.background,
+                          borderColor: active ? theme.primary : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.choicePillText,
+                          { color: active ? theme.onPrimary : theme.text },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {settings.panoptoSyncFromDate === null ? (
+                <View
+                  testID="panopto-all-past-warning"
+                  style={[
+                    styles.panoptoWarningRow,
+                    {
+                      backgroundColor: `${theme.warning}14`,
+                      borderColor: `${theme.warning}44`,
+                      flexDirection: rowDir,
+                    },
+                  ]}
+                >
+                  <InfoIcon size={14} color={theme.warning} />
+                  <Text
+                    style={[
+                      styles.panoptoWarningText,
+                      { color: theme.warning, textAlign },
+                    ]}
+                  >
+                    {t('panopto_start_all_warning')}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          )}
 
           <View style={[styles.switchRow, { flexDirection: rowDir }]}>
             <View style={{ flex: 1 }}>
@@ -1925,15 +2180,37 @@ const styles = StyleSheet.create({
     marginTop: 2,
     lineHeight: 17,
   },
-  betaBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
+  panoptoPickerSection: {
+    gap: 8,
+    paddingTop: 2,
   },
-  betaBadgeText: {
+  panoptoLabelRow: {
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  customDateTag: {
     fontSize: 11,
     fontWeight: '700',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  panoptoWarningRow: {
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  panoptoWarningText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
   },
   statusBadge: {
     paddingHorizontal: 9,
