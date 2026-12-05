@@ -12,6 +12,8 @@ jobs:
   release:
     name: Verify, Package, Sign & Publish Release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -103,3 +105,60 @@ jobs:
             --title "Noodle ${{ github.ref_name }}" \
             --notes-file "${{ runner.temp }}/release-notes.md" \
             --verify-tag
+
+  publish-chrome-web-store:
+    name: Publish to Chrome Web Store
+    needs: release
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Check Chrome Web Store secrets
+        id: check_secrets
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          if [ -z "$CWS_EXTENSION_ID" ] || [ -z "$CWS_CLIENT_ID" ] || [ -z "$CWS_CLIENT_SECRET" ] || [ -z "$CWS_REFRESH_TOKEN" ]; then
+            echo "::notice::Chrome Web Store secrets (CWS_EXTENSION_ID, CWS_CLIENT_ID, CWS_CLIENT_SECRET, CWS_REFRESH_TOKEN) are not fully configured; skipping automated CWS upload."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download release artifact
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: noodle-release-v${{ needs.release.outputs.version }}
+          path: releases/
+
+      - name: Upload & publish Chrome Web Store package
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          CHROME_ZIP="releases/noodle-v${VERSION}-chrome.zip"
+          if [ ! -f "$CHROME_ZIP" ]; then
+            echo "::error::Expected Chrome package not found at $CHROME_ZIP"
+            exit 1
+          fi
+          npx --yes chrome-webstore-upload-cli upload \
+            --source "$CHROME_ZIP" \
+            --extension-id "$CWS_EXTENSION_ID" \
+            --client-id "$CWS_CLIENT_ID" \
+            --client-secret "$CWS_CLIENT_SECRET" \
+            --refresh-token "$CWS_REFRESH_TOKEN" \
+            --auto-publish

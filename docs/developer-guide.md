@@ -97,6 +97,11 @@ Tag pushes matching `v*` (e.g., `git tag v4.0.4 && git push origin v4.0.4`) trig
    - `WEB_EXT_API_KEY`: AMO JWT issuer (`user:...`)
    - `WEB_EXT_API_SECRET`: AMO JWT secret
    - Optional repository variable `AMO_CHANNEL`: defaults to `listed` (submits `releases/noodle-v<version>-source-code.zip` via `--upload-source-code`); set to `unlisted` for self-distributed `.xpi` releases.
+4. Optional Chrome Web Store automated upload & publish (`publish-chrome-web-store` job, non-blocking — skipped gracefully if any secret is unset):
+   - `CWS_EXTENSION_ID`: 32-character extension ID from Chrome Web Store Developer Dashboard
+   - `CWS_CLIENT_ID`: Google Cloud OAuth 2.0 Client ID (with Chrome Web Store API enabled)
+   - `CWS_CLIENT_SECRET`: Google Cloud OAuth 2.0 Client Secret
+   - `CWS_REFRESH_TOKEN`: OAuth 2.0 Refresh Token (publish the GCP OAuth consent screen to **Production** so refresh tokens do not expire after 7 days)
 
 ### Generated Release Assets
 - `noodle-v<version>-chrome.zip` — Chrome MV3 package (`manifest.json` `"key"` stripped for Chrome Web Store compliance)

@@ -159,8 +159,8 @@ A full-page Panopto recording feed complementing the Assignments tab (`Recording
   - **Calendar View Toggle**: Toggles the split-pane `ScheduleCalendarPane` (persisted via `localStorage.noodle_show_recordings_calendar_view`).
 * **Recording Feed Cards (`.recording-feed-card`)**:
   - Sorted newest-first via `parseRecordingDateToKey(rec.publishedDate)`.
-  - Displays a clickable course badge (`onGoToCourse`), Lecture/Recitation `.recording-type-tag`, optional `.badge-hidden-tag`, title, host & published date badges, and optional section label.
-  - Action row includes **Track Host / Tracking Host** (`onToggleTrackHost`), **Mark Watched / Watched** (`onToggleRecordingWatched`), direct **Watch** link (`rec.recordingUrl`), and **Dismiss / Restore** (`.queue-delete-btn` persisting in `ExtensionSettings.hiddenRecordings`).
+  - Displays a clickable course badge (`onGoToCourse`), Lecture/Recitation `.recording-type-tag`, optional `.badge-hidden-tag`, title, host & published date badges, duration pill (`.recording-duration-badge` formatted as `M:SS` / `H:MM:SS` with `<ClockIcon />` when `durationSeconds > 0`), and optional section label.
+  - Action row surfaces a clickable **Unfollowed** (`"לא במעקב"` / `"Unfollowed"`) pill (`onToggleTrackHost`) *only* when the recording's host is unfollowed (omitted on followed recordings), alongside **Mark Watched / Watched** (`onToggleRecordingWatched`), direct **Watch** link (`rec.recordingUrl`), and **Dismiss / Restore** (`.queue-delete-btn` persisting in `ExtensionSettings.hiddenRecordings`).
   - Dismissed and host-hidden recordings are accessible either via the `Hidden` filter checkbox or via the collapsible bottom `.panopto-hidden-recordings-drawer`.
 * **Course Filter Banner**:
   - Appears when navigating from a course row's "מטלות" button: `מסנן לפי קורס: [Course Name]`.
@@ -236,28 +236,23 @@ A full-page Panopto recording feed complementing the Assignments tab (`Recording
 
 ## 6. Settings Tab
 
-The Settings tab is organized in a clear, prioritized hierarchy ensuring quick access to appearance, thresholds, course tracking, and configuration backups:
+The Settings tab is organized into **4 color-accented category glass cards** (`.settings-card-appearance`, `.settings-card-sync`, `.settings-card-courses`, `.settings-card-account`) with inline SVG icon headers — eliminating flat horizontal dividers:
 
-### A. Appearance & Personalization
-*   **Language Selection**: Toggle between `עברית` (Hebrew) and `English` (English).
-*   **Theme Selection**:
-    - Centralized dropdown supporting:
-        - `Noodle Theme` (`noodle`): Warm paper terracotta aesthetic.
-        - `Coffee Theme` (`coffee`): Refined dark espresso roast with golden crema accents and high-contrast status colors.
-        - `Dark Mode` (`dark`): Deep slate dark theme.
-        - `Theme by Time` (`time`): Automatically transitions to Noodle theme during day hours and switches to Coffee theme in the evening/night.
+### A. Appearance & Display (`.settings-card-appearance`)
+*   **Language Selection**: Segmented pill selector switching between `עברית` and `English`.
+*   **Theme Selection**: Visual 4-card swatch grid (with mini theme palette bars) supporting:
+        - `Noodle Light` (`noodle`): Warm paper terracotta aesthetic.
+        - `Coffee Espresso` (`coffee`): Refined dark espresso roast with warm caramel crema accents (`#e09f5a`) and high-contrast typography (`#1a120c` ink on active caramel controls).
+        - `Dark Slate` (`dark`): Deep slate dark theme.
+        - `Auto Day / Night` (`time`): Automatically transitions between Noodle (day) and Coffee (evening/night).
     - **Time Threshold Configuration** (when `time` is selected):
         - Noodle (Day) start hour: default 7:00 (configurable 0–23).
         - Coffee (Night) start hour: default 17:00 (configurable 0–23).
         - Dynamic background timer updates effective body classes every 30 seconds.
 *   **Dashboard Width Adjustment**:
-    - Slider (760px to 2560px, default 1200px) with one-click reset to default width.
-
-### B. Due Date Colors (Urgency Thresholds)
-*   Configurable day thresholds for deadline urgency status badges and next assignment highlights:
-    - **Green Threshold** (default: > 7 days remaining).
-    - **Yellow Threshold** (default: > 3 days remaining).
-    - Anything equal to or below the yellow threshold triggers red urgency alerts.
+    - Slider (760px to 2560px, default 1200px) with monospace pixel readout pill and one-click reset to default width.
+*   **Due Date Colors (Urgency Thresholds)**:
+    - Configurable **Green** (>7 days) and **Yellow** (>3 days) numeric day thresholds paired with a **live badge preview row** (`Safe`, `Soon`, `Urgent`).
 
 ### C. Manage Tracked Courses
 *   Dedicated management section with a clean, vector-icon button (`<BookOpenIcon />`) to trigger the Course Configuration modal directly from Settings without navigating away.
@@ -298,7 +293,7 @@ The Settings tab is organized in a clear, prioritized hierarchy ensuring quick a
         - **Custom Client ID Input**: Optional input allowing self-hosters or custom GCP project owners to override the default Google OAuth 2.0 Client ID (`googleClientId`).
         - **Manual Access Token Fallback**: Secure password input field allowing direct paste of a Google OAuth access token with a **Save & Sync** button for environments where browser OAuth dialogs cannot be opened.
 *   **Automatic Sync Interval (`syncIntervalMinutes`)**:
-    - Select dropdown allowing the user to choose the periodic background sync duration: 1 minute, 5 minutes, 10 minutes, 15 minutes, 30 minutes, 60 minutes (default: 1 hour), or 120 minutes.
+    - Segmented pill strip allowing one-click selection between `1m`, `5m`, `10m`, `15m`, `30m`, `60m` (default: 1 hour), or `120m`.
     - Connected directly to the Moodle Storage API (`NOODLE_SYNC_DATA` private calendar storage) so the preference persists and propagates across all devices.
     - Dynamically reschedules the browser background `periodicSync` alarm.
 
@@ -423,16 +418,15 @@ The extension and companion platforms support three distinct, high-contrast visu
    - Background: `#faf6ee` / Card panels: `rgba(255, 255, 255, 0.75)`.
    - Accent borders: `rgba(215, 204, 184, 0.6)` / Primary: `#b85d19`.
 3. **Dark Noodle "Coffee" (`coffee`)**:
-   - Refined, high-contrast dark roast palette free of reddish/burgundy hues, built with rich espresso tones, golden crema accents, and crisp velvety froth text.
-   - Background: `#14100d` (pure dark espresso bean).
-   - Card panels: `rgba(29, 23, 19, 0.94)` (dark roast glassmorphism).
-   - Card borders: `rgba(196, 153, 108, 0.22)` (silky golden crema stroke).
-   - Primary: `#d4a373` (rich luminous golden crema).
-   - Secondary: `#10b981` (emerald green accent).
-   - Warning: `#f59e0b` (vibrant warm amber).
-   - Danger: `#ef4444` (vibrant clear ruby red).
-   - Text Primary: `#fbf6f0` (froth cream, 100% sharp contrast).
-   - Text Secondary: `#d0c3b6` (steamed milk foam).
+   - Refined, high-contrast dark roast palette free of cold indigo/magenta leaks, built with stepped espresso tones, warm caramel crema accents, and crisp espresso ink (`#1a120c`) on all active pills and buttons.
+   - Background: `#15100c` (deep espresso canvas).
+   - Card panels: `rgba(34, 25, 20, 0.94)` with `inset 0 1px 0 rgba(255, 224, 190, 0.08)` top-edge specular highlight.
+   - Card borders: `rgba(224, 159, 90, 0.24)`.
+   - Primary: `#e09f5a` (`--primary-rgb: 224, 159, 90`, warm caramel crema).
+   - Secondary: `#22c55e` (emerald green accent).
+   - Warning: `#fbbf24` (radiant warm honey amber).
+   - Danger: `#f87171` (warm terracotta coral red).
+   - Text Primary: `#fdf8f3` (steamed milk froth) / Secondary: `#d7c5b4` / Active Caramel Control Ink: `#1a120c`.
    - Student Custom Course Colors: Preserved across course cards, rows, and queue items (preventing blanket header color resets).
 
 4. **Theme by Time (`time`)**:

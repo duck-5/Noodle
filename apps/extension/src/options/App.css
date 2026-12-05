@@ -1606,10 +1606,268 @@ body.theme-coffee .grades-calc-notice {
 
 /* Settings tab style */
 .tab-settings {
-  padding: 2rem;
+  padding: 0.5rem 0 2rem;
   display: flex;
   flex-direction: column;
-  gap: 1.5rem;
+  gap: 1.35rem;
+}
+
+.settings-hero-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.settings-hero-header h3 {
+  font-size: 1.4rem;
+  font-weight: 700;
+  margin: 0;
+}
+
+.settings-cards-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.settings-card {
+  --card-accent: #6366f1;
+  --card-accent-bg: rgba(99, 102, 241, 0.14);
+  --card-accent-border: rgba(99, 102, 241, 0.34);
+  padding: 1.45rem 1.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  border-inline-start: 4px solid var(--card-accent);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.settings-card-appearance {
+  --card-accent: #6366f1;
+  --card-accent-bg: rgba(99, 102, 241, 0.16);
+  --card-accent-border: rgba(99, 102, 241, 0.36);
+}
+
+.settings-card-sync {
+  --card-accent: #10b981;
+  --card-accent-bg: rgba(16, 185, 129, 0.16);
+  --card-accent-border: rgba(16, 185, 129, 0.36);
+}
+
+.settings-card-courses {
+  --card-accent: #f59e0b;
+  --card-accent-bg: rgba(245, 158, 11, 0.16);
+  --card-accent-border: rgba(245, 158, 11, 0.36);
+}
+
+.settings-card-account {
+  --card-accent: #38bdf8;
+  --card-accent-bg: rgba(56, 189, 248, 0.16);
+  --card-accent-border: rgba(56, 189, 248, 0.36);
+}
+
+body.theme-noodle .settings-card-appearance {
+  --card-accent: #c27044;
+  --card-accent-bg: rgba(194, 112, 68, 0.14);
+  --card-accent-border: rgba(194, 112, 68, 0.32);
+}
+
+body.theme-coffee .settings-card-appearance {
+  --card-accent: #e09f5a;
+  --card-accent-bg: rgba(224, 159, 90, 0.16);
+  --card-accent-border: rgba(224, 159, 90, 0.38);
+}
+
+.settings-card-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.9rem;
+}
+
+.settings-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--card-accent-bg);
+  border: 1px solid var(--card-accent-border);
+  color: var(--card-accent);
+}
+
+.settings-card-header h4 {
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0 0 0.2rem 0;
+}
+
+.settings-card-header .subtitle {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.settings-subblock {
+  padding-top: 1.05rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-subblock-label {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.55rem;
+}
+
+.settings-pill-btn {
+  padding: 0.42rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.settings-pill-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--card-accent-border);
+}
+
+.settings-pill-btn.active {
+  background: var(--card-accent);
+  border-color: var(--card-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+body.theme-noodle .settings-pill-btn {
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--text-secondary);
+}
+
+body.theme-noodle .settings-pill-btn.active {
+  color: #ffffff;
+}
+
+body.theme-coffee .settings-pill-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #1a120c;
+  font-weight: 700;
+}
+
+.settings-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.6rem;
+}
+
+.settings-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: start;
+  transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.settings-theme-card:hover {
+  transform: translateY(-1px);
+  color: var(--text-primary);
+  border-color: var(--card-accent-border);
+}
+
+.settings-theme-card.active {
+  border-color: var(--card-accent);
+  box-shadow: 0 0 0 1px var(--card-accent);
+  background: var(--card-accent-bg);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+body.theme-noodle .settings-theme-card {
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.theme-swatch {
+  width: 100%;
+  height: 36px;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  padding: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.theme-swatch-bar {
+  width: 55%;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.theme-swatch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  opacity: 0.85;
+}
+
+.theme-card-name {
+  font-size: 0.84rem;
+}
+
+.settings-inline-well {
+  margin-top: 0.85rem;
+  padding: 0.8rem 0.95rem;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
+
+body.theme-noodle .settings-inline-well {
+  background: rgba(253, 246, 240, 0.65);
+}
+
+.settings-width-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 700;
+  font-size: 0.9rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  background: var(--card-accent-bg);
+  border: 1px solid var(--card-accent-border);
+  color: var(--text-primary);
+}
+
+.threshold-preview-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
 }
 
 .settings-section {
@@ -1987,6 +2245,20 @@ input:checked+.slider:before {
   background: rgba(255, 255, 255, 0.04);
   padding: 0.12rem 0.45rem;
   border-radius: 4px;
+}
+
+.recording-duration-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 0.1rem 0.42rem;
+  border-radius: 4px;
+  white-space: nowrap;
 }
 
 .recording-host-badge {
@@ -2372,6 +2644,17 @@ body.theme-noodle .panopto-staff-role-toggle {
   display: inline-flex;
   align-items: center;
   gap: 0.28rem;
+}
+
+.recording-unfollowed-btn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.34);
+  color: #fbbf24;
+}
+
+.recording-unfollowed-btn:hover {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
 }
 
 .recording-track-host-btn.tracking {
@@ -3645,11 +3928,9 @@ body.theme-coffee .queue-item.is-expanded {
   z-index: 2;
 }
 
-/* Signature Purple-Orange Noodle Gradient Buttons (Calibrated & Applied Across All Themes) */
+/* Signature Purple-Orange Noodle Gradient Buttons (Default & Noodle Theme) */
 .manage-courses-trigger-btn,
 .btn-go-to-course,
-body.theme-coffee .manage-courses-trigger-btn,
-body.theme-coffee .btn-go-to-course,
 body.theme-noodle .manage-courses-trigger-btn,
 body.theme-noodle .btn-go-to-course {
   background: linear-gradient(135deg, #5b48b6 0%, #a04977 48%, #d46337 100%) !important;
@@ -3663,8 +3944,6 @@ body.theme-noodle .btn-go-to-course {
 
 .manage-courses-trigger-btn:hover,
 .btn-go-to-course:hover,
-body.theme-coffee .manage-courses-trigger-btn:hover,
-body.theme-coffee .btn-go-to-course:hover,
 body.theme-noodle .manage-courses-trigger-btn:hover,
 body.theme-noodle .btn-go-to-course:hover {
   background: linear-gradient(135deg, #4f3ea3 0%, #903f6b 48%, #bf552c 100%) !important;
@@ -3674,8 +3953,6 @@ body.theme-noodle .btn-go-to-course:hover {
 
 .manage-courses-trigger-btn:active,
 .btn-go-to-course:active,
-body.theme-coffee .manage-courses-trigger-btn:active,
-body.theme-coffee .btn-go-to-course:active,
 body.theme-noodle .manage-courses-trigger-btn:active,
 body.theme-noodle .btn-go-to-course:active {
   transform: translateY(0) scale(0.98) !important;
@@ -3684,11 +3961,34 @@ body.theme-noodle .btn-go-to-course:active {
 
 .manage-courses-trigger-btn svg,
 .btn-go-to-course svg,
-body.theme-coffee .manage-courses-trigger-btn svg,
-body.theme-coffee .btn-go-to-course svg,
 body.theme-noodle .manage-courses-trigger-btn svg,
 body.theme-noodle .btn-go-to-course svg {
   color: #ffffff !important;
+  stroke: currentColor !important;
+}
+
+/* Coffee Theme Roasted Caramel CTA Buttons (eliminates purple-magenta leaks + WCAG AAA contrast) */
+body.theme-coffee .manage-courses-trigger-btn,
+body.theme-coffee .btn-go-to-course {
+  background: linear-gradient(135deg, #e09f5a 0%, #c87f3c 100%) !important;
+  color: #1a120c !important;
+  border: 1px solid rgba(255, 224, 190, 0.35) !important;
+  font-weight: 700 !important;
+  text-shadow: none !important;
+  box-shadow: 0 2px 9px rgba(224, 159, 90, 0.28) !important;
+  transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1) !important;
+}
+
+body.theme-coffee .manage-courses-trigger-btn:hover,
+body.theme-coffee .btn-go-to-course:hover {
+  background: linear-gradient(135deg, #ebaf6e 0%, #d48c48 100%) !important;
+  transform: translateY(-1px) !important;
+  box-shadow: 0 4px 14px rgba(224, 159, 90, 0.4) !important;
+}
+
+body.theme-coffee .manage-courses-trigger-btn svg,
+body.theme-coffee .btn-go-to-course svg {
+  color: #1a120c !important;
   stroke: currentColor !important;
 }
 
@@ -4090,13 +4390,80 @@ body.theme-noodle .view-mode-btn.active {
 }
 
 body.theme-coffee .view-mode-toggle-group {
-  background: rgba(217, 119, 6, 0.08);
-  border-color: rgba(217, 119, 6, 0.25);
+  background: rgba(224, 159, 90, 0.1);
+  border-color: rgba(224, 159, 90, 0.28);
 }
 
 body.theme-coffee .view-mode-btn.active {
   background: var(--primary);
-  color: #ffffff;
+  color: #1a120c;
+  font-weight: 700;
+}
+
+body.theme-coffee .panopto-preset-btn.active,
+body.theme-coffee .sidebar-update-cta,
+body.theme-coffee .lecturer-picker-done-btn,
+body.theme-coffee .lecturer-picker-chip.is-selected {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #1a120c;
+  font-weight: 700;
+}
+
+body.theme-coffee .lecturer-picker-chip.is-selected .lecturer-picker-chip-count,
+body.theme-coffee .lecturer-picker-chip.is-selected .lecturer-picker-role-tag {
+  color: #1a120c;
+  background: rgba(26, 18, 12, 0.14);
+}
+
+body.theme-coffee .catchup-type-pill.lecture {
+  background: rgba(224, 159, 90, 0.16);
+  color: #f3c187;
+  border-color: rgba(224, 159, 90, 0.36);
+}
+
+body.theme-coffee .catchup-type-pill.recitation {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.34);
+}
+
+body.theme-coffee .recording-type-tag.lecture-tag {
+  background: rgba(224, 159, 90, 0.16);
+  color: #f3c187;
+  border-color: rgba(224, 159, 90, 0.36);
+}
+
+body.theme-coffee .recording-type-tag.recitation-tag {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.34);
+}
+
+body.theme-coffee .local-fs-mode-tag,
+body.theme-coffee .local-fs-status-pill.tone-info,
+body.theme-coffee .panopto-staff-toggle-btn.active {
+  background: rgba(224, 159, 90, 0.16);
+  border-color: rgba(224, 159, 90, 0.36);
+  color: #f3c187;
+}
+
+body.theme-coffee .form-section input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 10px rgba(224, 159, 90, 0.28);
+}
+
+body.theme-coffee .semester-progress-fill.fill-lectures,
+body.theme-coffee .semester-progress-fill.fill-recordings {
+  background: linear-gradient(90deg, #e09f5a, #f3c187);
+}
+
+body.theme-coffee .semester-progress-fill.fill-recitations {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+body.theme-coffee .semester-progress-fill.fill-assignments {
+  background: linear-gradient(90deg, #16a34a, #4ade80);
 }
 
 /* Tracked Courses Grid / Cards View */

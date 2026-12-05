@@ -2208,3 +2208,28 @@ graph LR
   4. **Late-Box Numeric-Token Matching**: Late-submission box auto-suppression requires identical numeric tokens (`extractNumericTokens`) and same `activityType` so generic/differently numbered assignments never falsely hide unrelated late boxes.
   5. **Extension & Mobile Safety**: Lab auto-hide uses canonical `getActivityUid()` (never colliding numeric IDs with `quiz:ID`) and exact course scoping (`{ exactCourseOnly: true }` after sync); Extension `setSettings` falls back safely to `settings_timestamps_local` under `storage.sync` quota errors; `isAssignmentPastDeadline` / Mobile To-Do keeps `cutoffDate` grace-period assignments visible in Pending; Mobile SQLite preserves cached assignments on assignment/quiz fetch errors; Mobile `performSettingsSync` preserves newer local `hiddenAssignments` edits made while a sync is in flight and schedules a follow-up push; `buildTrackedUnifiedCourses` preserves all sub-courses when the parent unified course ID is tracked.
 * **Verification**: `pnpm --filter @tautracker/moodle-client test` (`__tests__/assignmentVisibilitySafety.test.ts`), `pnpm --filter extension test` (`__tests__/assignmentVisibility.test.ts`), `pnpm --filter mobile test` (`__tests__/unit/assignmentVisibility.test.ts`), `pnpm --filter extension run build:chrome`, `pnpm --filter extension run build:firefox`, `pnpm --filter mobile run typecheck`.
+
+#### TC-EXT-PAN-DUR-01: Panopto Recording Duration Display & Unfollowed-Only Pill
+* **Target Components**: `apps/extension/src/options/App.tsx`, `apps/extension/src/options/App.css`, `apps/extension/src/shared/i18n.ts`
+* **Expected Behavior**:
+  1. Recordings with positive `durationSeconds` render a `.recording-duration-badge` (`<ClockIcon />`, `M:SS` or `H:MM:SS`, `dir="ltr"`) across Dashboard Catch-Up queue, `RecordingsTab` feed cards, and `CourseDetailView` rows.
+  2. Recordings whose host IS already followed (`isHostTracked === true`) do NOT display a *"Tracking host"* pill; only unfollowed recordings (`!isHostTracked`) render the clickable `.recording-track-host-btn.recording-unfollowed-btn` pill (`"Unfollowed"` / `"לא במעקב"`, clicking calls `onToggleTrackHost`).
+
+#### TC-EXT-COF-01: Extension Coffee Theme Contrast & Zero-Indigo Parity (`#64`)
+* **Target Components**: `apps/extension/src/index.css`, `apps/extension/src/options/App.css`
+* **Expected Behavior**:
+  1. `body.theme-coffee` defines `--primary: #e09f5a`, `--primary-rgb: 224, 159, 90`, `--secondary: #22c55e`, stepped card elevation (`rgba(34, 25, 20, 0.94)` over `#15100c`), and specular top-edge panel shadow.
+  2. All active Coffee buttons/pills (`.view-mode-btn.active`, `.panopto-preset-btn.active`, `.sidebar-update-cta`, `.lecturer-picker-done-btn`, `.lecturer-picker-chip.is-selected`, `.settings-pill-btn.active`, `.manage-courses-trigger-btn`, `.btn-go-to-course`) use high-contrast dark espresso ink (`#1a120c`) on caramel crema backgrounds, with zero `#6366f1` indigo or purple-magenta gradient leaks.
+
+#### TC-EXT-SET-01: Colorful Card-Based Extension Settings UI (`#65`)
+* **Target Components**: `apps/extension/src/options/App.tsx`, `apps/extension/src/options/App.css`, `apps/extension/src/shared/i18n.ts`
+* **Expected Behavior**:
+  1. `.tab-settings` renders 4 category-accented `.settings-card` sections (`Appearance & Display`, `Sync & Integrations`, `Courses & Config Backup`, `Account, Community & Testing`) with SVG icon badges and zero `<hr className="settings-divider" />` elements.
+  2. Appearance card renders segmented Language pills, 4 Theme swatch preview cards (and time-theme hour inputs when `theme === 'time'`), Dashboard width slider + reset, and `#green-threshold` / `#yellow-threshold` inputs with live `.threshold-preview-row` badges.
+  3. Sync card renders segmented Sync Interval pills (`1m`–`120m`), deduplicated Notifications and Panopto toggle rows (`#panopto-enabled-toggle`, `#panopto-sync-from-date`, `#panopto-folder-override-toggle`), Google Tasks (`tourStep === 6` highlight, `var(--border)` styling), and `LocalFsSettingsSection`.
+
+#### TC-CICD-01: Tag-Triggered Chrome Web Store Auto-Publish Job (`#66`)
+* **Target Components**: `.github/workflows/release-extension.yml`, `docs/developer-guide.md`
+* **Expected Behavior**:
+  1. `release` job exports `outputs.version` matching `steps.meta.outputs.version`.
+  2. `publish-chrome-web-store` (`needs: release`, `continue-on-error: true`) checks `CWS_EXTENSION_ID`, `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, and `CWS_REFRESH_TOKEN`, logs an informational notice and skips gracefully if any secret is missing, and otherwise downloads `noodle-release-v<version>` and submits `releases/noodle-v<version>-chrome.zip` via `chrome-webstore-upload-cli upload --auto-publish`.

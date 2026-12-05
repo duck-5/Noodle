@@ -155,6 +155,20 @@ function formatPanoptoDateForDisplay(isoDate: string | null | undefined, lang: '
   return lang === 'he' ? `${d}/${m}/${y}` : norm;
 }
 
+function formatRecordingDuration(seconds?: number): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  const totalSeconds = Math.round(seconds);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${minutes}:${String(secs).padStart(2, '0')}`;
+}
+
 function classifySsoLoginError(
   rawMessage: string | undefined | null,
   t: (key: keyof typeof translations['en']) => string
@@ -5242,6 +5256,26 @@ const PlusIcon = ({ size = 14, style }: { size?: number; style?: React.CSSProper
   </svg>
 );
 
+const PaletteIcon = ({ size = 18, style }: { size?: number; style?: React.CSSProperties }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    style={{ verticalAlign: 'middle', flexShrink: 0, ...style }}
+  >
+    <circle cx="13.5" cy="6.5" r="1" fill="currentColor" />
+    <circle cx="17.5" cy="10.5" r="1" fill="currentColor" />
+    <circle cx="8.5" cy="7.5" r="1" fill="currentColor" />
+    <circle cx="6.5" cy="12.5" r="1" fill="currentColor" />
+    <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+  </svg>
+);
+
 interface TabProps {
   getCourseColor: (id: number) => string;
   getCourseDisplayName: (id: number, def: string) => string;
@@ -7046,10 +7080,16 @@ function DashboardTab({
                           </div>
                         </div>
 
-                        <div className="queue-item-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <div className="queue-item-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
                           {rec.publishedDate && (
                             <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                               {rec.publishedDate}
+                            </span>
+                          )}
+                          {formatRecordingDuration(rec.durationSeconds) && (
+                            <span className="recording-duration-badge" dir="ltr">
+                              <ClockIcon size={10} />
+                              <span>{formatRecordingDuration(rec.durationSeconds)}</span>
                             </span>
                           )}
                           {rec.recordingUrl && (
@@ -9146,6 +9186,12 @@ function RecordingsTab({
             {rec.publishedDate && (
               <span className="recording-date-badge">{rec.publishedDate}</span>
             )}
+            {formatRecordingDuration(rec.durationSeconds) && (
+              <span className="recording-duration-badge" dir="ltr">
+                <ClockIcon size={11} />
+                <span>{formatRecordingDuration(rec.durationSeconds)}</span>
+              </span>
+            )}
             {rec.sectionName && (
               <span className="recording-section-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
                 <FolderIcon size={11} />
@@ -9157,15 +9203,15 @@ function RecordingsTab({
 
         <div className="recording-feed-card-footer">
           <div className="recording-actions" style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-            {rec.host && onToggleTrackHost && (
+            {rec.host && onToggleTrackHost && !isHostTracked && (
               <button
                 type="button"
-                className={`file-action-btn recording-track-host-btn ${isHostTracked ? 'tracking' : ''}`}
+                className="file-action-btn recording-track-host-btn recording-unfollowed-btn"
                 onClick={() => onToggleTrackHost(rec.courseId, rec.host!, rec.type)}
-                title={isHostTracked ? t('panopto_tracking_host') : t('panopto_track_host')}
+                title={t('panopto_track_host')}
               >
-                {isHostTracked ? <EyeIcon size={12} /> : <EyeOffIcon size={12} />}
-                <span>{isHostTracked ? t('panopto_tracking_host') : t('panopto_track_host')}</span>
+                <EyeOffIcon size={12} />
+                <span>{t('panopto_unfollowed_tag')}</span>
               </button>
             )}
 
@@ -9657,287 +9703,457 @@ function SettingsTab({
   const [copiedRedirect, setCopiedRedirect] = useState<boolean>(false);
   const redirectUri = getGoogleOAuthRedirectUrl();
 
-  return (
-    <div className="tab-settings glass-panel">
-      <h3>{t('integration_settings')}</h3>
-      <p className="subtitle" style={{ marginBottom: '2rem' }}>
-        {lang === 'he'
-          ? 'הגדר אינטגרציות חיצוניות, תדירות סנכרון והעדפות התראה.'
-          : 'Configure external integrations, sync intervals, and notification preferences.'}
-      </p>
+  const greenThresholdVal = settings.assignmentGreenDaysThreshold ?? 7;
+  const yellowThresholdVal = settings.assignmentYellowDaysThreshold ?? 3;
+  const currentThemeVal = settings.theme || 'noodle';
+  const currentSyncIntervalVal = settings.syncIntervalMinutes ?? 60;
 
-      {/* Language Selection Section */}
-      <div className="settings-section">
-        <h4>{t('language_label')}</h4>
-        <div style={{ display: 'flex', gap: '1rem', marginTop: '0.5rem' }}>
-          <select
-            className="settings-text-input"
-            value={lang}
-            onChange={(e) => onUpdateLanguage(e.target.value as 'he' | 'en')}
-            style={{ maxWidth: '200px', cursor: 'pointer' }}
-          >
-            <option value="he">עברית (Hebrew)</option>
-            <option value="en">English</option>
-          </select>
-        </div>
+  return (
+    <div className="tab-settings">
+      <div className="settings-hero-header">
+        <h3>{t('integration_settings')}</h3>
+        <p className="subtitle">
+          {lang === 'he'
+            ? 'התאם מראה, סנכרון, אינטגרציות וניהול קורסים במקום אחד.'
+            : 'Configure appearance, sync cadence, external integrations, and courses.'}
+        </p>
       </div>
 
-      {/* Theme Selection Section */}
-      <div className="settings-section" style={{ marginTop: '1.5rem' }}>
-        <h4>{lang === 'he' ? 'ערכת נושא' : 'Theme'}</h4>
-        <div style={{ display: 'flex', gap: '1rem', marginTop: '0.5rem' }}>
-          <select
-            className="settings-text-input"
-            value={settings.theme || 'noodle'}
-            onChange={(e) => onUpdateTheme(e.target.value as 'dark' | 'noodle' | 'coffee' | 'time')}
-            style={{ maxWidth: '280px', cursor: 'pointer' }}
-          >
-            <option value="noodle">{lang === 'he' ? 'נודל (Noodle)' : 'Noodle'}</option>
-            <option value="coffee">{lang === 'he' ? 'קפה (Coffee)' : 'Coffee'}</option>
-            <option value="dark">{lang === 'he' ? 'כהה (Dark)' : 'Dark'}</option>
-            <option value="time">{t('theme_time')}</option>
-          </select>
-        </div>
-        {settings.theme === 'time' && (
-          <div style={{ marginTop: '0.75rem', padding: '0.75rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border)' }}>
-            <p className="subtitle" style={{ margin: '0 0 0.5rem 0', fontSize: '0.85rem' }}>
-              {t('theme_time_desc')}
-            </p>
-            <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap' }}>
-              <div>
-                <label htmlFor="theme-time-start" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.82rem' }}>
-                  {t('theme_time_noodle_start')}
-                </label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <input
-                    type="number"
-                    id="theme-time-start"
-                    min={0}
-                    max={23}
-                    className="settings-text-input"
-                    style={{ width: '70px' }}
-                    value={settings.themeTimeDayStart ?? 7}
-                    onChange={(e) => {
-                      const val = Math.max(0, Math.min(23, parseInt(e.target.value) || 0));
-                      onUpdateTimeThemeHours?.(val, settings.themeTimeDayEnd ?? 17);
-                    }}
-                  />
-                  <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>:00</span>
-                </div>
-              </div>
-              <div>
-                <label htmlFor="theme-time-end" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.82rem' }}>
-                  {t('theme_time_coffee_start')}
-                </label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <input
-                    type="number"
-                    id="theme-time-end"
-                    min={0}
-                    max={23}
-                    className="settings-text-input"
-                    style={{ width: '70px' }}
-                    value={settings.themeTimeDayEnd ?? 17}
-                    onChange={(e) => {
-                      const val = Math.max(0, Math.min(23, parseInt(e.target.value) || 0));
-                      onUpdateTimeThemeHours?.(settings.themeTimeDayStart ?? 7, val);
-                    }}
-                  />
-                  <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>:00</span>
-                </div>
-              </div>
+      <div className="settings-cards-grid">
+        {/* Card 1: Appearance & Display */}
+        <section className="settings-card settings-card-appearance glass-panel">
+          <div className="settings-card-header">
+            <span className="settings-card-icon">
+              <PaletteIcon size={18} />
+            </span>
+            <div>
+              <h4>{t('settings_group_appearance_title')}</h4>
+              <p className="subtitle">{t('settings_group_appearance_desc')}</p>
             </div>
           </div>
-        )}
-      </div>
 
-      {/* Dashboard Width Section */}
-      <div className="settings-section" style={{ marginTop: '1.5rem' }}>
-        <h4>{t('dashboard_width_title')}</h4>
-        <p className="subtitle" style={{ margin: '0.3rem 0 0.75rem 0' }}>
-          {t('dashboard_width_desc')}
-        </p>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-          <input
-            type="range"
-            className="settings-range-slider"
-            min={760}
-            max={2560}
-            step={20}
-            value={localWidth}
-            onChange={(e) => setLocalWidth(parseInt(e.target.value, 10))}
-            onPointerUp={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
-            onMouseUp={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
-            onTouchEnd={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
-            onKeyUp={(e) => {
-              if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) {
-                onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth);
-              }
-            }}
-            style={{
-              width: '220px',
-              cursor: 'pointer',
-              ['--slider-pct' as string]: `${Math.max(0, Math.min(100, ((localWidth - 760) / (2560 - 760)) * 100))}%`,
-            }}
-          />
-          <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '0.9rem', minWidth: '65px' }}>
-            {localWidth}px
-          </span>
-          {onResetDashboardWidth && (
-            <button
-              type="button"
-              className="secondary-btn btn-sm"
-              onClick={() => {
-                onResetDashboardWidth();
-                setLocalWidth(1200);
-              }}
-              title={t('reset_to_default_width')}
-            >
-              {t('reset_to_default_width')}
-            </button>
-          )}
-        </div>
-      </div>
-
-      <hr className="settings-divider" />
-
-      {/* Due Date Colors Thresholds Section */}
-      <div className="settings-section">
-        <h4>{t('due_dates_colors_title')}</h4>
-        <p className="subtitle" style={{ marginBottom: '1rem' }}>
-          {t('due_dates_colors_desc')}
-        </p>
-        <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap' }}>
-          <div>
-            <label htmlFor="green-threshold" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.85rem' }}>
-              {t('green_threshold_label')}
-            </label>
-            <input
-              type="number"
-              id="green-threshold"
-              className="settings-text-input"
-              style={{ width: '80px' }}
-              value={settings.assignmentGreenDaysThreshold ?? 7}
-              onChange={(e) => {
-                const val = parseInt(e.target.value) || 0;
-                onUpdateThresholds(val, settings.assignmentYellowDaysThreshold ?? 3);
-              }}
-            />
+          {/* Language Segmented Pills */}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('language_label')}</span>
+            <div className="settings-pill-group" role="group" aria-label={t('language_label')}>
+              <button
+                type="button"
+                className={`settings-pill-btn ${lang === 'he' ? 'active' : ''}`}
+                onClick={() => onUpdateLanguage('he')}
+              >
+                עברית
+              </button>
+              <button
+                type="button"
+                className={`settings-pill-btn ${lang === 'en' ? 'active' : ''}`}
+                onClick={() => onUpdateLanguage('en')}
+              >
+                English
+              </button>
+            </div>
           </div>
-          <div>
-            <label htmlFor="yellow-threshold" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.85rem' }}>
-              {t('yellow_threshold_label')}
-            </label>
-            <input
-              type="number"
-              id="yellow-threshold"
-              className="settings-text-input"
-              style={{ width: '80px' }}
-              value={settings.assignmentYellowDaysThreshold ?? 3}
-              onChange={(e) => {
-                const val = parseInt(e.target.value) || 0;
-                onUpdateThresholds(settings.assignmentGreenDaysThreshold ?? 7, val);
-              }}
-            />
+
+          {/* Visual Theme Swatch Cards */}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('settings_theme_label')}</span>
+            <div className="settings-theme-grid" role="radiogroup" aria-label={t('settings_theme_label')}>
+              {(
+                [
+                  { id: 'noodle', label: t('theme_noodle_short'), bg: '#fdf6f0', accent: '#c27044', ink: '#3e2723' },
+                  { id: 'coffee', label: t('theme_coffee_short'), bg: '#221914', accent: '#e09f5a', ink: '#fdf8f3' },
+                  { id: 'dark', label: t('theme_dark_short'), bg: '#151828', accent: '#6366f1', ink: '#f8fafc' },
+                  { id: 'time', label: t('theme_time_short'), bg: 'linear-gradient(135deg, #fdf6f0 50%, #221914 50%)', accent: '#f59e0b', ink: '#1e293b' },
+                ] as const
+              ).map((themeOpt) => {
+                const isSelected = currentThemeVal === themeOpt.id;
+                return (
+                  <button
+                    key={themeOpt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    className={`settings-theme-card ${isSelected ? 'active' : ''}`}
+                    onClick={() => onUpdateTheme(themeOpt.id)}
+                  >
+                    <span
+                      className="theme-swatch"
+                      style={{ background: themeOpt.bg, borderColor: themeOpt.accent }}
+                    >
+                      <span className="theme-swatch-bar" style={{ background: themeOpt.accent }} />
+                      <span className="theme-swatch-dot" style={{ background: themeOpt.ink }} />
+                    </span>
+                    <span className="theme-card-name">{themeOpt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {currentThemeVal === 'time' && (
+              <div className="settings-inline-well">
+                <p className="subtitle" style={{ margin: '0 0 0.55rem 0', fontSize: '0.84rem' }}>
+                  {t('theme_time_desc')}
+                </p>
+                <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap' }}>
+                  <div>
+                    <label htmlFor="theme-time-start" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.82rem' }}>
+                      {t('theme_time_noodle_start')}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <input
+                        type="number"
+                        id="theme-time-start"
+                        min={0}
+                        max={23}
+                        className="settings-text-input"
+                        style={{ width: '70px' }}
+                        value={settings.themeTimeDayStart ?? 7}
+                        onChange={(e) => {
+                          const val = Math.max(0, Math.min(23, parseInt(e.target.value) || 0));
+                          onUpdateTimeThemeHours?.(val, settings.themeTimeDayEnd ?? 17);
+                        }}
+                      />
+                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>:00</span>
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="theme-time-end" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.82rem' }}>
+                      {t('theme_time_coffee_start')}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <input
+                        type="number"
+                        id="theme-time-end"
+                        min={0}
+                        max={23}
+                        className="settings-text-input"
+                        style={{ width: '70px' }}
+                        value={settings.themeTimeDayEnd ?? 17}
+                        onChange={(e) => {
+                          const val = Math.max(0, Math.min(23, parseInt(e.target.value) || 0));
+                          onUpdateTimeThemeHours?.(settings.themeTimeDayStart ?? 7, val);
+                        }}
+                      />
+                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>:00</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
-      </div>
 
-      <hr className="settings-divider" />
+          {/* Dashboard Width */}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('dashboard_width_title')}</span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.65rem 0' }}>
+              {t('dashboard_width_desc')}
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+              <input
+                type="range"
+                className="settings-range-slider"
+                min={760}
+                max={2560}
+                step={20}
+                value={localWidth}
+                onChange={(e) => setLocalWidth(parseInt(e.target.value, 10))}
+                onPointerUp={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
+                onMouseUp={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
+                onTouchEnd={() => onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth)}
+                onKeyUp={(e) => {
+                  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) {
+                    onUpdateDashboardWidth && onUpdateDashboardWidth(localWidth);
+                  }
+                }}
+                style={{
+                  width: '220px',
+                  cursor: 'pointer',
+                  ['--slider-pct' as string]: `${Math.max(0, Math.min(100, ((localWidth - 760) / (2560 - 760)) * 100))}%`,
+                }}
+              />
+              <span className="settings-width-readout" dir="ltr">
+                {localWidth}px
+              </span>
+              {onResetDashboardWidth && (
+                <button
+                  type="button"
+                  className="secondary-btn btn-sm"
+                  onClick={() => {
+                    onResetDashboardWidth();
+                    setLocalWidth(1200);
+                  }}
+                  title={t('reset_to_default_width')}
+                >
+                  {t('reset_to_default_width')}
+                </button>
+              )}
+            </div>
+          </div>
 
-      {/* Manage Tracked Courses Section */}
-      <div className="settings-section">
-        <h4>{t('manage_courses')}</h4>
-        <p className="subtitle" style={{ marginBottom: '1rem' }}>
-          {t('manage_courses_desc')}
-        </p>
-        <div>
-          <button
-            type="button"
-            className="secondary-btn btn-sm"
-            onClick={onOpenManageCourses}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-          >
-            <BookOpenIcon size={13} />
-            <span>{t('manage_courses')}</span>
-          </button>
-        </div>
-      </div>
+          {/* Due Date Colors Thresholds with Live Preview Badges */}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('due_dates_colors_title')}</span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.75rem 0' }}>
+              {t('due_dates_colors_desc')}
+            </p>
+            <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div>
+                <label htmlFor="green-threshold" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.84rem' }}>
+                  {t('green_threshold_label')}
+                </label>
+                <input
+                  type="number"
+                  id="green-threshold"
+                  className="settings-text-input"
+                  style={{ width: '80px' }}
+                  value={greenThresholdVal}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value) || 0;
+                    onUpdateThresholds(val, yellowThresholdVal);
+                  }}
+                />
+              </div>
+              <div>
+                <label htmlFor="yellow-threshold" style={{ display: 'block', marginBottom: '0.3rem', fontSize: '0.84rem' }}>
+                  {t('yellow_threshold_label')}
+                </label>
+                <input
+                  type="number"
+                  id="yellow-threshold"
+                  className="settings-text-input"
+                  style={{ width: '80px' }}
+                  value={yellowThresholdVal}
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value) || 0;
+                    onUpdateThresholds(greenThresholdVal, val);
+                  }}
+                />
+              </div>
+            </div>
+            <div className="threshold-preview-row">
+              <span className="badge badge-success">
+                {t('threshold_preview_green').replace('{days}', String(greenThresholdVal))}
+              </span>
+              <span className="badge badge-warning">
+                {t('threshold_preview_yellow').replace('{days}', String(greenThresholdVal))}
+              </span>
+              <span className="badge badge-danger">
+                {t('threshold_preview_red').replace('{days}', String(yellowThresholdVal))}
+              </span>
+            </div>
+          </div>
+        </section>
 
-      <hr className="settings-divider" />
-
-      {/* Configuration Backup Section */}
-      <div className="settings-section">
-        <h4>{t('config_backup_title')}</h4>
-        <p className="subtitle" style={{ marginBottom: '1rem' }}>
-          {t('config_backup_desc')}
-        </p>
-        <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
-          <button className="primary-btn btn-sm" onClick={onExportConfig} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <DownloadIcon size={13} />
-            <span>{t('export_config_btn')}</span>
-          </button>
-          <label className="secondary-btn btn-sm" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0 }}>
-            <UploadIcon size={13} />
-            <span>{t('import_config_btn')}</span>
-            <input
-              type="file"
-              accept=".json"
-              onChange={(e) => {
-                if (e.target.files && e.target.files[0]) {
-                  onImportConfig(e.target.files[0]);
-                }
-              }}
-              style={{ display: 'none' }}
-            />
-          </label>
-        </div>
-      </div>
-
-      <hr className="settings-divider" />
-
-      {/* Google Tasks Section */}
-      <div className={`settings-section google-tasks-section ${tourStep === 6 ? 'tour-highlight' : ''}`}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
-          <h4 style={{ margin: 0 }}>{t('google_tasks_sync_title')}</h4>
-          {settings.googleTasksEnabled && (
-            <span
-              style={{
-                fontSize: '0.8rem',
-                padding: '0.2rem 0.6rem',
-                borderRadius: 'var(--radius-full, 9999px)',
-                fontWeight: 600,
-                background: hasGoogleTasksToken && !googleTasksAuthError ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                color: hasGoogleTasksToken && !googleTasksAuthError ? 'var(--accent-green, #22c55e)' : 'var(--accent-red, #ef4444)',
-                border: `1px solid ${hasGoogleTasksToken && !googleTasksAuthError ? 'rgba(34, 197, 94, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
-              }}
-            >
-              {hasGoogleTasksToken && !googleTasksAuthError ? t('google_tasks_status_connected') : t('google_tasks_status_not_connected')}
+        {/* Card 2: Sync & Integrations */}
+        <section className="settings-card settings-card-sync glass-panel">
+          <div className="settings-card-header">
+            <span className="settings-card-icon">
+              <SyncIcon size={18} />
             </span>
-          )}
-        </div>
-        <div className="toggle-row">
-          <div>
-            <span className="toggle-label">{t('google_tasks_sync_title')}</span>
-            <p className="subtitle">{t('google_tasks_sync_desc')}</p>
+            <div>
+              <h4>{t('settings_group_sync_title')}</h4>
+              <p className="subtitle">{t('settings_group_sync_desc')}</p>
+            </div>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={settings.googleTasksEnabled}
-              onChange={(e) => onToggleGoogle(e.target.checked)}
-            />
-            <span className="slider round"></span>
-          </label>
-        </div>
 
-        {settings.googleTasksEnabled && (
-          <div className="google-subsettings" style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '1rem' }}>
-            {(!hasGoogleTasksToken || googleTasksAuthError) && (
+          {/* Automatic Sync Interval Segmented Pills */}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('sync_interval_title')}</span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.65rem 0' }}>
+              {t('sync_interval_desc')}
+            </p>
+            <div className="settings-pill-group" role="group" aria-label={t('sync_interval_title')}>
+              {(
+                [
+                  { val: 1, label: t('sync_interval_1m') },
+                  { val: 5, label: t('sync_interval_5m') },
+                  { val: 10, label: t('sync_interval_10m') },
+                  { val: 15, label: t('sync_interval_15m') },
+                  { val: 30, label: t('sync_interval_30m') },
+                  { val: 60, label: t('sync_interval_60m') },
+                  { val: 120, label: t('sync_interval_120m') },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  className={`settings-pill-btn ${currentSyncIntervalVal === opt.val ? 'active' : ''}`}
+                  onClick={() => onUpdateSyncInterval && onUpdateSyncInterval(opt.val)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Desktop Notifications (Deduplicated single row) */}
+          <div className="settings-subblock">
+            <div className="toggle-row">
+              <div>
+                <span className="toggle-label">{t('desktop_notifications_title')}</span>
+                <p className="subtitle">{t('desktop_notifications_desc')}</p>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.notificationsEnabled}
+                  onChange={async (e) => {
+                    if (onToggleNotifications) {
+                      onToggleNotifications(e.target.checked);
+                    } else {
+                      await setSettings({ notificationsEnabled: e.target.checked });
+                    }
+                  }}
+                />
+                <span className="slider round"></span>
+              </label>
+            </div>
+          </div>
+
+          {/* Panopto Recordings (Deduplicated toggle row + date filter + overrides) */}
+          <div className="settings-subblock">
+            <div className="toggle-row">
+              <div>
+                <span className="toggle-label">{t('panopto_enabled_title')}</span>
+                <p className="subtitle">{t('panopto_enabled_desc')}</p>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  id="panopto-enabled-toggle"
+                  checked={settings.panoptoEnabled ?? true}
+                  onChange={async (e) => {
+                    if (onTogglePanopto) {
+                      onTogglePanopto(e.target.checked);
+                    } else {
+                      await setSettings({ panoptoEnabled: e.target.checked });
+                    }
+                  }}
+                />
+                <span className="slider round"></span>
+              </label>
+            </div>
+
+            {(settings.panoptoEnabled ?? true) && (() => {
+              const currentFromDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
+              const todayStr = computePanoptoDateDaysAgo(0);
+              const weekStr = computePanoptoDateDaysAgo(7);
+              const twoWeeksStr = computePanoptoDateDaysAgo(14);
+              const monthStr = computePanoptoDateDaysAgo(30);
+              const handleSetFromDate = async (val: string | null) => {
+                if (onUpdatePanoptoSyncFromDate) {
+                  onUpdatePanoptoSyncFromDate(val);
+                } else {
+                  await setSettings({ panoptoSyncFromDate: normalizePanoptoSyncFromDate(val) });
+                }
+              };
+              const formattedActive = formatPanoptoDateForDisplay(currentFromDate, lang);
+              return (
+                <div
+                  className={`panopto-sync-from-setting ${panoptoJustEnabled ? 'panopto-sync-from-highlighted' : ''}`}
+                  style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem' }}
+                >
+                  <div style={{ marginBottom: '0.55rem' }}>
+                    <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
+                      {t('panopto_sync_from_title')}
+                    </span>
+                    <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>
+                      {t('panopto_sync_from_desc')}
+                    </p>
+                  </div>
+                  <div className="panopto-date-presets">
+                    <button
+                      type="button"
+                      className={`panopto-preset-btn ${currentFromDate === todayStr ? 'active' : ''}`}
+                      onClick={() => handleSetFromDate(todayStr)}
+                    >
+                      {t('panopto_preset_today')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`panopto-preset-btn ${currentFromDate === weekStr ? 'active' : ''}`}
+                      onClick={() => handleSetFromDate(weekStr)}
+                    >
+                      {t('panopto_preset_7d')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`panopto-preset-btn ${currentFromDate === twoWeeksStr ? 'active' : ''}`}
+                      onClick={() => handleSetFromDate(twoWeeksStr)}
+                    >
+                      {t('panopto_preset_14d')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`panopto-preset-btn ${currentFromDate === monthStr ? 'active' : ''}`}
+                      onClick={() => handleSetFromDate(monthStr)}
+                    >
+                      {t('panopto_preset_30d')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`panopto-preset-btn ${!currentFromDate ? 'active' : ''}`}
+                      onClick={() => handleSetFromDate(null)}
+                    >
+                      {t('panopto_preset_all')}
+                    </button>
+                    <input
+                      type="date"
+                      id="panopto-sync-from-date"
+                      className="panopto-date-input"
+                      value={currentFromDate || ''}
+                      max={todayStr}
+                      onChange={(e) => handleSetFromDate(e.target.value || null)}
+                      dir="ltr"
+                      aria-label={t('panopto_sync_from_title')}
+                    />
+                  </div>
+                  {!currentFromDate ? (
+                    <div className="panopto-all-warning-banner" role="note" style={{ marginTop: '0.5rem' }}>
+                      <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                      <span>{t('panopto_all_past_warning')}</span>
+                    </div>
+                  ) : (
+                    <div className="panopto-date-hint">
+                      {t('panopto_sync_from_active_hint').replace('{date}', formattedActive)}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {(settings.panoptoEnabled ?? true) && (
+              <div className="toggle-row" style={{ marginTop: '0.65rem', padding: '0.25rem 0' }}>
+                <div>
+                  <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
+                    {t('panopto_manual_override_setting_title')}
+                  </span>
+                  <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>
+                    {t('panopto_manual_override_setting_desc')}
+                  </p>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    id="panopto-folder-override-toggle"
+                    checked={settings.showPanoptoFolderOverride ?? false}
+                    onChange={async (e) => {
+                      if (onTogglePanoptoFolderOverride) {
+                        onTogglePanoptoFolderOverride(e.target.checked);
+                      } else {
+                        await setSettings({ showPanoptoFolderOverride: e.target.checked });
+                      }
+                    }}
+                  />
+                  <span className="slider round"></span>
+                </label>
+              </div>
+            )}
+
+            {(settings.panoptoEnabled ?? true) && !hasPanoptoPermission && (
               <div
                 style={{
-                  background: 'rgba(239, 68, 68, 0.12)',
-                  border: '1px solid rgba(239, 68, 68, 0.3)',
+                  marginTop: '0.75rem',
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.3)',
                   borderRadius: 'var(--radius-md)',
                   padding: '0.75rem 1rem',
                   display: 'flex',
@@ -9947,529 +10163,424 @@ function SettingsTab({
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 600, color: 'var(--accent-red, #ef4444)' }}>
-                    {t('google_tasks_auth_warning_title')}
+                  <div style={{ fontWeight: 600, color: 'var(--warning, #f59e0b)', fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <WarningTriangleIcon size={15} />
+                    <span>{t('panopto_perm_needed_title')}</span>
                   </div>
-                  <div style={{ fontSize: '0.82rem', opacity: 0.85 }}>
-                    {t('google_tasks_auth_warning_desc')}
+                  <div style={{ fontSize: '0.8rem', opacity: 0.85, marginTop: '0.2rem' }}>
+                    {t('panopto_perm_needed_desc')}
                   </div>
                 </div>
-                <button className="primary-btn btn-sm" onClick={onSyncGoogle} disabled={googleSyncLoading}>
-                  {googleSyncLoading ? t('syncing') : t('connect_now')}
-                </button>
+                {onRequestPanoptoPermission && (
+                  <button
+                    type="button"
+                    className="primary-btn btn-sm"
+                    onClick={onRequestPanoptoPermission}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    {t('panopto_grant_perm_btn')}
+                  </button>
+                )}
               </div>
             )}
+          </div>
 
-            <div>
-              <label htmlFor="tasks-list-name" style={{ display: 'block', marginBottom: '0.3rem' }}>{t('google_tasks_list_name_label')}</label>
-              <input
-                type="text"
-                id="tasks-list-name"
-                className="settings-text-input"
-                value={settings.googleTasksListName}
-                onChange={(e) => onUpdateListName(e.target.value)}
-              />
-            </div>
-
-            {/* Sync assignments without deadline toggle */}
-            <div className="toggle-row" style={{ marginTop: '0.25rem', padding: '0.25rem 0' }}>
+          {/* Google Tasks Section (Deduplicated + fixed var(--border)) */}
+          <div className={`settings-subblock google-tasks-section ${tourStep === 6 ? 'tour-highlight' : ''}`}>
+            <div className="toggle-row">
               <div>
-                <span className="toggle-label" style={{ fontSize: '0.92rem' }}>{t('sync_without_deadline_title')}</span>
-                <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>{t('sync_without_deadline_desc')}</p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  <span className="toggle-label">{t('google_tasks_sync_title')}</span>
+                  {settings.googleTasksEnabled && (
+                    <span
+                      style={{
+                        fontSize: '0.76rem',
+                        fontWeight: 600,
+                        padding: '0.16rem 0.55rem',
+                        borderRadius: '999px',
+                        background: hasGoogleTasksToken && !googleTasksAuthError ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                        color: hasGoogleTasksToken && !googleTasksAuthError ? 'var(--secondary, #22c55e)' : 'var(--danger, #ef4444)',
+                        border: `1px solid ${hasGoogleTasksToken && !googleTasksAuthError ? 'rgba(34, 197, 94, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
+                      }}
+                    >
+                      {hasGoogleTasksToken && !googleTasksAuthError ? t('google_tasks_status_connected') : t('google_tasks_status_not_connected')}
+                    </span>
+                  )}
+                </div>
+                <p className="subtitle">{t('google_tasks_sync_desc')}</p>
               </div>
               <label className="switch">
                 <input
                   type="checkbox"
-                  id="sync-without-deadline-toggle"
-                  checked={settings.syncWithoutDeadline ?? false}
-                  onChange={(e) => onToggleSyncWithoutDeadline && onToggleSyncWithoutDeadline(e.target.checked)}
+                  checked={settings.googleTasksEnabled}
+                  onChange={(e) => onToggleGoogle(e.target.checked)}
                 />
                 <span className="slider round"></span>
               </label>
             </div>
 
-            {/* Advanced Google Settings Section */}
-            <div style={{ marginTop: '0.5rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.75rem' }}>
+            {settings.googleTasksEnabled && (
+              <div className="google-subsettings" style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '0.85rem' }}>
+                {(!hasGoogleTasksToken || googleTasksAuthError) && (
+                  <div
+                    style={{
+                      background: 'rgba(239, 68, 68, 0.12)',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '0.75rem 1rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '1rem',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, color: 'var(--danger, #ef4444)' }}>
+                        {t('google_tasks_auth_warning_title')}
+                      </div>
+                      <div style={{ fontSize: '0.82rem', opacity: 0.85 }}>
+                        {t('google_tasks_auth_warning_desc')}
+                      </div>
+                    </div>
+                    <button className="primary-btn btn-sm" onClick={onSyncGoogle} disabled={googleSyncLoading}>
+                      {googleSyncLoading ? t('syncing') : t('connect_now')}
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <label htmlFor="tasks-list-name" style={{ display: 'block', marginBottom: '0.3rem' }}>{t('google_tasks_list_name_label')}</label>
+                  <input
+                    type="text"
+                    id="tasks-list-name"
+                    className="settings-text-input"
+                    value={settings.googleTasksListName}
+                    onChange={(e) => onUpdateListName(e.target.value)}
+                  />
+                </div>
+
+                <div className="toggle-row" style={{ marginTop: '0.25rem', padding: '0.25rem 0' }}>
+                  <div>
+                    <span className="toggle-label" style={{ fontSize: '0.92rem' }}>{t('sync_without_deadline_title')}</span>
+                    <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>{t('sync_without_deadline_desc')}</p>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      id="sync-without-deadline-toggle"
+                      checked={settings.syncWithoutDeadline ?? false}
+                      onChange={(e) => onToggleSyncWithoutDeadline && onToggleSyncWithoutDeadline(e.target.checked)}
+                    />
+                    <span className="slider round"></span>
+                  </label>
+                </div>
+
+                {/* Advanced Google Settings Section */}
+                <div style={{ marginTop: '0.5rem', borderTop: '1px solid var(--border)', paddingTop: '0.75rem' }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{
+                      fontSize: '0.85rem',
+                      color: 'var(--text-muted)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.4rem',
+                      padding: '0.3rem 0',
+                      cursor: 'pointer',
+                      background: 'none',
+                      border: 'none',
+                    }}
+                    onClick={() => setShowAdvancedGoogle(!showAdvancedGoogle)}
+                  >
+                    <ChevronDownIcon size={14} expanded={showAdvancedGoogle} />
+                    <span>{t('advanced_google_settings')}</span>
+                  </button>
+
+                  {showAdvancedGoogle && (
+                    <div
+                      style={{
+                        marginTop: '0.75rem',
+                        padding: '1rem',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'rgba(255, 255, 255, 0.03)',
+                        border: '1px solid var(--border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.85rem',
+                      }}
+                    >
+                      <div>
+                        <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                          {t('authorized_redirect_uri')}
+                        </label>
+                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                          <input
+                            type="text"
+                            readOnly
+                            value={redirectUri}
+                            className="settings-text-input"
+                            style={{ fontSize: '0.8rem', fontFamily: 'monospace', flex: 1, background: 'rgba(0, 0, 0, 0.2)' }}
+                          />
+                          <button
+                            type="button"
+                            className="secondary-btn btn-sm"
+                            onClick={() => {
+                              navigator.clipboard.writeText(redirectUri);
+                              setCopiedRedirect(true);
+                              setTimeout(() => setCopiedRedirect(false), 2000);
+                            }}
+                            style={{ whiteSpace: 'nowrap' }}
+                          >
+                            {copiedRedirect ? t('copied_btn') : t('copy_btn')}
+                          </button>
+                        </div>
+                        <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', lineHeight: '1.4' }}>
+                          {t('redirect_uri_help')}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label htmlFor="custom-google-client-id" style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                          {t('custom_client_id_label')}
+                        </label>
+                        <input
+                          type="text"
+                          id="custom-google-client-id"
+                          className="settings-text-input"
+                          placeholder="your-client-id.apps.googleusercontent.com"
+                          value={settings.googleClientId || ''}
+                          onChange={(e) => onUpdateGoogleClientId && onUpdateGoogleClientId(e.target.value)}
+                          style={{ fontSize: '0.82rem' }}
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="manual-google-token" style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
+                          {t('manual_token_label')}
+                        </label>
+                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                          <input
+                            type="password"
+                            id="manual-google-token"
+                            className="settings-text-input"
+                            placeholder={t('manual_token_placeholder')}
+                            value={manualToken}
+                            onChange={(e) => setManualToken(e.target.value)}
+                            style={{ fontSize: '0.82rem', flex: 1 }}
+                          />
+                          <button
+                            type="button"
+                            className="secondary-btn btn-sm"
+                            disabled={!manualToken.trim()}
+                            onClick={async () => {
+                              if (!manualToken.trim()) return;
+                              await browser.storage.local.set({
+                                googleAccessToken: manualToken.trim(),
+                                googleTokenExpiry: Date.now() + 3600 * 1000,
+                              });
+                              setTokenSavedToast(true);
+                              setTimeout(() => setTokenSavedToast(false), 2500);
+                              onSyncGoogle();
+                            }}
+                            style={{ whiteSpace: 'nowrap' }}
+                          >
+                            {tokenSavedToast ? t('token_saved') : t('save_and_sync_btn')}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="tasks-action-row">
+                  <button className="primary-btn btn-sm" onClick={onSyncGoogle} disabled={googleSyncLoading}>
+                    {googleSyncLoading
+                      ? t('syncing')
+                      : hasGoogleTasksToken && !googleTasksAuthError
+                        ? t('sync_tasks_now')
+                        : t('auth_sync_google')}
+                  </button>
+                </div>
+
+                {googleSyncStatus && <div className="status-message">{googleSyncStatus}</div>}
+              </div>
+            )}
+          </div>
+
+          {/* Local Filesystem Sync Section */}
+          {localFsConfig && localFsStatus && onLocalFsConfigChanged && (
+            <div className="settings-subblock">
+              <LocalFsSettingsSection
+                config={localFsConfig}
+                status={localFsStatus}
+                onConfigChanged={onLocalFsConfigChanged}
+                onShowToast={onShowToast}
+                t={t}
+                lang={lang}
+                highlightForTour={tourStep === 6}
+              />
+            </div>
+          )}
+        </section>
+
+        {/* Card 3: Courses & Config Backup */}
+        <section className="settings-card settings-card-courses glass-panel">
+          <div className="settings-card-header">
+            <span className="settings-card-icon">
+              <BookOpenIcon size={18} />
+            </span>
+            <div>
+              <h4>{t('settings_group_courses_title')}</h4>
+              <p className="subtitle">{t('settings_group_courses_desc')}</p>
+            </div>
+          </div>
+
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('manage_courses')}</span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.75rem 0' }}>
+              {t('manage_courses_desc')}
+            </p>
+            <div>
               <button
                 type="button"
-                className="btn-ghost"
-                style={{
-                  fontSize: '0.85rem',
-                  color: 'var(--text-muted)',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '0.4rem',
-                  padding: '0.3rem 0',
-                  cursor: 'pointer',
-                  background: 'none',
-                  border: 'none',
-                }}
-                onClick={() => setShowAdvancedGoogle(!showAdvancedGoogle)}
+                className="secondary-btn btn-sm"
+                onClick={onOpenManageCourses}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
-                <ChevronDownIcon size={14} expanded={showAdvancedGoogle} />
-                <span>{t('advanced_google_settings')}</span>
+                <BookOpenIcon size={13} />
+                <span>{t('manage_courses')}</span>
               </button>
+            </div>
+          </div>
 
-              {showAdvancedGoogle && (
-                <div
-                  style={{
-                    marginTop: '0.75rem',
-                    padding: '1rem',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'rgba(255, 255, 255, 0.03)',
-                    border: '1px solid var(--border-color)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '0.85rem',
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">{t('config_backup_title')}</span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.75rem 0' }}>
+              {t('config_backup_desc')}
+            </p>
+            <div style={{ display: 'flex', gap: '0.85rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <button className="primary-btn btn-sm" onClick={onExportConfig} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <DownloadIcon size={13} />
+                <span>{t('export_config_btn')}</span>
+              </button>
+              <label className="secondary-btn btn-sm" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px', margin: 0 }}>
+                <UploadIcon size={13} />
+                <span>{t('import_config_btn')}</span>
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files[0]) {
+                      onImportConfig(e.target.files[0]);
+                    }
                   }}
-                >
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                      {t('authorized_redirect_uri')}
-                    </label>
-                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                      <input
-                        type="text"
-                        readOnly
-                        value={redirectUri}
-                        className="settings-text-input"
-                        style={{ fontSize: '0.8rem', fontFamily: 'monospace', flex: 1, background: 'rgba(0, 0, 0, 0.2)' }}
-                      />
-                      <button
-                        type="button"
-                        className="secondary-btn btn-sm"
-                        onClick={() => {
-                          navigator.clipboard.writeText(redirectUri);
-                          setCopiedRedirect(true);
-                          setTimeout(() => setCopiedRedirect(false), 2000);
-                        }}
-                        style={{ whiteSpace: 'nowrap' }}
-                      >
-                        {copiedRedirect ? t('copied_btn') : t('copy_btn')}
-                      </button>
-                    </div>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', lineHeight: '1.4' }}>
-                      {t('redirect_uri_help')}
-                    </p>
-                  </div>
-
-                  <div>
-                    <label htmlFor="custom-google-client-id" style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                      {t('custom_client_id_label')}
-                    </label>
-                    <input
-                      type="text"
-                      id="custom-google-client-id"
-                      className="settings-text-input"
-                      placeholder="your-client-id.apps.googleusercontent.com"
-                      value={settings.googleClientId || ''}
-                      onChange={(e) => onUpdateGoogleClientId && onUpdateGoogleClientId(e.target.value)}
-                      style={{ fontSize: '0.82rem' }}
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="manual-google-token" style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.3rem' }}>
-                      {t('manual_token_label')}
-                    </label>
-                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                      <input
-                        type="password"
-                        id="manual-google-token"
-                        className="settings-text-input"
-                        placeholder={t('manual_token_placeholder')}
-                        value={manualToken}
-                        onChange={(e) => setManualToken(e.target.value)}
-                        style={{ fontSize: '0.82rem', flex: 1 }}
-                      />
-                      <button
-                        type="button"
-                        className="secondary-btn btn-sm"
-                        disabled={!manualToken.trim()}
-                        onClick={async () => {
-                          if (!manualToken.trim()) return;
-                          await browser.storage.local.set({
-                            googleAccessToken: manualToken.trim(),
-                            googleTokenExpiry: Date.now() + 3600 * 1000,
-                          });
-                          setTokenSavedToast(true);
-                          setTimeout(() => setTokenSavedToast(false), 2500);
-                          onSyncGoogle();
-                        }}
-                        style={{ whiteSpace: 'nowrap' }}
-                      >
-                        {tokenSavedToast ? t('token_saved') : t('save_and_sync_btn')}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
+                  style={{ display: 'none' }}
+                />
+              </label>
             </div>
-
-            <div className="tasks-action-row">
-              <button className="primary-btn btn-sm" onClick={onSyncGoogle} disabled={googleSyncLoading}>
-                {googleSyncLoading
-                  ? t('syncing')
-                  : hasGoogleTasksToken && !googleTasksAuthError
-                    ? t('sync_tasks_now')
-                    : t('auth_sync_google')}
-              </button>
-            </div>
-
-            {googleSyncStatus && <div className="status-message">{googleSyncStatus}</div>}
           </div>
-        )}
-      </div>
+        </section>
 
-      <hr className="settings-divider" />
-
-      {/* Automatic Sync Interval Section */}
-      <div className="settings-section">
-        <h4>{t('sync_interval_title')}</h4>
-        <p className="subtitle" style={{ margin: '0.3rem 0 0.75rem 0' }}>
-          {t('sync_interval_desc')}
-        </p>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginTop: '0.5rem' }}>
-          <select
-            className="settings-text-input"
-            value={settings.syncIntervalMinutes ?? 60}
-            onChange={(e) => onUpdateSyncInterval && onUpdateSyncInterval(parseInt(e.target.value, 10))}
-            style={{ maxWidth: '240px', cursor: 'pointer' }}
-          >
-            <option value={1}>{t('sync_interval_1m')}</option>
-            <option value={5}>{t('sync_interval_5m')}</option>
-            <option value={10}>{t('sync_interval_10m')}</option>
-            <option value={15}>{t('sync_interval_15m')}</option>
-            <option value={30}>{t('sync_interval_30m')}</option>
-            <option value={60}>{t('sync_interval_60m')}</option>
-            <option value={120}>{t('sync_interval_120m')}</option>
-          </select>
-        </div>
-      </div>
-
-      <hr className="settings-divider" />
-
-      <div className="settings-section">
-        <h4>{t('desktop_notifications_title')}</h4>
-        <div className="toggle-row">
-          <div>
-            <span className="toggle-label">{t('desktop_notifications_title')}</span>
-            <p className="subtitle">{t('desktop_notifications_desc')}</p>
-          </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={settings.notificationsEnabled}
-              onChange={async (e) => {
-                if (onToggleNotifications) {
-                  onToggleNotifications(e.target.checked);
-                } else {
-                  await setSettings({ notificationsEnabled: e.target.checked });
-                }
-              }}
-            />
-            <span className="slider round"></span>
-          </label>
-        </div>
-      </div>
-
-      <hr className="settings-divider" />
-
-      <div className="settings-section">
-        <h4>
-          {t('panopto_enabled_title')}
-        </h4>
-        <div className="toggle-row">
-          <div>
-            <span className="toggle-label">
-              {t('panopto_enabled_title')}
+        {/* Card 4: Account, Community & Testing */}
+        <section className="settings-card settings-card-account glass-panel">
+          <div className="settings-card-header">
+            <span className="settings-card-icon">
+              <ShieldIcon size={18} />
             </span>
-            <p className="subtitle">{t('panopto_enabled_desc')}</p>
+            <div>
+              <h4>{t('account_section_title')}</h4>
+              <p className="subtitle">{t('account_section_desc')}</p>
+            </div>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              id="panopto-enabled-toggle"
-              checked={settings.panoptoEnabled ?? true}
-              onChange={async (e) => {
-                if (onTogglePanopto) {
-                  onTogglePanopto(e.target.checked);
-                } else {
-                  await setSettings({ panoptoEnabled: e.target.checked });
-                }
-              }}
-            />
-            <span className="slider round"></span>
-          </label>
-        </div>
 
-        {(settings.panoptoEnabled ?? true) && (() => {
-          const currentFromDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
-          const todayStr = computePanoptoDateDaysAgo(0);
-          const weekStr = computePanoptoDateDaysAgo(7);
-          const twoWeeksStr = computePanoptoDateDaysAgo(14);
-          const monthStr = computePanoptoDateDaysAgo(30);
-          const handleSetFromDate = async (val: string | null) => {
-            if (onUpdatePanoptoSyncFromDate) {
-              onUpdatePanoptoSyncFromDate(val);
-            } else {
-              await setSettings({ panoptoSyncFromDate: normalizePanoptoSyncFromDate(val) });
-            }
-          };
-          const formattedActive = formatPanoptoDateForDisplay(currentFromDate, lang);
-          return (
-            <div
-              className={`panopto-sync-from-setting ${panoptoJustEnabled ? 'panopto-sync-from-highlighted' : ''}`}
-              style={{ marginTop: '0.85rem', padding: '0.75rem 0.9rem' }}
-            >
-              <div style={{ marginBottom: '0.55rem' }}>
-                <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
-                  {t('panopto_sync_from_title')}
-                </span>
-                <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>
-                  {t('panopto_sync_from_desc')}
+          <div className="account-card-box">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <GradesIcon size={18} />
+                  <strong>{lang === 'he' ? 'חשבון מודל מחובר' : 'Connected Moodle Account'}</strong>
+                  <span style={{ fontSize: '0.75rem', background: 'rgba(16, 185, 129, 0.15)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
+                    {lang === 'he' ? 'פעיל' : 'Active'}
+                  </span>
+                </div>
+                <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                  {t('last_synced')}: {syncResult ? new Date(syncResult.syncedAt).toLocaleString() : t('never')}
                 </p>
               </div>
-              <div className="panopto-date-presets">
-                <button
-                  type="button"
-                  className={`panopto-preset-btn ${currentFromDate === todayStr ? 'active' : ''}`}
-                  onClick={() => handleSetFromDate(todayStr)}
-                >
-                  {t('panopto_preset_today')}
+              {onDisconnectClick && (
+                <button className="text-btn danger-text" onClick={onDisconnectClick} style={{ padding: '0.45rem 0.9rem', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: 'var(--radius-sm)' }}>
+                  {t('disconnect_account')}
                 </button>
-                <button
-                  type="button"
-                  className={`panopto-preset-btn ${currentFromDate === weekStr ? 'active' : ''}`}
-                  onClick={() => handleSetFromDate(weekStr)}
-                >
-                  {t('panopto_preset_7d')}
-                </button>
-                <button
-                  type="button"
-                  className={`panopto-preset-btn ${currentFromDate === twoWeeksStr ? 'active' : ''}`}
-                  onClick={() => handleSetFromDate(twoWeeksStr)}
-                >
-                  {t('panopto_preset_14d')}
-                </button>
-                <button
-                  type="button"
-                  className={`panopto-preset-btn ${currentFromDate === monthStr ? 'active' : ''}`}
-                  onClick={() => handleSetFromDate(monthStr)}
-                >
-                  {t('panopto_preset_30d')}
-                </button>
-                <button
-                  type="button"
-                  className={`panopto-preset-btn ${!currentFromDate ? 'active' : ''}`}
-                  onClick={() => handleSetFromDate(null)}
-                >
-                  {t('panopto_preset_all')}
-                </button>
-                <input
-                  type="date"
-                  id="panopto-sync-from-date"
-                  className="panopto-date-input"
-                  value={currentFromDate || ''}
-                  max={todayStr}
-                  onChange={(e) => handleSetFromDate(e.target.value || null)}
-                  dir="ltr"
-                  aria-label={t('panopto_sync_from_title')}
-                />
-              </div>
-              {!currentFromDate ? (
-                <div className="panopto-all-warning-banner" role="note" style={{ marginTop: '0.5rem' }}>
-                  <WarningTriangleIcon size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                  <span>{t('panopto_all_past_warning')}</span>
-                </div>
-              ) : (
-                <div className="panopto-date-hint">
-                  {t('panopto_sync_from_active_hint').replace('{date}', formattedActive)}
-                </div>
               )}
             </div>
-          );
-        })()}
 
-        {(settings.panoptoEnabled ?? true) && (
-          <div className="toggle-row" style={{ marginTop: '0.5rem', padding: '0.25rem 0' }}>
-            <div>
-              <span className="toggle-label" style={{ fontSize: '0.92rem' }}>
-                {t('panopto_manual_override_setting_title')}
-              </span>
-              <p className="subtitle" style={{ fontSize: '0.82rem', marginTop: '0.2rem' }}>
-                {t('panopto_manual_override_setting_desc')}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
+              <p style={{ fontSize: '0.92rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
+                <strong>{t('developed_by')}</strong> {t('credits_authors')}
               </p>
-            </div>
-            <label className="switch">
-              <input
-                type="checkbox"
-                id="panopto-folder-override-toggle"
-                checked={settings.showPanoptoFolderOverride ?? false}
-                onChange={async (e) => {
-                  if (onTogglePanoptoFolderOverride) {
-                    onTogglePanoptoFolderOverride(e.target.checked);
-                  } else {
-                    await setSettings({ showPanoptoFolderOverride: e.target.checked });
-                  }
-                }}
-              />
-              <span className="slider round"></span>
-            </label>
-          </div>
-        )}
-        {(settings.panoptoEnabled ?? true) && !hasPanoptoPermission && (
-          <div
-            style={{
-              marginTop: '0.75rem',
-              background: 'rgba(245, 158, 11, 0.12)',
-              border: '1px solid rgba(245, 158, 11, 0.3)',
-              borderRadius: 'var(--radius-md)',
-              padding: '0.75rem 1rem',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '1rem',
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600, color: 'var(--accent-orange, #f59e0b)', fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                <WarningTriangleIcon size={15} />
-                <span>{t('panopto_perm_needed_title')}</span>
+              <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+                <a
+                  href="https://github.com/duck-5/Noodle"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-btn btn-xs"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <GitHubIcon size={14} />
+                  <span>{t('github_repo_link')}</span>
+                </a>
+                <a
+                  href="https://github.com/duck-5/Noodle/issues"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="secondary-btn btn-xs"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <BugIcon size={14} />
+                  <span>{t('github_issues_link')}</span>
+                </a>
+                <a
+                  href="mailto:noodle.d3v@gmail.com"
+                  className="secondary-btn btn-xs"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <MailIcon size={14} />
+                  <span>noodle.d3v@gmail.com</span>
+                </a>
+                <a
+                  href="https://chromewebstore.google.com/detail/noodle/nelflkccefbdpnaphjabcgkpakhdoope"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="primary-btn btn-xs"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <StarIcon size={14} />
+                  <span>{t('review_extension_label')}</span>
+                </a>
               </div>
-              <div style={{ fontSize: '0.8rem', opacity: 0.85, marginTop: '0.2rem' }}>
-                {t('panopto_perm_needed_desc')}
-              </div>
             </div>
-            {onRequestPanoptoPermission && (
-              <button
-                type="button"
-                className="primary-btn btn-sm"
-                onClick={onRequestPanoptoPermission}
-                style={{ whiteSpace: 'nowrap' }}
-              >
-                {t('panopto_grant_perm_btn')}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      <hr className="settings-divider" />
-
-      {/* Local Filesystem Sync Section */}
-      {localFsConfig && localFsStatus && onLocalFsConfigChanged && (
-        <>
-          <LocalFsSettingsSection
-            config={localFsConfig}
-            status={localFsStatus}
-            onConfigChanged={onLocalFsConfigChanged}
-            onShowToast={onShowToast}
-            t={t}
-            lang={lang}
-            highlightForTour={tourStep === 6}
-          />
-          <hr className="settings-divider" />
-        </>
-      )}
-
-
-
-      {/* Account & Development Section */}
-      <div className="settings-section">
-        <h4>{t('account_section_title')}</h4>
-        <p className="subtitle" style={{ marginBottom: '1rem' }}>
-          {t('account_section_desc')}
-        </p>
-
-        <div className="account-card-box">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <GradesIcon size={18} />
-                <strong>{lang === 'he' ? 'חשבון מודל מחובר' : 'Connected Moodle Account'}</strong>
-                <span style={{ fontSize: '0.75rem', background: 'rgba(16, 185, 129, 0.15)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.1rem 0.45rem', borderRadius: '4px' }}>
-                  ● {lang === 'he' ? 'פעיל' : 'Active'}
-                </span>
-              </div>
-              <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                {t('last_synced')}: {syncResult ? new Date(syncResult.syncedAt).toLocaleString() : t('never')}
-              </p>
-            </div>
-            {onDisconnectClick && (
-              <button className="text-btn danger-text" onClick={onDisconnectClick} style={{ padding: '0.45rem 0.9rem', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: 'var(--radius-sm)' }}>
-                {t('disconnect_account')}
-              </button>
-            )}
           </div>
 
-          <div style={{ borderTop: '1px solid var(--border)', paddingTop: '1rem' }}>
-            <p style={{ fontSize: '0.92rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-              <strong>{t('developed_by')}</strong> {t('credits_authors')}
+          <div className="settings-subblock">
+            <span className="settings-subblock-label">
+              {lang === 'he' ? 'קורס לדוגמה (לבדיקות ותצוגה)' : 'Mock Course (Testing & Showcase)'}
+            </span>
+            <p className="subtitle" style={{ margin: '0.15rem 0 0.75rem 0' }}>
+              {lang === 'he'
+                ? 'הוסף קורס עשיר עם מפגשי זום פעילים, מטלות עם קבצים מצורפים, קבצים שהוגשו ונושאים לצורך בדיקת ממשק המשתמש.'
+                : 'Add a rich sample course with active Zoom meetings, assignments with attachments, submissions, and sections to test the UI.'}
             </p>
-            <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-              <a
-                href="https://github.com/duck-5/Noodle"
-                target="_blank"
-                rel="noreferrer"
-                className="secondary-btn btn-xs"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <GitHubIcon size={14} />
-                <span>{t('github_repo_link')}</span>
-              </a>
-              <a
-                href="https://github.com/duck-5/Noodle/issues"
-                target="_blank"
-                rel="noreferrer"
-                className="secondary-btn btn-xs"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <BugIcon size={14} />
-                <span>{t('github_issues_link')}</span>
-              </a>
-              <a
-                href="mailto:noodle.d3v@gmail.com"
-                className="secondary-btn btn-xs"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <MailIcon size={14} />
-                <span>noodle.d3v@gmail.com</span>
-              </a>
-              <a
-                href="https://chromewebstore.google.com/detail/noodle/nelflkccefbdpnaphjabcgkpakhdoope"
-                target="_blank"
-                rel="noreferrer"
-                className="primary-btn btn-xs"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <StarIcon size={14} />
-                <span>{t('review_extension_label')}</span>
-              </a>
-            </div>
+            <button
+              className="primary-btn btn-sm"
+              onClick={onAddMockCourse}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+            >
+              <PlusIcon size={14} />
+              <span>{t('add_mock_course')}</span>
+            </button>
           </div>
-        </div>
-
-      </div>
-
-      <hr className="settings-divider" />
-
-      {/* Mock Course Section */}
-      <div className="settings-section">
-        <h4>{lang === 'he' ? 'קורס לדוגמה (לבדיקות ותצוגה)' : 'Mock Course (Testing & Showcase)'}</h4>
-        <p className="subtitle" style={{ marginBottom: '1rem' }}>
-          {lang === 'he'
-            ? 'הוסף קורס עשיר עם מפגשי זום פעילים, מטלות עם קבצים מצורפים, קבצים שהוגשו ונושאים לצורך בדיקת ממשק המשתמש.'
-            : 'Add a rich sample course with active Zoom meetings, assignments with attachments, submissions, and sections to test the UI.'}
-        </p>
-        <button
-          className="primary-btn btn-sm"
-          onClick={onAddMockCourse}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-        >
-          <PlusIcon size={14} />
-          <span>{t('add_mock_course')}</span>
-        </button>
+        </section>
       </div>
     </div>
   );
@@ -10737,46 +10848,23 @@ function CourseDetailView({
           {rec.publishedDate && (
             <span className="recording-date-badge">{rec.publishedDate}</span>
           )}
+          {formatRecordingDuration(rec.durationSeconds) && (
+            <span className="recording-duration-badge" dir="ltr">
+              <ClockIcon size={11} />
+              <span>{formatRecordingDuration(rec.durationSeconds)}</span>
+            </span>
+          )}
         </div>
         <div className="recording-actions">
-          {rec.host && onToggleTrackHost && (
+          {rec.host && onToggleTrackHost && !isHostTracked && (
             <button
               type="button"
-              className={`file-action-btn recording-track-host-btn ${isHostTracked ? 'tracking' : ''}`}
+              className="file-action-btn recording-track-host-btn recording-unfollowed-btn"
               onClick={() => onToggleTrackHost(courseId, rec.host!, rec.type)}
-              title={isHostTracked ? t('panopto_tracking_host') : t('panopto_track_host')}
+              title={t('panopto_track_host')}
             >
-              {isHostTracked ? (
-                <svg
-                  width="11"
-                  height="11"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              ) : (
-                <svg
-                  width="11"
-                  height="11"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                  <circle cx="9" cy="7" r="4" />
-                  <line x1="19" y1="8" x2="19" y2="14" />
-                  <line x1="22" y1="11" x2="16" y2="11" />
-                </svg>
-              )}
-              <span>{isHostTracked ? t('panopto_tracking_host') : t('panopto_track_host')}</span>
+              <EyeOffIcon size={11} />
+              <span>{t('panopto_unfollowed_tag')}</span>
             </button>
           )}
           {onToggleRecordingWatched && (

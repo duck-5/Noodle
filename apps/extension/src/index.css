@@ -9,6 +9,7 @@
   --bg-card-hover: rgba(36, 40, 64, 0.85);
   
   --primary: #6366f1;
+  --primary-rgb: 99, 102, 241;
   --primary-glow: rgba(99, 102, 241, 0.15);
   --secondary: #10b981;
   --secondary-glow: rgba(16, 185, 129, 0.15);
@@ -98,42 +99,45 @@ body {
   background: var(--text-muted);
 }
 
-/* Coffee Theme - Refined dark espresso roast with silky golden crema, crisp colorful accents, and high-contrast froth */
+/* Coffee Theme - Refined dark espresso roast with stepped crema surfaces, warm amber/emerald highlights, and crisp contrast */
 body.theme-coffee {
-  --bg-dark: #14100d;
-  --bg-card: rgba(29, 23, 19, 0.94);
-  --bg-card-hover: rgba(40, 32, 26, 0.98);
+  --bg-dark: #15100c;
+  --bg-card: rgba(34, 25, 20, 0.94);
+  --bg-card-hover: rgba(46, 35, 28, 0.98);
 
-  --primary: #d4a373;   /* rich luminous golden crema */
-  --primary-glow: rgba(212, 163, 115, 0.25);
-  --secondary: #10b981; /* crisp emerald green */
-  --secondary-glow: rgba(16, 185, 129, 0.2);
-  --warning: #f59e0b;   /* vibrant warm amber */
-  --danger: #ef4444;    /* vibrant clear ruby red */
+  --primary: #e09f5a;   /* rich warm caramel crema */
+  --primary-rgb: 224, 159, 90;
+  --primary-glow: rgba(224, 159, 90, 0.28);
+  --secondary: #22c55e; /* lively emerald green */
+  --secondary-glow: rgba(34, 197, 94, 0.22);
+  --warning: #fbbf24;   /* radiant honey amber */
+  --danger: #f87171;    /* warm terracotta coral red */
 
-  --text-primary: #fbf6f0;   /* velvety steamed milk froth */
-  --text-secondary: #d0c3b6; /* warm oat milk latte */
-  --text-muted: #9c8e82;     /* ground coffee beans */
+  --text-primary: #fdf8f3;   /* velvety steamed milk froth */
+  --text-secondary: #d7c5b4; /* warm oat milk latte */
+  --text-muted: #9e8a78;     /* roasted coffee beans */
 
-  --border: rgba(196, 153, 108, 0.22);
-  --border-focus: rgba(212, 163, 115, 0.5);
+  --border: rgba(224, 159, 90, 0.24);
+  --border-focus: rgba(224, 159, 90, 0.56);
 
-  --shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.6);
-  --shadow-glow: 0 0 20px rgba(212, 163, 115, 0.22);
+  --shadow: 0 12px 32px -10px rgba(0, 0, 0, 0.65);
+  --shadow-glow: 0 0 22px rgba(224, 159, 90, 0.25);
 
   background-image:
-    radial-gradient(at 0% 0%, rgba(212, 163, 115, 0.12) 0px, transparent 50%),
-    radial-gradient(at 100% 100%, rgba(16, 185, 129, 0.08) 0px, transparent 50%) !important;
+    radial-gradient(at 0% 0%, rgba(224, 159, 90, 0.16) 0px, transparent 52%),
+    radial-gradient(at 100% 0%, rgba(245, 158, 11, 0.08) 0px, transparent 42%),
+    radial-gradient(at 100% 100%, rgba(34, 197, 94, 0.10) 0px, transparent 50%) !important;
 }
 
 /* Coffee theme sidebar and card overrides */
 body.theme-coffee .glass-panel {
   background: var(--bg-card);
-  border-color: rgba(196, 153, 108, 0.2);
+  border-color: rgba(224, 159, 90, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 224, 190, 0.08), var(--shadow);
 }
 
 body.theme-coffee .glass-panel:hover {
-  border-color: rgba(212, 163, 115, 0.38);
+  border-color: rgba(224, 159, 90, 0.44);
 }
 
 body.theme-coffee .item-name,
@@ -204,11 +208,11 @@ body.theme-coffee .badge-danger {
 
 body.theme-coffee .primary-btn:not(.manage-courses-trigger-btn):not(.btn-go-to-course),
 body.theme-coffee .action-submit-btn {
-  background: linear-gradient(135deg, #d4a373, #b88656) !important;
-  color: #14100d !important;
+  background: linear-gradient(135deg, #e09f5a, #c7833f) !important;
+  color: #1a120c !important;
   font-weight: 700 !important;
   border: none !important;
-  box-shadow: 0 4px 12px rgba(212, 163, 115, 0.25);
+  box-shadow: 0 4px 12px rgba(224, 159, 90, 0.28);
 }
 
 body.theme-coffee .secondary-btn:not(.manage-courses-trigger-btn):not(.btn-go-to-course),
