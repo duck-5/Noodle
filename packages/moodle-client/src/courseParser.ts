@@ -80,3 +80,101 @@ export function parseTauCourseMetadata(idnumberOrShortname: string): TauCourseMe
 
   return null;
 }
+
+const TAU_CATALOG_PREFIX_PATTERNS: RegExp[] = [
+  /^\s*\d{4}[-–—]\d{4}(?:[-–—]\d{2})?(?:[-–—]\d{4}[-–—]\d)?\s*[-–—:|]\s*/,
+  /^\s*\d{8,10}(?:[-–—]\d{2})?(?:[-–—]\d{4}[-–—]\d)?\s*[-–—:|]\s*/,
+];
+
+const TAU_SEMESTER_SUFFIX_PATTERNS: RegExp[] = [
+  /\s*[-–—|]\s*סמסטר\s+[אבג]['׳]?(?:\s+תש[פצק][א-ת]?["״'][א-ת])?\s*$/,
+  /\s*[-–—|]\s*(?:Semester\s+[ABC12]|Fall|Spring|Summer)\s+\d{4}(?:[/-]\d{2,4})?\s*$/i,
+  /\s*[-–—|]\s*תש[פצק][א-ת]?["״'][א-ת]\s*$/,
+];
+
+const LETTER_REGEX = /[a-zA-Z\u0590-\u05FF]/;
+
+/**
+ * Safely strips known TAU catalog code prefixes and semester/year suffixes from a raw
+ * Moodle course name. Never invents or alters remaining text: if the result is shorter
+ * than 2 characters, lacks any Hebrew/Latin letter, or does not appear verbatim inside
+ * `rawName`, the original trimmed `rawName` is returned unchanged.
+ */
+export function formatSafeCourseDisplayName(rawName: string): string {
+  if (!rawName || typeof rawName !== 'string') return '';
+  const original = rawName.trim();
+  if (!original) return '';
+
+  let cleaned = original;
+
+  // Strip at most one matching TAU catalog code prefix
+  for (const prefixPattern of TAU_CATALOG_PREFIX_PATTERNS) {
+    const next = cleaned.replace(prefixPattern, '');
+    if (next !== cleaned) {
+      cleaned = next.trim();
+      break;
+    }
+  }
+
+  // Strip known TAU semester/year suffixes (up to 2 passes for chained e.g. "- סמסטר א' - תשפ"ו")
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    for (const suffixPattern of TAU_SEMESTER_SUFFIX_PATTERNS) {
+      const next = cleaned.replace(suffixPattern, '');
+      if (next !== cleaned) {
+        cleaned = next.trim();
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Strict sanity guards: never corrupt or empty a course name
+  if (
+    cleaned.length < 2 ||
+    !LETTER_REGEX.test(cleaned) ||
+    !original.includes(cleaned)
+  ) {
+    return original;
+  }
+
+  return cleaned;
+}
+
+/**
+ * Builds a collision-safe display name map for a list of tracked courses.
+ * If two or more distinct courses would collapse to the exact same cleaned name
+ * (trimmed, case-insensitive), all colliding courses revert to their full original name
+ * so they remain distinguishable.
+ */
+export function buildSafeCourseDisplayNameMap(
+  courses: Array<{ id: number; name: string }>
+): Record<number, string> {
+  const cleanedById = new Map<number, { original: string; cleaned: string }>();
+  const idsByNormalizedCleaned = new Map<string, Set<number>>();
+
+  for (const course of courses) {
+    const original = typeof course.name === 'string' ? course.name.trim() : '';
+    const cleaned = formatSafeCourseDisplayName(original);
+    cleanedById.set(course.id, { original, cleaned });
+
+    const normKey = cleaned.trim().toLowerCase();
+    if (!idsByNormalizedCleaned.has(normKey)) {
+      idsByNormalizedCleaned.set(normKey, new Set());
+    }
+    idsByNormalizedCleaned.get(normKey)!.add(course.id);
+  }
+
+  const result: Record<number, string> = {};
+  for (const [id, { original, cleaned }] of cleanedById.entries()) {
+    const normKey = cleaned.trim().toLowerCase();
+    const collidingIds = idsByNormalizedCleaned.get(normKey);
+    if (collidingIds && collidingIds.size > 1) {
+      result[id] = original;
+    } else {
+      result[id] = cleaned;
+    }
+  }
+
+  return result;
+}

@@ -1565,25 +1565,31 @@ export function filterPanoptoRecordingsByStartDate(
 }
 
 /**
- * Filters out garbage recordings and deduplicates recitation series groups.
- * When multiple recordings exist for the same recitation (e.g. "תרגול 3 חלק 1", "תרגול 3 חלק 2"
- * across different dates or semesters), keeps all parts belonging to the most recent `publishedDate`.
+ * Filters out garbage recordings and deduplicates identical Panopto sessions by ID/URL
+ * while preserving all distinct recurring Zoom sessions (e.g. weekly recitations sharing the
+ * same Zoom meeting title across dates) and multi-TA uploads.
  */
 export function filterAndDeduplicateRecordings(
   recordings: PanoptoRecording[],
   classificationOptions?: ClassifyRecordingOptions
 ): PanoptoRecording[] {
-  const seenIds = new Set<string>();
-  const lectures: PanoptoRecording[] = [];
-  const recitations: PanoptoRecording[] = [];
+  const byKey = new Map<string, PanoptoRecording>();
 
   for (const rec of recordings) {
     if (!isValidPanoptoRecording(rec.title, rec.durationSeconds)) {
       continue;
     }
-    const key = (rec.id || rec.recordingUrl || rec.title).toLowerCase();
-    if (seenIds.has(key)) continue;
-    seenIds.add(key);
+
+    const normalizedDate = parsePanoptoDate(rec.publishedDate) || rec.publishedDate || '';
+    const extractedId =
+      rec.id ||
+      extractPanoptoDeliveryId(rec.recordingUrl || '') ||
+      '';
+    const key = (
+      extractedId ||
+      rec.recordingUrl ||
+      `${rec.courseId}:${rec.title.trim()}:${normalizedDate}`
+    ).toLowerCase();
 
     const classified =
       rec.type && rec.classificationSource
@@ -1595,58 +1601,31 @@ export function filterAndDeduplicateRecordings(
 
     const normalized: PanoptoRecording = {
       ...rec,
+      ...(extractedId && !rec.id ? { id: extractedId } : {}),
       title: rec.title.trim(),
-      publishedDate: parsePanoptoDate(rec.publishedDate) || rec.publishedDate || '',
+      publishedDate: normalizedDate,
       type: rec.type || classified.type,
       classificationSource: rec.classificationSource || classified.source,
     };
 
-    if (normalized.type === 'Recitation') {
-      recitations.push(normalized);
-    } else {
-      lectures.push(normalized);
+    const existing = byKey.get(key);
+    if (existing) {
+      byKey.set(key, {
+        ...existing,
+        publishedDate: existing.publishedDate || normalized.publishedDate,
+        host: existing.host || normalized.host,
+        folderId: existing.folderId || normalized.folderId,
+        folderUrl: existing.folderUrl || normalized.folderUrl,
+        durationSeconds: existing.durationSeconds ?? normalized.durationSeconds,
+        sectionName: existing.sectionName || normalized.sectionName,
+      });
+      continue;
     }
+
+    byKey.set(key, normalized);
   }
 
-  // Group recitations by base key (stripping part suffixes like "חלק 1", "part 2", "a-c")
-  const recitationGroups = new Map<string, PanoptoRecording[]>();
-  for (const rec of recitations) {
-    let baseKey = rec.title.toLowerCase();
-    baseKey = baseKey.replace(
-      /[-–—,\s]*(?:חלק|part|חלקים)\s*(?:\d+|[א-ת]|[a-z])(?:\s*ו[-–—]?\s*(?:\d+|[א-ת]|[a-z]))?.*$/i,
-      ''
-    );
-    baseKey = baseKey.replace(/\s+[a-c]$/i, '');
-    baseKey = baseKey.replace(/[\s\-_]+/g, ' ').trim();
-    if (!baseKey) {
-      baseKey = rec.title.toLowerCase().trim();
-    }
-
-    const groupKey = `${rec.courseId}:${baseKey}`;
-    if (!recitationGroups.has(groupKey)) {
-      recitationGroups.set(groupKey, []);
-    }
-    recitationGroups.get(groupKey)!.push(rec);
-  }
-
-  const dedupedRecitations: PanoptoRecording[] = [];
-  for (const group of recitationGroups.values()) {
-    const byDate = new Map<string, PanoptoRecording[]>();
-    for (const r of group) {
-      const dStr = r.publishedDate || '0000-00-00';
-      if (!byDate.has(dStr)) {
-        byDate.set(dStr, []);
-      }
-      byDate.get(dStr)!.push(r);
-    }
-    const dates = Array.from(byDate.keys()).sort();
-    const latestDate = dates[dates.length - 1];
-    if (latestDate && byDate.has(latestDate)) {
-      dedupedRecitations.push(...byDate.get(latestDate)!);
-    }
-  }
-
-  const combined = [...lectures, ...dedupedRecitations];
+  const combined = Array.from(byKey.values());
   combined.sort((a, b) => {
     const dateA = a.publishedDate || '';
     const dateB = b.publishedDate || '';
@@ -2863,14 +2842,19 @@ export async function fetchPanoptoFolderSessions(
 
       if (Array.isArray(resultsList) && resultsList.length > 0) {
         const rawRecordings: PanoptoRecording[] = [];
-        for (const item of resultsList) {
+        for (let idx = 0; idx < resultsList.length; idx++) {
+          const item = resultsList[idx];
           const title = String(item.SessionName || item.Name || '').trim();
-          const vidId = String(item.DeliveryID || item.SessionID || item.Id || '').trim();
+          const vidId =
+            String(item.DeliveryID || item.SessionID || item.Id || '').trim() ||
+            extractPanoptoDeliveryId(String(item.ViewerUrl || item.EmbedUrl || '')) ||
+            '';
           const recordingUrl =
             item.ViewerUrl ||
             item.EmbedUrl ||
             (vidId ? buildPanoptoViewerUrl(vidId, cleanBase) : buildPanoptoFolderUrl(cleanFolderId, cleanBase));
           const rawDate = item.StartTime || item.Date || item.CreatedDate || '';
+          const publishedDate = parsePanoptoDate(rawDate);
           const durationSeconds = typeof item.Duration === 'number' ? item.Duration : undefined;
           const host = extractPanoptoHostFromAbstract(
             item.Abstract ?? item.Description,
@@ -2882,10 +2866,10 @@ export async function fetchPanoptoFolderSessions(
           });
 
           rawRecordings.push({
-            id: vidId || recordingUrl,
+            id: vidId || `${cleanFolderId}:${publishedDate || idx}:${title}`,
             title,
             recordingUrl,
-            publishedDate: parsePanoptoDate(rawDate),
+            publishedDate,
             type: classified.type,
             host,
             classificationSource: classified.source,

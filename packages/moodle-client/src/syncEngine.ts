@@ -130,6 +130,8 @@ export interface RunSyncOptions {
   /** Optional fixed `YYYY-MM-DD` start date cutoff; recordings published earlier are excluded from sync. */
   panoptoSyncFromDate?: string | null;
   coursesPanoptoMap?: Record<number, string>;
+  /** Previously discovered Panopto folder UUIDs per course (fast-path before Tier 2/3 discovery; falls back on failure/empty). */
+  cachedDiscoveredPanoptoFolders?: Record<number, string>;
   coursesPanoptoStaff?: Record<number, CoursePanoptoStaffEntry[]>;
   /** Previously cached Moodle course staff (skipped from re-fetching when present, including cached empty arrays). */
   cachedCourseStaff?: Record<number, CourseStaffMember[]>;
@@ -161,6 +163,7 @@ export async function runSync(
   const enablePanopto = options?.enablePanopto ?? false;
   const panoptoSyncFromDate = normalizePanoptoSyncFromDate(options?.panoptoSyncFromDate);
   const coursesPanoptoMap = options?.coursesPanoptoMap || {};
+  const cachedDiscoveredPanoptoFolders = options?.cachedDiscoveredPanoptoFolders || {};
   const coursesPanoptoStaff = options?.coursesPanoptoStaff || {};
   const requestOpts: PanoptoRequestOptions = {
     ...(options?.fetch ? { fetch: options.fetch } : {}),
@@ -1613,6 +1616,8 @@ export async function runSync(
         const panoptoJar = await getPanoptoJar();
         let resolvedFolderId: string | null = null;
         let resolutionTier = 'none';
+        let folderRecordings: PanoptoRecording[] = [];
+        let usedCachedFolderFastPath = false;
         const ltiRecordings: PanoptoRecording[] = [];
         let didRunLti = false;
 
@@ -1662,6 +1667,45 @@ export async function runSync(
               context: `Panopto (${courseName})`,
               message: `Invalid Panopto folder URL or UUID: "${manualOverride}"`,
             });
+          }
+        }
+
+        // Tier 1B: Fast-path using previously cached discovered Panopto folder ID
+        if (!resolvedFolderId) {
+          const rawCached =
+            cachedDiscoveredPanoptoFolders[courseId] ??
+            (cachedDiscoveredPanoptoFolders as Record<string, string>)[String(courseId)] ??
+            '';
+          const cachedFolderId = extractPanoptoFolderId(String(rawCached).trim());
+          if (cachedFolderId) {
+            try {
+              const cachedSessions = await fetchPanoptoFolderSessions(
+                cachedFolderId,
+                courseId,
+                courseName,
+                PANOPTO_BASE_URL,
+                panoptoJar,
+                0,
+                classificationOptions,
+                requestOpts
+              );
+              if (cachedSessions.length > 0) {
+                resolvedFolderId = cachedFolderId;
+                resolutionTier = 'Tier 1B (Cached Discovered Folder)';
+                folderRecordings = cachedSessions;
+                usedCachedFolderFastPath = true;
+                panoptoSessionVerified = true;
+              } else {
+                console.log(
+                  `[SyncEngine][Panopto] Course "${courseName}" (${courseId}): Cached folder ${cachedFolderId} returned 0 sessions; falling back to Tier 2/3 discovery`
+                );
+              }
+            } catch (cacheErr) {
+              console.warn(
+                `[SyncEngine][Panopto] Course "${courseName}" (${courseId}): Cached folder ${cachedFolderId} failed; falling back to Tier 2/3 discovery:`,
+                cacheErr
+              );
+            }
           }
         }
 
@@ -1839,8 +1883,7 @@ export async function runSync(
           discoveredPanoptoFolders[courseId] = resolvedFolderId;
         }
 
-        let folderRecordings: PanoptoRecording[] = [];
-        if (resolvedFolderId) {
+        if (resolvedFolderId && !usedCachedFolderFastPath) {
           await ensurePanoptoSession(panoptoJar);
           folderRecordings = await fetchPanoptoFolderSessions(
             resolvedFolderId,
