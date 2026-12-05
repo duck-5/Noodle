@@ -79,7 +79,19 @@ import {
   setDismissedUpdateVersion,
   STORE_UPDATE_STATUS_KEY,
   DISMISSED_UPDATE_VERSION_KEY,
+  getLastSeenSnapshot,
+  setLastSeenSnapshot,
 } from '../shared/storage.js';
+import {
+  searchNoodleItems,
+  type SearchResultItem,
+  type SearchResultType,
+} from '../shared/globalSearch.js';
+import {
+  buildSyncSnapshot,
+  computeWhatsNewDiff,
+  type WhatsNewDiff,
+} from '../shared/whatsNew.js';
 import {
   isAssignmentPastDeadline,
   parseActivityUidFallback,
@@ -976,10 +988,13 @@ export default function App() {
     return () => document.removeEventListener('click', handleGlobalClick, true);
   }, []);
 
-  // Toast and Tour States
+  // Toast, Tour, Global Search (#52), and What's New (#53) States
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [showTour, setShowTour] = useState<boolean>(false);
   const [tourStep, setTourStep] = useState<number>(-1);
+  const [tourCompleted, setTourCompleted] = useState<boolean>(true);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState<boolean>(false);
+  const [whatsNewDiff, setWhatsNewDiff] = useState<WhatsNewDiff | null>(null);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ message, type });
@@ -996,23 +1011,17 @@ export default function App() {
   trackedCourseIdsRef.current = trackedCourseIds;
 
   useEffect(() => {
-    if (tourStep >= 0 && tourStep <= 4) {
+    if (tourStep === 0 || tourStep === 1 || tourStep === 2 || tourStep === 5) {
       setActiveTab('dashboard');
       setSelectedCourseId(null);
-    } else if (tourStep === 5) {
-      setActiveTab('dashboard');
-      setSelectedCourseId(trackedCourseIdsRef.current[0] ?? null);
-    } else if (tourStep === 6) {
+    } else if (tourStep === 3) {
       setActiveTab('assignments');
       setSelectedCourseId(null);
-    } else if (tourStep === 7) {
+    } else if (tourStep === 4) {
       setActiveTab('grades');
       setSelectedCourseId(null);
-    } else if (tourStep === 8) {
+    } else if (tourStep === 6) {
       setActiveTab('settings');
-      setSelectedCourseId(null);
-    } else if (tourStep === 9) {
-      setActiveTab('about');
       setSelectedCourseId(null);
     }
   }, [tourStep]);
@@ -1027,6 +1036,7 @@ export default function App() {
   const handleCloseTour = async () => {
     setShowTour(false);
     setTourStep(-1);
+    setTourCompleted(true);
     setActiveTab('dashboard');
     setSelectedCourseId(null);
     await browser.storage.local.set({ hasSeenTour: true });
@@ -1761,13 +1771,11 @@ export default function App() {
         void mergeCachedCourseStaff(cached.courseStaff);
       }
 
+      setTourCompleted(Boolean(tourSeenRes.hasSeenTour));
+
       if (storedToken && ids.length > 0) {
         setOnboardingStep(3); // Fully set up
         fetchEnrolledCoursesInBackground(storedToken);
-        if (!tourSeenRes.hasSeenTour) {
-          setShowTour(true);
-          setTourStep(0);
-        }
       } else if (storedToken) {
         if (cachedCoursesRes.enrolledCoursesCache && cachedCoursesRes.enrolledCoursesCache.length > 0) {
           setOnboardingStep((prev) => (prev === 3 ? 3 : 2));
@@ -3012,6 +3020,146 @@ export default function App() {
     setTimeout(() => setDiagnosticsCopied(false), 2500);
   };
 
+  const isMac = useMemo(
+    () =>
+      typeof navigator !== 'undefined' &&
+      /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent),
+    []
+  );
+
+  // Issue #49: Trigger personalized spotlight tour only once real synced data has loaded after onboarding
+  useEffect(() => {
+    if (
+      onboardingStep === 3 &&
+      syncResult &&
+      !isSyncing &&
+      !loading &&
+      !tourCompleted &&
+      !showTour
+    ) {
+      setShowTour(true);
+      setTourStep(0);
+    }
+  }, [onboardingStep, syncResult, isSyncing, loading, tourCompleted, showTour]);
+
+  // Issue #52: Global Ctrl+K / Cmd+K shortcut to open Global Instant Search Modal
+  useEffect(() => {
+    if (onboardingStep !== 3) return;
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setGlobalSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [onboardingStep]);
+
+  // Issue #53: Compute "What's New Since Your Last Visit" diff whenever syncResult is available
+  useEffect(() => {
+    if (onboardingStep !== 3 || !syncResult) return;
+    let cancelled = false;
+    (async () => {
+      const prevSnapshot = await getLastSeenSnapshot();
+      if (cancelled) return;
+      if (!prevSnapshot) {
+        await setLastSeenSnapshot(buildSyncSnapshot(syncResult));
+        if (!cancelled) setWhatsNewDiff(null);
+        return;
+      }
+      const diff = computeWhatsNewDiff(prevSnapshot, syncResult);
+      if (!cancelled) {
+        setWhatsNewDiff(diff && diff.totalCount > 0 ? diff : null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [onboardingStep, syncResult]);
+
+  const handleDismissWhatsNew = async () => {
+    setWhatsNewDiff(null);
+    if (syncResult) {
+      await setLastSeenSnapshot(buildSyncSnapshot(syncResult));
+    }
+  };
+
+  const handleGlobalSearchSelect = (item: SearchResultItem) => {
+    setGlobalSearchOpen(false);
+    if (item.type === 'course' || item.type === 'folder') {
+      setActiveTab('dashboard');
+      setSelectedCourseId(item.courseId);
+    } else if (item.type === 'assignment' || item.type === 'quiz') {
+      setSelectedCourseId(null);
+      setAssignmentFilterCourseId(null);
+      setActiveTab('assignments');
+      const assignRef = item.itemRef as Assignment | undefined;
+      if (assignRef?.id) {
+        setFocusedAssignmentId(assignRef.id);
+      }
+    } else if (item.type === 'recording') {
+      setSelectedCourseId(null);
+      setActiveTab('recordings');
+      const recRef = item.itemRef as PanoptoRecording | undefined;
+      if (recRef?.id) {
+        setFocusedRecordingId(recRef.id);
+      }
+    } else if (item.type === 'file') {
+      if (item.url) {
+        const openUrl = buildFileOpenUrl(item.url, token);
+        window.open(openUrl || item.url, '_blank', 'noopener,noreferrer');
+      } else {
+        setActiveTab('dashboard');
+        setSelectedCourseId(item.courseId);
+      }
+    }
+  };
+
+  // Issue #49: Personalized tour data derived from the student's actual synced courses/tasks/recordings
+  const tourPersonalization = useMemo(() => {
+    const now = Date.now();
+    const upcoming = assignmentsList
+      .filter((a) => {
+        if (isActivityHidden(a, settings?.hiddenAssignments)) return false;
+        if (isActivityCompleted(a, settings?.completedAssignments, settings?.uncompletedAssignments)) return false;
+        if (!a.deadline) return false;
+        const ts = new Date(a.deadline).getTime();
+        return !Number.isNaN(ts) && ts > now;
+      })
+      .sort((a, b) => new Date(a.deadline!).getTime() - new Date(b.deadline!).getTime());
+
+    const nextTask = upcoming[0] || null;
+    const nextDeadline = nextTask
+      ? {
+          title: nextTask.name,
+          courseName: getCourseDisplayName(nextTask.courseId, nextTask.courseName),
+        }
+      : null;
+
+    const watchedSet = new Set(settings?.watchedRecordings || []);
+    const hiddenRecSet = new Set(settings?.hiddenRecordings || []);
+    const trackedSet = new Set(trackedCourseIds);
+    const unwatchedRecordingsCount = recordingsList.filter(
+      (r) =>
+        r?.id &&
+        trackedSet.has(r.courseId) &&
+        !watchedSet.has(r.id) &&
+        !hiddenRecSet.has(r.id)
+    ).length;
+
+    return { nextDeadline, unwatchedRecordingsCount };
+  }, [
+    assignmentsList,
+    recordingsList,
+    trackedCourseIds,
+    settings?.hiddenAssignments,
+    settings?.completedAssignments,
+    settings?.uncompletedAssignments,
+    settings?.watchedRecordings,
+    settings?.hiddenRecordings,
+    settings?.coursesCustomNames,
+  ]);
+
   const currentLang = settings?.language || 'he';
   const t = (key: keyof typeof translations['en']) => {
     return (translations[currentLang] as any)?.[key] || translations['en']?.[key] || key;
@@ -3568,7 +3716,7 @@ export default function App() {
               <AssignmentsIcon size={18} /> <span>{t('assignments')}</span>
             </button>
             <button
-              className={`nav-item ${activeTab === 'recordings' && selectedCourseId === null ? 'active' : ''}`}
+              className={`nav-item nav-item-recordings ${activeTab === 'recordings' && selectedCourseId === null ? 'active' : ''} ${tourStep === 1 && !(settings?.panoptoEnabled ?? true) ? 'tour-highlight' : ''}`}
               onClick={() => { setActiveTab('recordings'); setSelectedCourseId(null); }}
             >
               <VideoIcon size={18} /> <span>{t('recordings')}</span>
@@ -3732,12 +3880,37 @@ export default function App() {
                     );
                   })()}
                 </div>
+                <button
+                  type="button"
+                  className={`header-search-trigger ${tourStep === 2 ? 'tour-highlight' : ''}`}
+                  onClick={() => setGlobalSearchOpen(true)}
+                  aria-label={t('global_search_placeholder')}
+                  title={`${t('global_search_placeholder')} (${isMac ? '⌘K' : 'Ctrl+K'})`}
+                >
+                  <svg
+                    className="header-search-icon"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <span className="header-search-placeholder">{t('global_search_placeholder')}</span>
+                  <kbd className="header-search-kbd">{isMac ? '⌘K' : 'Ctrl+K'}</kbd>
+                </button>
                 <div className="header-actions" style={{ position: 'relative', display: 'flex', gap: '0.65rem', alignItems: 'center' }}>
                   <span className="header-last-synced">
                     {t('last_synced')}: {syncResult ? new Date(syncResult.syncedAt).toLocaleString() : t('never')}
                   </span>
                   <button
-                    className={`primary-btn btn-sm header-sync-btn ${tourStep === 1 ? 'tour-highlight' : ''}`}
+                    className={`primary-btn btn-sm header-sync-btn ${tourStep === 5 ? 'tour-highlight' : ''}`}
                     onClick={() => {
                       if (loading || isSyncing) {
                         if (!showSyncWindow) {
@@ -3889,6 +4062,21 @@ export default function App() {
                     onRequestPanoptoPermission={handleRequestPanoptoPermission}
                     localFsConfig={localFsConfig}
                     localFsStatus={localFsStatus}
+                    whatsNewDiff={whatsNewDiff}
+                    onDismissWhatsNew={handleDismissWhatsNew}
+                    onJumpToGrades={() => {
+                      setSelectedCourseId(null);
+                      setActiveTab('grades');
+                    }}
+                    onJumpToRecordings={() => {
+                      setSelectedCourseId(null);
+                      setActiveTab('recordings');
+                    }}
+                    onJumpToAssignments={() => {
+                      setSelectedCourseId(null);
+                      setAssignmentFilterCourseId(null);
+                      setActiveTab('assignments');
+                    }}
                     onReconnectLocalFs={async () => {
                       const provider = createFileSystemProvider();
                       if (provider instanceof ChromiumFsaProvider) {
@@ -4386,6 +4574,21 @@ export default function App() {
           </div>
         )}
 
+        {globalSearchOpen && (
+          <GlobalSearchModal
+            syncResult={mergedSyncView || syncResult}
+            trackedCourseIds={trackedCourseIds}
+            getCourseDisplayName={(id, fb) => getCourseDisplayName(id, fb || '')}
+            getCourseColor={getCourseColor}
+            hiddenAssignments={settings?.hiddenAssignments}
+            hiddenRecordings={settings?.hiddenRecordings}
+            onSelect={handleGlobalSearchSelect}
+            onClose={() => setGlobalSearchOpen(false)}
+            t={t}
+            lang={currentLang}
+          />
+        )}
+
         {showTour && (
           <TourOverlay
             step={tourStep}
@@ -4393,6 +4596,9 @@ export default function App() {
             onClose={handleCloseTour}
             t={t}
             lang={currentLang}
+            nextDeadline={tourPersonalization.nextDeadline}
+            unwatchedRecordingsCount={tourPersonalization.unwatchedRecordingsCount}
+            isMac={isMac}
           />
         )}
 
@@ -5757,6 +5963,11 @@ function DashboardTab({
   localFsConfig,
   localFsStatus,
   onReconnectLocalFs,
+  whatsNewDiff,
+  onDismissWhatsNew,
+  onJumpToGrades,
+  onJumpToRecordings,
+  onJumpToAssignments,
 }: {
   assignments: EnhancedAssignment[];
   meetings: ZoomMeeting[];
@@ -5794,6 +6005,11 @@ function DashboardTab({
   localFsConfig?: LocalFsConfig;
   localFsStatus?: LocalFsStatus;
   onReconnectLocalFs?: () => void;
+  whatsNewDiff?: WhatsNewDiff | null;
+  onDismissWhatsNew?: () => void;
+  onJumpToGrades?: () => void;
+  onJumpToRecordings?: () => void;
+  onJumpToAssignments?: () => void;
 } & TabProps) {
   const [expandedUpcomingId, setExpandedUpcomingId] = useState<number | null>(null);
   const [coursesViewMode, setCoursesViewMode] = useState<'list' | 'cards'>(() => {
@@ -6100,10 +6316,119 @@ function DashboardTab({
         </div>
       )}
 
+      {whatsNewDiff && whatsNewDiff.totalCount > 0 && (
+        <div className="whats-new-strip glass-panel" role="status" aria-live="polite">
+          <div className="whats-new-lead">
+            <svg
+              className="whats-new-icon"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z" />
+            </svg>
+            <span className="whats-new-lead-text">{t('whats_new_lead')}</span>
+          </div>
+          <div className="whats-new-chips">
+            {whatsNewDiff.newGrades.length > 0 && (
+              <button
+                type="button"
+                className="whats-new-chip chip-grades"
+                onClick={() => onJumpToGrades?.()}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
+                  <path d="M6 12v5c3 3 9 3 12 0v-5" />
+                </svg>
+                <span>
+                  {whatsNewDiff.newGrades.length === 1
+                    ? t('whats_new_grade_one')
+                    : t('whats_new_grade_many').replace('{count}', String(whatsNewDiff.newGrades.length))}
+                </span>
+              </button>
+            )}
+            {whatsNewDiff.newFiles.length > 0 && (
+              <button
+                type="button"
+                className="whats-new-chip chip-files"
+                onClick={() => {
+                  const firstCourseId = whatsNewDiff.newFiles[0]?.courseId;
+                  if (firstCourseId) onGoToCourse(firstCourseId);
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+                <span>
+                  {whatsNewDiff.newFiles.length === 1
+                    ? t('whats_new_file_one')
+                    : t('whats_new_file_many').replace('{count}', String(whatsNewDiff.newFiles.length))}
+                </span>
+              </button>
+            )}
+            {whatsNewDiff.newRecordings.length > 0 && (
+              <button
+                type="button"
+                className="whats-new-chip chip-recordings"
+                onClick={() => onJumpToRecordings?.()}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polygon points="23 7 16 12 23 17 23 7" />
+                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+                </svg>
+                <span>
+                  {whatsNewDiff.newRecordings.length === 1
+                    ? t('whats_new_recording_one')
+                    : t('whats_new_recording_many').replace('{count}', String(whatsNewDiff.newRecordings.length))}
+                </span>
+              </button>
+            )}
+            {whatsNewDiff.deadlineChanges.length > 0 && (
+              <button
+                type="button"
+                className="whats-new-chip chip-deadlines"
+                onClick={() => onJumpToAssignments?.()}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                <span>
+                  {whatsNewDiff.deadlineChanges.length === 1
+                    ? t('whats_new_deadline_one')
+                    : t('whats_new_deadline_many').replace('{count}', String(whatsNewDiff.deadlineChanges.length))}
+                </span>
+              </button>
+            )}
+          </div>
+          {onDismissWhatsNew && (
+            <button
+              type="button"
+              className="whats-new-dismiss-btn"
+              onClick={onDismissWhatsNew}
+              aria-label={t('whats_new_dismiss')}
+              title={t('whats_new_dismiss')}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 1. Hero Action Strip: Upcoming To-Do Queue + Catch-Up Queue */}
-      <div className={`hero-action-strip ${isPanoptoActive ? 'with-catchup' : ''} ${isTaskSplitOpen ? 'has-expanded-task' : ''} ${tourStep === 2 ? 'tour-highlight' : ''}`}>
+      <div className={`hero-action-strip ${isPanoptoActive ? 'with-catchup' : ''} ${isTaskSplitOpen ? 'has-expanded-task' : ''}`}>
         {/* Upcoming To-Do Queue (Splits horizontally into Master List + Course-Bordered Detail Pane when a task is selected) */}
-        <div className={`queue-card glass-panel ${isTaskSplitOpen ? 'is-split' : ''}`}>
+        <div className={`queue-card glass-panel ${isTaskSplitOpen ? 'is-split' : ''} ${tourStep === 0 ? 'tour-highlight' : ''}`}>
           <div className="queue-split-layout">
             <div className="queue-master-pane">
               <div className="queue-header">
@@ -6462,7 +6787,7 @@ function DashboardTab({
 
         {/* 3rd Panel: Catch-Up Recordings Queue (Only when Panopto is enabled) */}
         {isPanoptoActive && (
-          <div className="queue-card catchup-queue-card glass-panel">
+          <div className={`queue-card catchup-queue-card glass-panel ${tourStep === 1 ? 'tour-highlight' : ''}`}>
             <div className="queue-header">
               <div className="queue-title">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -6725,7 +7050,7 @@ function DashboardTab({
           )}
 
           {activeMeetings.length > 0 && (
-            <div className={`multi-zoom-strip ${tourStep === 3 ? 'tour-highlight' : ''}`}>
+            <div className="multi-zoom-strip">
               {activeMeetings.map((m, idx) => {
                 const courseColor = getCourseColor(m.courseId);
                 const courseDisplayName = getCourseDisplayName(m.courseId, m.courseName);
@@ -6756,7 +7081,7 @@ function DashboardTab({
 
       {/* 4. My Tracked Courses List Pane */}
       <div className="dashboard-section glass-panel" style={{ marginBottom: '2rem' }}>
-        <div className={`courses-list-header ${tourStep === 4 ? 'tour-highlight' : ''}`}>
+        <div className="courses-list-header">
           <h3 style={{ margin: 0 }}>{t('my_courses')}</h3>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
             <div className="view-mode-toggle-group" role="group" aria-label={lang === 'he' ? 'אופן תצוגה' : 'View mode'}>
@@ -6796,7 +7121,7 @@ function DashboardTab({
 
             <button
               type="button"
-              className={`primary-btn btn-sm manage-courses-trigger-btn ${tourStep === 4 ? 'pulse-btn' : ''}`}
+              className="primary-btn btn-sm manage-courses-trigger-btn"
               onClick={() => onOpenManageCourses?.()}
               style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
@@ -6806,7 +7131,7 @@ function DashboardTab({
           </div>
         </div>
 
-        <div className={`courses-rows-container ${coursesViewMode === 'cards' ? 'courses-cards-grid' : ''} ${(tourStep === 3 && activeMeetings.length === 0) || tourStep === 5 ? 'tour-highlight' : ''}`}>
+        <div className={`courses-rows-container ${coursesViewMode === 'cards' ? 'courses-cards-grid' : ''}`}>
           {isInitialSync && displayCourseIds.length === 0 ? (
             [0, 1, 2].map((i) => (
               <div key={i} className={`course-row-card glass-panel skeleton-card skeleton-course-card ${coursesViewMode === 'cards' ? 'course-grid-card' : ''}`} aria-busy="true">
@@ -7708,7 +8033,7 @@ function AssignmentsTab({
   return (
     <div className="tab-assignments">
       {/* Filter Bar */}
-      <div className={`filter-bar glass-panel ${tourStep === 6 ? 'tour-highlight' : ''}`} style={{ padding: '0.85rem 1.25rem' }}>
+      <div className={`filter-bar glass-panel ${tourStep === 3 ? 'tour-highlight' : ''}`} style={{ padding: '0.85rem 1.25rem' }}>
         <div className="search-input-box">
           <input
             type="text"
@@ -9001,7 +9326,7 @@ function GradesTab({
       </div>
 
       <div className="gpa-card-container">
-        <div className={`stat-card glass-panel border-left-secondary ${tourStep === 7 ? 'tour-highlight' : ''}`} style={{ maxWidth: '300px' }}>
+        <div className={`stat-card glass-panel border-left-secondary ${tourStep === 4 ? 'tour-highlight' : ''}`} style={{ maxWidth: '300px' }}>
           <span className="stat-title">{t('gpa_title')}</span>
           <span className="stat-val">{overallGpa}</span>
           <p className="subtitle">{t('unweighted_average')}</p>
@@ -9389,7 +9714,7 @@ function SettingsTab({
       <hr className="settings-divider" />
 
       {/* Google Tasks Section */}
-      <div className={`settings-section google-tasks-section ${tourStep === 8 ? 'tour-highlight' : ''}`}>
+      <div className={`settings-section google-tasks-section ${tourStep === 6 ? 'tour-highlight' : ''}`}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.5rem' }}>
           <h4 style={{ margin: 0 }}>{t('google_tasks_sync_title')}</h4>
           {settings.googleTasksEnabled && (
@@ -9859,7 +10184,7 @@ function SettingsTab({
             onShowToast={onShowToast}
             t={t}
             lang={lang}
-            highlightForTour={tourStep === 8}
+            highlightForTour={tourStep === 6}
           />
           <hr className="settings-divider" />
         </>
@@ -10005,7 +10330,7 @@ function CourseDetailView({
   isSyncing,
   hasPanoptoPermission = true,
   onRequestPanoptoPermission,
-  tourStep,
+  tourStep: _tourStep,
 }: {
   courseId: number;
   assignments: Assignment[];
@@ -10572,7 +10897,7 @@ function CourseDetailView({
   });
 
   return (
-    <div className={`course-detail-view glass-panel ${tourStep === 5 ? 'tour-highlight' : ''}`} style={{ borderTop: `6px solid ${courseColor}` }}>
+    <div className="course-detail-view glass-panel" style={{ borderTop: `6px solid ${courseColor}` }}>
       <div className="detail-header">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
           <button className="back-btn" onClick={onBack}>
@@ -12560,7 +12885,7 @@ function CourseDetailView({
 function AboutTab({
   t,
   lang,
-  tourStep,
+  tourStep: _tourStep,
   onStartTour,
   logoImg: customLogo,
 }: {
@@ -12574,7 +12899,7 @@ function AboutTab({
   const manifestVersion = browser.runtime.getManifest()?.version || '4.0.3';
 
   return (
-    <div className={`tab-about glass-panel ${tourStep === 9 ? 'tour-highlight' : ''}`} style={{ padding: '2.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+    <div className="tab-about glass-panel" style={{ padding: '2.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
       {/* Brand Hero Header */}
       <div className="about-hero">
         <img src={customLogo || logoImg} alt="Noodle Logo" className="about-hero-logo" />
@@ -13225,112 +13550,412 @@ function AboutTab({
   );
 }
 
-// 8. TOUR OVERLAY
+// 8. GLOBAL INSTANT SEARCH MODAL (#52)
+interface GlobalSearchModalProps {
+  syncResult: SyncResult | null;
+  trackedCourseIds: number[];
+  getCourseDisplayName: (courseId: number, fallbackName?: string) => string;
+  getCourseColor: (courseId: number) => string;
+  hiddenAssignments?: Array<number | string> | null;
+  hiddenRecordings?: string[] | null;
+  onSelect: (item: SearchResultItem) => void;
+  onClose: () => void;
+  t: (key: any) => string;
+  lang: 'he' | 'en';
+}
+
+function renderSearchTypeIcon(type: SearchResultType) {
+  switch (type) {
+    case 'assignment':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M9 11l3 3L22 4" />
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+        </svg>
+      );
+    case 'quiz':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" />
+          <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+          <line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+      );
+    case 'file':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+        </svg>
+      );
+    case 'recording':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <polygon points="23 7 16 12 23 17 23 7" />
+          <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+        </svg>
+      );
+    case 'folder':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+        </svg>
+      );
+    case 'course':
+      return (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+          <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+        </svg>
+      );
+  }
+}
+
+function GlobalSearchModal({
+  syncResult,
+  trackedCourseIds,
+  getCourseDisplayName,
+  getCourseColor,
+  hiddenAssignments,
+  hiddenRecordings,
+  onSelect,
+  onClose,
+  t,
+  lang,
+}: GlobalSearchModalProps) {
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const results = useMemo(() => {
+    return searchNoodleItems(
+      query,
+      {
+        syncResult,
+        trackedCourseIds,
+        getCourseDisplayName,
+        getCourseColor,
+        hiddenAssignments,
+        hiddenRecordings,
+      },
+      25
+    );
+  }, [
+    query,
+    syncResult,
+    trackedCourseIds,
+    getCourseDisplayName,
+    getCourseColor,
+    hiddenAssignments,
+    hiddenRecordings,
+  ]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (!listRef.current) return;
+    const activeEl = listRef.current.querySelector<HTMLElement>('[data-search-active="true"]');
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (results.length > 0) {
+          setActiveIndex((prev) => (prev + 1) % results.length);
+        }
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (results.length > 0) {
+          setActiveIndex((prev) => (prev - 1 + results.length) % results.length);
+        }
+        return;
+      }
+      if (e.key === 'Enter' && results.length > 0) {
+        e.preventDefault();
+        const chosen = results[activeIndex] || results[0];
+        if (chosen) onSelect(chosen);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [results, activeIndex, onSelect, onClose]);
+
+  const formatSearchDate = (isoDate: string | null | undefined, includeTime = false) => {
+    if (!isoDate) return '';
+    const d = new Date(isoDate);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleDateString(lang === 'he' ? 'he-IL' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+      ...(includeTime ? { hour: '2-digit', minute: '2-digit' } : {}),
+    });
+  };
+
+  return (
+    <div
+      className="global-search-overlay"
+      dir={lang === 'he' ? 'rtl' : 'ltr'}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="global-search-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('global_search_placeholder')}
+      >
+        <div className="global-search-input-row">
+          <svg
+            className="global-search-input-icon"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            ref={inputRef}
+            type="text"
+            className="global-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t('global_search_modal_placeholder')}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {query && (
+            <button
+              type="button"
+              className="global-search-clear-btn"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+              aria-label={t('global_search_close_hint')}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          )}
+          <kbd className="global-search-esc-kbd" onClick={onClose}>Esc</kbd>
+        </div>
+
+        <div className="global-search-results" ref={listRef} role="listbox">
+          {!query.trim() ? (
+            <div className="global-search-empty-state">
+              <span>{t('global_search_empty_hint')}</span>
+            </div>
+          ) : results.length === 0 ? (
+            <div className="global-search-empty-state">
+              <span>{t('global_search_no_results')}</span>
+            </div>
+          ) : (
+            results.map((item, idx) => {
+              const isActive = idx === activeIndex;
+              const isTask = item.type === 'assignment' || item.type === 'quiz';
+              const dueLabel = isTask && item.dueDate ? formatSearchDate(item.dueDate, true) : '';
+              const recDateLabel = item.type === 'recording' && item.recordingDate ? formatSearchDate(item.recordingDate, false) : '';
+
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  data-search-active={isActive ? 'true' : undefined}
+                  className={`global-search-item ${isActive ? 'active' : ''}`}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => onSelect(item)}
+                >
+                  <span className={`global-search-type-icon type-${item.type}`}>
+                    {renderSearchTypeIcon(item.type)}
+                  </span>
+                  <div className="global-search-item-body">
+                    <div className="global-search-item-top">
+                      <span className="global-search-item-title">{item.title}</span>
+                      <span className="global-search-type-badge">
+                        {t(`global_search_type_${item.type}`)}
+                      </span>
+                    </div>
+                    <div className="global-search-item-meta">
+                      <span
+                        className="global-search-course-chip"
+                        style={{
+                          borderColor: `${item.courseColor}55`,
+                          backgroundColor: `${item.courseColor}1a`,
+                        }}
+                      >
+                        <span
+                          className="global-search-course-dot"
+                          style={{ backgroundColor: item.courseColor }}
+                        />
+                        <span>{item.courseName}</span>
+                      </span>
+                      {item.sectionName && (
+                        <span className="global-search-section-label">{item.sectionName}</span>
+                      )}
+                      {dueLabel && (
+                        <span className="global-search-date-meta">
+                          {t('global_search_due_prefix')} {dueLabel}
+                        </span>
+                      )}
+                      {item.type === 'recording' && (recDateLabel || item.hostName) && (
+                        <span className="global-search-date-meta">
+                          {[recDateLabel, item.hostName].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div className="global-search-footer">
+          <span className="global-search-hint-pair">
+            <kbd>↑</kbd><kbd>↓</kbd> {t('global_search_nav_hint')}
+          </span>
+          <span className="global-search-hint-pair">
+            <kbd>Enter</kbd> {t('global_search_open_hint')}
+          </span>
+          <span className="global-search-hint-pair">
+            <kbd>Esc</kbd> {t('global_search_close_hint')}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 9. NON-BLOCKING PERSONALIZED SPOTLIGHT TOUR (#49)
 interface TourOverlayProps {
   step: number;
   setStep: (s: number) => void;
   onClose: () => void;
   t: (key: any) => string;
   lang: 'he' | 'en';
+  nextDeadline?: { title: string; courseName: string } | null;
+  unwatchedRecordingsCount?: number;
+  isMac?: boolean;
 }
 
-function TourOverlay({ step, setStep, onClose, t, lang }: TourOverlayProps) {
+function TourOverlay({
+  step,
+  setStep,
+  onClose,
+  t,
+  lang,
+  nextDeadline,
+  unwatchedRecordingsCount = 0,
+  isMac = false,
+}: TourOverlayProps) {
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
+
   const steps: {
     icon: React.ReactNode;
     title: string;
-    tag: string;
     desc: string;
-    chips: string[];
   }[] = [
-      {
-        icon: <DashboardIcon size={22} />,
-        title: t('tour_welcome_title'),
-        tag: t('tour_welcome_tag'),
-        desc: t('tour_welcome_desc'),
-        chips: lang === 'he' ? ['מודל את"א', 'ללא שרת', 'פרטיות מלאה'] : ['TAU Moodle', 'Decentralized', 'Zero Server'],
-      },
-      {
-        icon: <SyncIcon size={22} />,
-        title: t('tour_sync_btn_title'),
-        tag: t('tour_sync_btn_tag'),
-        desc: t('tour_sync_btn_desc'),
-        chips: lang === 'he' ? ['סנכרון מיידי', 'חלונית מתקפלת', 'Google Tasks'] : ['Live Sync', 'Collapsible Dock', 'Google Tasks'],
-      },
-      {
-        icon: <AssignmentsIcon size={22} />,
-        title: t('tour_next_task_title'),
-        tag: t('tour_next_task_tag'),
-        desc: t('tour_next_task_desc'),
-        chips: lang === 'he' ? ['חלונית פרטים חיה', 'השלמות פאנופטו', 'הסרת משימות'] : ['Live Split Pane', 'Panopto Catch-Up', 'Dismiss Tasks'],
-      },
-      {
-        icon: <VideoIcon size={22} />,
-        title: t('tour_tasks_actions_title'),
-        tag: t('tour_tasks_actions_tag'),
-        desc: t('tour_tasks_actions_desc'),
-        chips: lang === 'he' ? ['מפגשי Zoom חיים', 'תצוגת כרטיסים / רשימה', 'חישוב פערים נקי'] : ['Live Zoom Strip', 'Cards & List Views', 'Filtered Gaps'],
-      },
-      {
-        icon: <BookOpenIcon size={22} />,
-        title: t('tour_courses_custom_title'),
-        tag: t('tour_courses_custom_tag'),
-        desc: t('tour_courses_custom_desc'),
-        chips: lang === 'he' ? ['כינויים וצבעים', 'מיפוי מרצים ומתרגלים', 'מעקב סמסטריאלי'] : ['Nicknames & Colors', 'Lecturer & TA Mapping', 'Semester Tracking'],
-      },
-      {
-        icon: <FolderIcon size={22} />,
-        title: t('tour_zoom_visibility_title'),
-        tag: t('tour_zoom_visibility_tag'),
-        desc: t('tour_zoom_visibility_desc'),
-        chips: lang === 'he' ? ['הורדת תיקיות כ-ZIP', 'פתיחת קבצים במחשב', 'עקוב אחרי מנחה'] : ['Folder ZIP Download', 'Open PC Files', 'Track This Host'],
-      },
-      {
-        icon: <CheckIcon size={22} />,
-        title: t('tour_tab_assignments_title'),
-        tag: t('tour_tab_assignments_tag'),
-        desc: t('tour_tab_assignments_desc'),
-        chips: lang === 'he' ? ['חיפוש מיידי', '4 מסנני סטטוס', 'חלון חסד להגשה'] : ['Instant Search', '4 Status Filters', 'Grace Period Clocks'],
-      },
-      {
-        icon: <GradesIcon size={22} />,
-        title: t('tour_tab_grades_title'),
-        tag: t('tour_tab_grades_tag'),
-        desc: t('tour_tab_grades_desc'),
-        chips: lang === 'he' ? ['ממוצע משוקלל', 'פירוט רכיבים', 'סנכרון ישיר ממודל'] : ['Weighted GPA', 'Components Breakdown', 'Direct Moodle Sync'],
-      },
-      {
-        icon: <SettingsIcon size={22} />,
-        title: t('tour_google_tasks_title'),
-        tag: t('tour_google_tasks_tag'),
-        desc: t('tour_google_tasks_desc'),
-        chips: lang === 'he' ? ['סנכרון תיקייה מקומית', 'Google Tasks דו-כיווני', '4 ערכות נושא'] : ['Local Folder Sync', '2-Way Google Tasks', '4 Themes'],
-      },
-      {
-        icon: <AboutIcon size={22} />,
-        title: t('tour_finish_title'),
-        tag: t('tour_finish_tag'),
-        desc: t('tour_finish_desc'),
-        chips: lang === 'he' ? ['הפעלה מחדש מ"אודות"', 'קיצורי מקלדת', 'משוב ב-GitHub'] : ['Restart via About', 'Keyboard Shortcuts', 'GitHub Feedback'],
-      },
-    ];
+    {
+      icon: <AssignmentsIcon size={18} />,
+      title: t('tour_step1_title'),
+      desc: nextDeadline
+        ? t('tour_step1_desc_personal')
+            .replace('{title}', nextDeadline.title)
+            .replace('{course}', nextDeadline.courseName)
+        : t('tour_step1_desc_empty'),
+    },
+    {
+      icon: <VideoIcon size={18} />,
+      title: t('tour_step2_title'),
+      desc:
+        unwatchedRecordingsCount > 0
+          ? t('tour_step2_desc_personal').replace('{count}', String(unwatchedRecordingsCount))
+          : t('tour_step2_desc_empty'),
+    },
+    {
+      icon: (
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+      ),
+      title: t('tour_step3_title'),
+      desc: t('tour_step3_desc').replace('{shortcut}', shortcutLabel),
+    },
+    {
+      icon: (
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+          <line x1="16" y1="2" x2="16" y2="6" />
+          <line x1="8" y1="2" x2="8" y2="6" />
+          <line x1="3" y1="10" x2="21" y2="10" />
+        </svg>
+      ),
+      title: t('tour_step4_title'),
+      desc: t('tour_step4_desc'),
+    },
+    {
+      icon: <GradesIcon size={18} />,
+      title: t('tour_step5_title'),
+      desc: t('tour_step5_desc'),
+    },
+    {
+      icon: <SyncIcon size={18} />,
+      title: t('tour_step6_title'),
+      desc: t('tour_step6_desc'),
+    },
+    {
+      icon: <SettingsIcon size={18} />,
+      title: t('tour_step7_title'),
+      desc: t('tour_step7_desc'),
+    },
+  ];
 
-  const currentStep = steps[step] || steps[0];
-  const isHighlightStep = step >= 1 && step <= 8;
+  const safeStep = Math.max(0, Math.min(step, steps.length - 1));
+  const currentStep = steps[safeStep];
 
-  // Auto-scroll to highlighted element with smooth animation
+  // Auto-scroll highlighted target into view cleanly
   useEffect(() => {
-    if (isHighlightStep) {
-      const timer = setTimeout(() => {
-        const highlightedEl = document.querySelector('.tour-highlight');
-        if (highlightedEl) {
-          highlightedEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }, 160);
-      return () => clearTimeout(timer);
-    }
-  }, [step, isHighlightStep]);
+    const timer = setTimeout(() => {
+      const highlightedEl = document.querySelector('.tour-highlight');
+      if (highlightedEl) {
+        highlightedEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 140);
+    return () => clearTimeout(timer);
+  }, [safeStep]);
 
-  // Keyboard navigation
+  // Keyboard navigation: Esc, ArrowRight, ArrowLeft (RTL-aware)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -13344,114 +13969,99 @@ function TourOverlay({ step, setStep, onClose, t, lang }: TourOverlayProps) {
 
       if (isNextKey) {
         e.preventDefault();
-        if (step < steps.length - 1) {
-          setStep(step + 1);
+        if (safeStep < steps.length - 1) {
+          setStep(safeStep + 1);
         } else {
           onClose();
         }
       } else if (isBackKey) {
         e.preventDefault();
-        if (step > 0) {
-          setStep(step - 1);
+        if (safeStep > 0) {
+          setStep(safeStep - 1);
         }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [step, lang, onClose, setStep, steps.length]);
+  }, [safeStep, lang, onClose, setStep, steps.length]);
 
   const handleNext = () => {
-    if (step < steps.length - 1) {
-      setStep(step + 1);
+    if (safeStep < steps.length - 1) {
+      setStep(safeStep + 1);
     } else {
       onClose();
     }
   };
 
   const handleBack = () => {
-    if (step > 0) {
-      setStep(step - 1);
+    if (safeStep > 0) {
+      setStep(safeStep - 1);
     }
   };
 
   return (
-    <div className={`tour-overlay ${isHighlightStep ? 'highlight-mode' : ''}`} dir={lang === 'he' ? 'rtl' : 'ltr'}>
-      <div className="tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-step-title">
-        {/* Segmented Stepper */}
-        <div className="tour-stepper" aria-label={`Step ${step + 1} of ${steps.length}`}>
-          {steps.map((_, idx) => (
-            <div
-              key={idx}
-              className={`tour-stepper-bar ${idx < step ? 'completed' : ''} ${idx === step ? 'active' : ''}`}
-              onClick={() => setStep(idx)}
-              title={`${idx + 1}. ${steps[idx].title}`}
-            />
-          ))}
-        </div>
-
-        {/* Header with Tag & Icon Badge */}
-        <div className="tour-header">
-          <div className="tour-badge-group">
-            <span className="tour-icon-badge">{currentStep.icon}</span>
-            <div className="tour-badge-text">
-              <span className="tour-tag-pill">{currentStep.tag}</span>
-              <span className="tour-step-indicator">{step + 1} / {steps.length}</span>
+    <div className="tour-spotlight-overlay" dir={lang === 'he' ? 'rtl' : 'ltr'}>
+      <div
+        className="tour-spotlight-card"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby="tour-step-title"
+      >
+        <div className="tour-spotlight-header">
+          <div className="tour-spotlight-title-group">
+            <span className="tour-spotlight-icon">{currentStep.icon}</span>
+            <div>
+              <h3 id="tour-step-title" className="tour-spotlight-title">{currentStep.title}</h3>
+              <span className="tour-spotlight-counter">{safeStep + 1} / {steps.length}</span>
             </div>
           </div>
           <button
+            type="button"
             className="tour-close-btn"
             onClick={onClose}
             aria-label={t('tour_skip')}
             title={t('tour_skip')}
           >
-            ✕
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
           </button>
         </div>
 
-        {/* Step Title & Body */}
-        <div className="tour-body">
-          <h3 id="tour-step-title" className="tour-title">{currentStep.title}</h3>
-          <p className="tour-desc">{currentStep.desc}</p>
-        </div>
+        <p className="tour-spotlight-desc">{currentStep.desc}</p>
 
-        {/* Feature Chips */}
-        {currentStep.chips && currentStep.chips.length > 0 && (
-          <div className="tour-chips-container">
-            {currentStep.chips.map((chip, cIdx) => (
-              <span key={cIdx} className="tour-chip">
-                {chip}
-              </span>
+        <div className="tour-spotlight-footer">
+          <div className="tour-dots" role="tablist" aria-label={`Step ${safeStep + 1} of ${steps.length}`}>
+            {steps.map((s, idx) => (
+              <button
+                key={idx}
+                type="button"
+                role="tab"
+                aria-selected={idx === safeStep}
+                className={`tour-dot ${idx === safeStep ? 'active' : ''} ${idx < safeStep ? 'completed' : ''}`}
+                onClick={() => setStep(idx)}
+                title={`${idx + 1}. ${s.title}`}
+                aria-label={`${idx + 1}. ${s.title}`}
+              />
             ))}
           </div>
-        )}
 
-        {/* Keyboard hints banner */}
-        <div className="tour-keyboard-hint-row">
-          <span className="tour-key-badge">{lang === 'he' ? '←' : '→'}</span>
-          <span className="tour-key-badge">{lang === 'he' ? '→' : '←'}</span>
-          <span className="tour-key-badge">Esc</span>
-          <span className="tour-hint-text">{t('tour_keyboard_hint')}</span>
-        </div>
-
-        {/* Action Footer */}
-        <div className="tour-footer">
-          <button className="secondary-btn btn-sm" onClick={onClose}>
-            {t('tour_skip')}
-          </button>
-
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-            {step > 0 && (
-              <button className="secondary-btn btn-sm" onClick={handleBack}>
+          <div className="tour-spotlight-actions">
+            <button type="button" className="tour-skip-link" onClick={onClose}>
+              {t('tour_skip')}
+            </button>
+            {safeStep > 0 && (
+              <button type="button" className="secondary-btn btn-sm" onClick={handleBack}>
                 {t('tour_back')}
               </button>
             )}
-            <button className="primary-btn btn-sm" onClick={handleNext}>
-              {step === steps.length - 1 ? t('tour_finish') : t('tour_next')}
+            <button type="button" className="primary-btn btn-sm" onClick={handleNext}>
+              {safeStep === steps.length - 1 ? t('tour_finish') : t('tour_next')}
             </button>
           </div>
         </div>
-
       </div>
     </div>
   );
