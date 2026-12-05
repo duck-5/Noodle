@@ -3027,11 +3027,16 @@ export default function App() {
     []
   );
 
-  // Issue #49: Trigger personalized spotlight tour only once real synced data has loaded after onboarding
+  // Issue #49: Trigger personalized spotlight tour only once real synced items have loaded after onboarding
   useEffect(() => {
+    const hasSyncedItems =
+      (syncResult?.courses?.length || 0) > 0 ||
+      assignmentsList.length > 0 ||
+      recordingsList.length > 0;
     if (
       onboardingStep === 3 &&
       syncResult &&
+      hasSyncedItems &&
       !isSyncing &&
       !loading &&
       !tourCompleted &&
@@ -3040,19 +3045,41 @@ export default function App() {
       setShowTour(true);
       setTourStep(0);
     }
-  }, [onboardingStep, syncResult, isSyncing, loading, tourCompleted, showTour]);
+  }, [
+    onboardingStep,
+    syncResult,
+    assignmentsList.length,
+    recordingsList.length,
+    isSyncing,
+    loading,
+    tourCompleted,
+    showTour,
+  ]);
 
-  // Issue #52: Global Ctrl+K / Cmd+K shortcut to open Global Instant Search Modal
+  // Issue #52: Global search shortcut ('/' anywhere outside inputs, Alt+K, or Ctrl/Cmd+K)
   useEffect(() => {
     if (onboardingStep !== 3) return;
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget =
+        !!target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      const isSlash = !isTypingTarget && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '/' || e.code === 'Slash');
+      const isAltK = e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
+      const isCtrlOrCmdK = (e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
+
+      if (isSlash || isAltK || isCtrlOrCmdK) {
         e.preventDefault();
-        setGlobalSearchOpen((prev) => !prev);
+        e.stopPropagation();
+        setGlobalSearchOpen((prev) => (isSlash ? true : !prev));
       }
     };
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('keydown', handleGlobalKeyDown, true);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown, true);
   }, [onboardingStep]);
 
   // Issue #53: Compute "What's New Since Your Last Visit" diff whenever syncResult is available
@@ -3139,19 +3166,49 @@ export default function App() {
     const watchedSet = new Set(settings?.watchedRecordings || []);
     const hiddenRecSet = new Set(settings?.hiddenRecordings || []);
     const trackedSet = new Set(trackedCourseIds);
-    const unwatchedRecordingsCount = recordingsList.filter(
-      (r) =>
-        r?.id &&
-        trackedSet.has(r.courseId) &&
-        !watchedSet.has(r.id) &&
-        !hiddenRecSet.has(r.id)
-    ).length;
+    let unwatchedRecordingsCount = 0;
+    if (settings?.panoptoEnabled !== false) {
+      const recsByCourse = new Map<number, PanoptoRecording[]>();
+      for (const r of recordingsList) {
+        if (!r?.id || !trackedSet.has(r.courseId) || hiddenRecSet.has(r.id)) continue;
+        const list = recsByCourse.get(r.courseId);
+        if (list) list.push(r);
+        else recsByCourse.set(r.courseId, [r]);
+      }
+      for (const [cid, list] of recsByCourse.entries()) {
+        const staffEntries =
+          settings?.coursesPanoptoStaff?.[cid] ||
+          (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(cid)];
+        const { visible } = partitionPanoptoRecordingsByTrackedHosts(list, staffEntries);
+        for (const r of visible) {
+          if (!watchedSet.has(r.id)) unwatchedRecordingsCount += 1;
+        }
+      }
+    }
 
-    return { nextDeadline, unwatchedRecordingsCount };
+    const sampleRaw =
+      nextTask?.name ||
+      assignmentsList.find((a) => !isActivityHidden(a, settings?.hiddenAssignments))?.name ||
+      (syncResult?.files || []).find((f) => f?.fileName && trackedSet.has(f.courseId))?.fileName ||
+      '';
+    const sampleCleaned = sampleRaw
+      .replace(/\.[a-z0-9]{2,5}$/i, '')
+      .trim()
+      .split(/\s+/)
+      .slice(0, 3)
+      .join(' ')
+      .slice(0, 24)
+      .trim();
+    const sampleSearchTerm = sampleCleaned.length >= 2 ? sampleCleaned : null;
+
+    return { nextDeadline, unwatchedRecordingsCount, sampleSearchTerm };
   }, [
     assignmentsList,
     recordingsList,
+    syncResult?.files,
     trackedCourseIds,
+    settings?.panoptoEnabled,
+    settings?.coursesPanoptoStaff,
     settings?.hiddenAssignments,
     settings?.completedAssignments,
     settings?.uncompletedAssignments,
@@ -3692,6 +3749,38 @@ export default function App() {
     }
   };
 
+  const hasSyncedItems =
+    (syncResult?.courses?.length || 0) > 0 ||
+    assignmentsList.length > 0 ||
+    recordingsList.length > 0;
+
+  if (onboardingStep === 3 && !hasSyncedItems && (isSyncing || loading)) {
+    const splashPct = Math.max(6, Math.min(99, Math.round(syncState?.percent || 0)));
+    const stageLabel = syncState?.message || t('first_sync_splash_subtitle');
+    return (
+      <div className="first-sync-splash-page" dir={currentLang === 'he' ? 'rtl' : 'ltr'}>
+        <div className="first-sync-splash-card glass-panel">
+          <img src={logoImg} alt="Noodle" className="first-sync-splash-logo" />
+          <h2 className="first-sync-splash-title">{t('first_sync_splash_title')}</h2>
+          <p className="first-sync-splash-subtitle">{stageLabel}</p>
+          <div
+            className="first-sync-splash-bar-track"
+            role="progressbar"
+            aria-valuenow={splashPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <div className="first-sync-splash-bar-fill" style={{ width: `${splashPct}%` }} />
+          </div>
+          <div className="first-sync-splash-meta">
+            <span>{splashPct}%</span>
+            <span>{t('first_sync_splash_note')}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <LocalFilesContext.Provider value={localFilesCtxValue}>
       <div className={`dashboard-layout ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`} dir={currentLang === 'he' ? 'rtl' : 'ltr'}>
@@ -3885,7 +3974,7 @@ export default function App() {
                   className={`header-search-trigger ${tourStep === 2 ? 'tour-highlight' : ''}`}
                   onClick={() => setGlobalSearchOpen(true)}
                   aria-label={t('global_search_placeholder')}
-                  title={`${t('global_search_placeholder')} (${isMac ? '⌘K' : 'Ctrl+K'})`}
+                  title={`${t('global_search_placeholder')} (/ · Alt+K)`}
                 >
                   <svg
                     className="header-search-icon"
@@ -3903,7 +3992,7 @@ export default function App() {
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                   </svg>
                   <span className="header-search-placeholder">{t('global_search_placeholder')}</span>
-                  <kbd className="header-search-kbd">{isMac ? '⌘K' : 'Ctrl+K'}</kbd>
+                  <kbd className="header-search-kbd">/</kbd>
                 </button>
                 <div className="header-actions" style={{ position: 'relative', display: 'flex', gap: '0.65rem', alignItems: 'center' }}>
                   <span className="header-last-synced">
@@ -4598,6 +4687,7 @@ export default function App() {
             lang={currentLang}
             nextDeadline={tourPersonalization.nextDeadline}
             unwatchedRecordingsCount={tourPersonalization.unwatchedRecordingsCount}
+            sampleSearchTerm={tourPersonalization.sampleSearchTerm}
             isMac={isMac}
           />
         )}
@@ -5822,10 +5912,12 @@ interface MultiHostCoursePrompt {
   courseId: number;
   rawCourseName: string;
   totalRecordings: number;
+  selectedCount: number;
   hosts: Array<{
     hostName: string;
     recordingType: PanoptoRecordingType;
     count: number;
+    isSelected: boolean;
   }>;
 }
 
@@ -5855,6 +5947,7 @@ function getMultiHostCoursePrompts(
   recordings: PanoptoRecording[],
   coursesPanoptoStaff: Record<number, CoursePanoptoStaffEntry[]> | undefined,
   dismissedCourseIds: Set<number>,
+  activeEditingCourseIds?: Set<number>,
   maxCourses?: number
 ): MultiHostCoursePrompt[] {
   const byCourse = new Map<
@@ -5862,6 +5955,7 @@ function getMultiHostCoursePrompts(
     {
       rawCourseName: string;
       totalRecordings: number;
+      configuredStaff: CoursePanoptoStaffEntry[];
       hostMap: Map<string, { hostName: string; lectureCount: number; recitationCount: number; total: number }>;
     }
   >();
@@ -5875,14 +5969,17 @@ function getMultiHostCoursePrompts(
     if (dismissedCourseIds.has(rec.courseId)) continue;
     const configuredStaff =
       coursesPanoptoStaff?.[rec.courseId] ||
-      (coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(rec.courseId)];
-    if (Array.isArray(configuredStaff) && configuredStaff.length > 0) continue;
+      (coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(rec.courseId)] ||
+      [];
+    const isActivelyEditing = Boolean(activeEditingCourseIds?.has(rec.courseId));
+    if (Array.isArray(configuredStaff) && configuredStaff.length > 0 && !isActivelyEditing) continue;
 
     let entry = byCourse.get(rec.courseId);
     if (!entry) {
       entry = {
         rawCourseName: rec.courseName || `Course ${rec.courseId}`,
         totalRecordings: 0,
+        configuredStaff: Array.isArray(configuredStaff) ? configuredStaff : [],
         hostMap: new Map(),
       };
       byCourse.set(rec.courseId, entry);
@@ -5902,17 +5999,33 @@ function getMultiHostCoursePrompts(
   const prompts: MultiHostCoursePrompt[] = [];
   for (const [courseId, entry] of byCourse.entries()) {
     if (entry.hostMap.size <= 1) continue;
+    const selectedNorms = new Set(
+      entry.configuredStaff
+        .flatMap((s) => [s.panoptoName, s.moodleName].filter(Boolean) as string[])
+        .map((n) => normalizePersonName(n))
+        .filter(Boolean)
+    );
     const hosts = Array.from(entry.hostMap.values())
-      .sort((a, b) => b.total - a.total || a.hostName.localeCompare(b.hostName))
-      .map((h) => ({
-        hostName: h.hostName,
-        recordingType: (h.recitationCount > h.lectureCount ? 'Recitation' : 'Lecture') as PanoptoRecordingType,
-        count: h.total,
-      }));
+      .sort((a, b) => {
+        const aRec = a.recitationCount > a.lectureCount ? 1 : 0;
+        const bRec = b.recitationCount > b.lectureCount ? 1 : 0;
+        if (aRec !== bRec) return aRec - bRec;
+        return b.total - a.total || a.hostName.localeCompare(b.hostName);
+      })
+      .map((h) => {
+        const norm = normalizePersonName(h.hostName);
+        return {
+          hostName: h.hostName,
+          recordingType: (h.recitationCount > h.lectureCount ? 'Recitation' : 'Lecture') as PanoptoRecordingType,
+          count: h.total,
+          isSelected: Boolean(norm && selectedNorms.has(norm)),
+        };
+      });
     prompts.push({
       courseId,
       rawCourseName: entry.rawCourseName,
       totalRecordings: entry.totalRecordings,
+      selectedCount: hosts.filter((h) => h.isSelected).length,
       hosts,
     });
   }
@@ -6035,14 +6148,31 @@ function DashboardTab({
     }
   });
   const [dismissedLecturerCourseIds, setDismissedLecturerCourseIds] = useState<Set<number>>(() => loadDismissedLecturerPromptIds());
+  const [editingLecturerCourseIds, setEditingLecturerCourseIds] = useState<Set<number>>(() => new Set());
 
   const handleDismissLecturerPrompt = (courseId: number) => {
+    setEditingLecturerCourseIds((prev) => {
+      if (!prev.has(courseId)) return prev;
+      const next = new Set(prev);
+      next.delete(courseId);
+      return next;
+    });
     setDismissedLecturerCourseIds((prev) => {
       const next = new Set(prev);
       next.add(courseId);
       saveDismissedLecturerPromptIds(next);
       return next;
     });
+  };
+
+  const handleTogglePromptHost = (courseId: number, hostName: string, recordingType: PanoptoRecordingType) => {
+    setEditingLecturerCourseIds((prev) => {
+      if (prev.has(courseId)) return prev;
+      const next = new Set(prev);
+      next.add(courseId);
+      return next;
+    });
+    onToggleTrackHost?.(courseId, hostName, recordingType);
   };
 
   const displayCourseIds = useMemo(() => {
@@ -6182,6 +6312,7 @@ function DashboardTab({
       trackedNonHidden,
       settings?.coursesPanoptoStaff,
       dismissedLecturerCourseIds,
+      editingLecturerCourseIds,
       2
     );
   }, [
@@ -6192,6 +6323,7 @@ function DashboardTab({
     settings?.hiddenRecordings,
     settings?.coursesPanoptoStaff,
     dismissedLecturerCourseIds,
+    editingLecturerCourseIds,
   ]);
 
   // Semester progress calculation across Assignments, Recordings, and Total
@@ -6812,29 +6944,45 @@ function DashboardTab({
                           <span className="course-color-dot" style={{ backgroundColor: courseColor }} />
                           <span>{t('pick_lecturer_prompt').replace('{course}', courseName)}</span>
                         </span>
-                        <button
-                          type="button"
-                          className="lecturer-picker-dismiss"
-                          title={t('pick_lecturer_dismiss')}
-                          aria-label={t('pick_lecturer_dismiss')}
-                          onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
-                        >
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <line x1="18" y1="6" x2="6" y2="18" />
-                            <line x1="6" y1="6" x2="18" y2="18" />
-                          </svg>
-                        </button>
+                        <div className="lecturer-picker-actions">
+                          {prompt.selectedCount > 0 && (
+                            <button
+                              type="button"
+                              className="lecturer-picker-done-btn"
+                              onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                            >
+                              {t('pick_lecturer_done')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="lecturer-picker-dismiss"
+                            title={t('pick_lecturer_dismiss')}
+                            aria-label={t('pick_lecturer_dismiss')}
+                            onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <line x1="18" y1="6" x2="6" y2="18" />
+                              <line x1="6" y1="6" x2="18" y2="18" />
+                            </svg>
+                          </button>
+                        </div>
                       </div>
                       <div className="lecturer-picker-chips">
                         {prompt.hosts.map((host) => (
                           <button
                             key={host.hostName}
                             type="button"
-                            className="lecturer-picker-chip"
-                            onClick={() => onToggleTrackHost(prompt.courseId, host.hostName, host.recordingType)}
+                            className={`lecturer-picker-chip${host.isSelected ? ' is-selected' : ''}`}
+                            aria-pressed={host.isSelected}
+                            onClick={() => handleTogglePromptHost(prompt.courseId, host.hostName, host.recordingType)}
                             title={t('panopto_track_host')}
                           >
+                            {host.isSelected && <CheckIcon size={11} />}
                             <span>{host.hostName}</span>
+                            <span className={`lecturer-picker-role-tag ${host.recordingType === 'Recitation' ? 'is-recitation' : 'is-lecture'}`}>
+                              {host.recordingType === 'Recitation' ? t('panopto_recitation_short') : t('panopto_lecture_short')}
+                            </span>
                             <span className="lecturer-picker-chip-count">{host.count}</span>
                           </button>
                         ))}
@@ -8571,14 +8719,31 @@ function RecordingsTab({
     }
   });
   const [dismissedLecturerCourseIds, setDismissedLecturerCourseIds] = useState<Set<number>>(() => loadDismissedLecturerPromptIds());
+  const [editingLecturerCourseIds, setEditingLecturerCourseIds] = useState<Set<number>>(() => new Set());
 
   const handleDismissLecturerPrompt = (courseId: number) => {
+    setEditingLecturerCourseIds((prev) => {
+      if (!prev.has(courseId)) return prev;
+      const next = new Set(prev);
+      next.delete(courseId);
+      return next;
+    });
     setDismissedLecturerCourseIds((prev) => {
       const next = new Set(prev);
       next.add(courseId);
       saveDismissedLecturerPromptIds(next);
       return next;
     });
+  };
+
+  const handleTogglePromptHost = (courseId: number, hostName: string, recordingType: PanoptoRecordingType) => {
+    setEditingLecturerCourseIds((prev) => {
+      if (prev.has(courseId)) return prev;
+      const next = new Set(prev);
+      next.add(courseId);
+      return next;
+    });
+    onToggleTrackHost?.(courseId, hostName, recordingType);
   };
 
   const watchedSet = useMemo(() => new Set(settings?.watchedRecordings || []), [settings?.watchedRecordings]);
@@ -8600,7 +8765,8 @@ function RecordingsTab({
     return getMultiHostCoursePrompts(
       scoped,
       settings?.coursesPanoptoStaff,
-      dismissedLecturerCourseIds
+      dismissedLecturerCourseIds,
+      editingLecturerCourseIds
     );
   }, [
     onToggleTrackHost,
@@ -8609,6 +8775,7 @@ function RecordingsTab({
     selectedCourseFilter,
     settings?.coursesPanoptoStaff,
     dismissedLecturerCourseIds,
+    editingLecturerCourseIds,
   ]);
 
   // Partition tracked recordings by course host filters + manual hidden list
@@ -9175,29 +9342,45 @@ function RecordingsTab({
                     <span className="course-color-dot" style={{ backgroundColor: courseColor }} />
                     <span>{t('pick_lecturer_prompt').replace('{course}', courseName)}</span>
                   </span>
-                  <button
-                    type="button"
-                    className="lecturer-picker-dismiss"
-                    title={t('pick_lecturer_dismiss')}
-                    aria-label={t('pick_lecturer_dismiss')}
-                    onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
+                  <div className="lecturer-picker-actions">
+                    {prompt.selectedCount > 0 && (
+                      <button
+                        type="button"
+                        className="lecturer-picker-done-btn"
+                        onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                      >
+                        {t('pick_lecturer_done')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="lecturer-picker-dismiss"
+                      title={t('pick_lecturer_dismiss')}
+                      aria-label={t('pick_lecturer_dismiss')}
+                      onClick={() => handleDismissLecturerPrompt(prompt.courseId)}
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
                 <div className="lecturer-picker-chips">
                   {prompt.hosts.map((host) => (
                     <button
                       key={host.hostName}
                       type="button"
-                      className="lecturer-picker-chip"
-                      onClick={() => onToggleTrackHost(prompt.courseId, host.hostName, host.recordingType)}
+                      className={`lecturer-picker-chip${host.isSelected ? ' is-selected' : ''}`}
+                      aria-pressed={host.isSelected}
+                      onClick={() => handleTogglePromptHost(prompt.courseId, host.hostName, host.recordingType)}
                       title={t('panopto_track_host')}
                     >
+                      {host.isSelected && <CheckIcon size={11} />}
                       <span>{host.hostName}</span>
+                      <span className={`lecturer-picker-role-tag ${host.recordingType === 'Recitation' ? 'is-recitation' : 'is-lecture'}`}>
+                        {host.recordingType === 'Recitation' ? t('panopto_recitation_short') : t('panopto_lecture_short')}
+                      </span>
                       <span className="lecturer-picker-chip-count">{host.count}</span>
                     </button>
                   ))}
@@ -13865,6 +14048,7 @@ interface TourOverlayProps {
   lang: 'he' | 'en';
   nextDeadline?: { title: string; courseName: string } | null;
   unwatchedRecordingsCount?: number;
+  sampleSearchTerm?: string | null;
   isMac?: boolean;
 }
 
@@ -13876,9 +14060,9 @@ function TourOverlay({
   lang,
   nextDeadline,
   unwatchedRecordingsCount = 0,
-  isMac = false,
+  sampleSearchTerm = null,
+  isMac: _isMac = false,
 }: TourOverlayProps) {
-  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
 
   const steps: {
     icon: React.ReactNode;
@@ -13910,7 +14094,11 @@ function TourOverlay({
         </svg>
       ),
       title: t('tour_step3_title'),
-      desc: t('tour_step3_desc').replace('{shortcut}', shortcutLabel),
+      desc: sampleSearchTerm
+        ? t('tour_step3_desc_personal')
+            .replace('{shortcut}', '/')
+            .replace('{query}', sampleSearchTerm)
+        : t('tour_step3_desc').replace('{shortcut}', '/'),
     },
     {
       icon: (

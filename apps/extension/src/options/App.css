@@ -7905,6 +7905,55 @@ body.theme-noodle .dashboard-alert-chip-btn {
   transform: translateY(-1px);
 }
 
+.lecturer-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.lecturer-picker-done-btn {
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: #ffffff;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.lecturer-picker-done-btn:hover {
+  opacity: 0.9;
+}
+
+.lecturer-picker-chip.is-selected {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.lecturer-picker-chip.is-selected .lecturer-picker-chip-count,
+.lecturer-picker-chip.is-selected .lecturer-picker-role-tag {
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.lecturer-picker-role-tag {
+  font-size: 0.64rem;
+  font-weight: 600;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background: rgba(var(--primary-rgb, 99, 102, 241), 0.14);
+  color: var(--text-muted);
+}
+
+.lecturer-picker-role-tag.is-recitation {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+
 .lecturer-picker-chip-count {
   font-size: 0.68rem;
   color: var(--text-muted);
@@ -7927,6 +7976,83 @@ body.theme-noodle .lecturer-picker-chip:hover {
 
 body.theme-noodle .lecturer-picker-pill + .lecturer-picker-pill {
   border-top-color: rgba(194, 112, 68, 0.18);
+}
+
+/* =====================================================
+   First-Sync Welcome Splash
+   ===================================================== */
+.first-sync-splash-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+  background: var(--bg-dark);
+}
+
+.first-sync-splash-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 2.25rem 2rem;
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.75rem;
+}
+
+.first-sync-splash-logo {
+  width: 84px;
+  height: 84px;
+  object-fit: contain;
+  margin-bottom: 0.25rem;
+  animation: firstSyncLogoFloat 2.4s ease-in-out infinite;
+}
+
+@keyframes firstSyncLogoFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+.first-sync-splash-title {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.first-sync-splash-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  min-height: 1.35rem;
+}
+
+.first-sync-splash-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(var(--primary-rgb, 99, 102, 241), 0.14);
+  overflow: hidden;
+  margin-top: 0.5rem;
+}
+
+.first-sync-splash-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 0.35s ease;
+}
+
+.first-sync-splash-meta {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* =====================================================
