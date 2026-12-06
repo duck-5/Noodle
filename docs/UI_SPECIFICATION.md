@@ -156,7 +156,7 @@ A full-page Panopto recording feed complementing the Assignments tab (`Recording
 * **Filter Bar**:
   - **Search & Course Selector**: Text filter matching recording title, host name, section name, or course name paired with a course `<select>` (`All Courses` + tracked courses).
   - **5 Filter Checkboxes**: `Unwatched` (`טרם נצפו`, default checked), `Watched` (`נצפו`), `Lectures` (`הרצאות`, default checked), `Recitations` (`תרגולים`, default checked), and `Hidden` (`מוסתרים`).
-  - **Calendar View Toggle**: Toggles the split-pane `ScheduleCalendarPane` (persisted via `localStorage.noodle_show_recordings_calendar_view`).
+* **Calendar View Toggle**: Toggles the split-pane `ScheduleCalendarPane` (persisted via `localStorage.noodle_show_recordings_calendar_view`), paired with a subtle contextual **Refresh Recordings** button (`.scoped-refresh-btn`, triggers `SYNC_NOW` with `scope: 'recordings'`) alongside the Assignments tab's **Refresh Assignments** button (`scope: 'assignments'`).
 * **Recording Feed Cards (`.recording-feed-card`)**:
   - Sorted newest-first via `parseRecordingDateToKey(rec.publishedDate)`.
   - Displays a clickable course badge (`onGoToCourse`), Lecture/Recitation `.recording-type-tag`, optional `.badge-hidden-tag`, title, host & published date badges, duration pill (`.recording-duration-badge` formatted as `M:SS` / `H:MM:SS` with `<ClockIcon />` when `durationSeconds > 0`), and optional section label.

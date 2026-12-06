@@ -1,4 +1,4 @@
-import type { SyncResult, CourseStaffMember } from '@tautracker/moodle-client';
+import type { SyncResult, CourseStaffMember, SyncScope } from '@tautracker/moodle-client';
 import type { StoreVersionCheckResult } from './versionChecker.js';
 import browser from 'webextension-polyfill';
 
@@ -68,8 +68,8 @@ export async function fetchEnrolledCoursesOnBackground(
   return sendMessageToBackground({ type: 'FETCH_ENROLLED_COURSES', token });
 }
 
-export async function syncNowOnBackground(): Promise<{ success: boolean; result?: SyncResult; error?: string }> {
-  return sendMessageToBackground({ type: 'SYNC_NOW' });
+export async function syncNowOnBackground(scope: SyncScope = 'all'): Promise<{ success: boolean; result?: SyncResult; error?: string }> {
+  return sendMessageToBackground({ type: 'SYNC_NOW', scope });
 }
 
 export async function syncGoogleTasksOnBackground(

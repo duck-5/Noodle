@@ -6193,6 +6193,48 @@ body.theme-noodle .calendar-toggle-btn.active {
   box-shadow: 0 4px 12px rgba(194, 112, 68, 0.3);
 }
 
+.scoped-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.2s ease;
+}
+
+.scoped-refresh-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.scoped-refresh-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.scoped-refresh-btn.is-syncing svg {
+  animation: spinSync 1s linear infinite;
+}
+
+body.theme-noodle .scoped-refresh-btn {
+  background: rgba(194, 112, 68, 0.08);
+  border-color: rgba(194, 112, 68, 0.25);
+  color: var(--text-primary);
+}
+
+body.theme-noodle .scoped-refresh-btn:hover:not(:disabled) {
+  background: rgba(194, 112, 68, 0.16);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
 .assignments-workspace {
   display: grid;
   grid-template-columns: 1fr;

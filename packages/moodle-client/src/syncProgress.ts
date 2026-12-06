@@ -15,6 +15,8 @@
  *    and result delivery.
  */
 
+export type SyncScope = 'all' | 'assignments' | 'recordings';
+
 export type SyncStage =
   | 'idle'
   | 'init'
@@ -29,6 +31,7 @@ export type SyncStage =
 export interface SyncProgressState {
   percent: number; // Integer 0 - 100
   stage: SyncStage;
+  scope?: SyncScope;
   message: string;
   coursesCompleted: number;
   totalCourses: number;
@@ -72,7 +75,8 @@ export class SmartProgressCalculator {
   constructor(
     totalCourses: number = 0,
     private callback?: SyncProgressCallback,
-    weights?: ProgressStageWeights
+    weights?: ProgressStageWeights,
+    private readonly scope: SyncScope = 'all'
   ) {
     this.totalCourses = Math.max(0, totalCourses);
     this.initTarget = weights?.initTarget ?? 7;
@@ -88,6 +92,7 @@ export class SmartProgressCalculator {
     return {
       percent: this.currentPercent,
       stage: this.stage,
+      scope: this.scope,
       message: this.lastEmittedMessage,
       coursesCompleted: this.coursesCompleted,
       totalCourses: this.totalCourses,

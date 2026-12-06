@@ -2233,3 +2233,18 @@ graph LR
 * **Expected Behavior**:
   1. `release` job exports `outputs.version` matching `steps.meta.outputs.version`.
   2. `publish-chrome-web-store` (`needs: release`, `continue-on-error: true`) checks `CWS_EXTENSION_ID`, `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, and `CWS_REFRESH_TOKEN`, logs an informational notice and skips gracefully if any secret is missing, and otherwise downloads `noodle-release-v<version>` and submits `releases/noodle-v<version>-chrome.zip` via `chrome-webstore-upload-cli upload --auto-publish`.
+
+#### TC-SYNC-SCOPE-01: Scoped Partial Sync (`C1`, `#63`)
+* **Target Components**: `packages/moodle-client/src/syncEngine.ts`, `packages/moodle-client/src/syncProgress.ts`, `apps/extension/src/background/serviceWorker.ts`, `apps/extension/src/shared/messaging.ts`, `apps/extension/src/options/App.tsx`
+* **Expected Behavior**:
+  1. `runSync(..., { scope: 'assignments', cachedAssignments })` fetches assignments, quizzes, grades, and submission statuses while skipping `core_course_get_contents` and Panopto Stage 3, preserving `sectionId`/`sectionName` from `cachedAssignments` (`__tests__/scopedSync.test.ts`).
+  2. `runSync(..., { scope: 'recordings', cachedDiscoveredPanoptoFolders })` skips assignments, quizzes, grades, and `core_course_get_contents`, executing only bootstrap + Panopto Stage 3 (`__tests__/scopedSync.test.ts`).
+  3. `performBackgroundSync` merges scoped results into `cachedSyncResult` without wiping cached files, recordings, or assignments, and restricts Local FS mirroring to `scope === 'all'` and Google Tasks/deadline alerts to `'all' | 'assignments'`.
+  4. Enabling Panopto or widening `panoptoSyncFromDate` triggers `'recordings'` scoped sync when cached data exists; Assignments and Recordings filter bars render contextual `.scoped-refresh-btn` icons without cluttering Dashboard **Sync Now**; `SyncProgressWindow` filters visible stages cleanly to `syncState.scope`.
+
+#### TC-WEB-002: Website Fact-Checking, Full Hebrew Translation & Self-Hosted Feedback Survey
+* **Target Components**: `website/index.html`, `website/app.js`, `website/styles.css`, `website/feedback-server/server.mjs`, `website/feedback-server/Dockerfile`, `website/feedback-server/server.test.mjs`
+* **Expected Behavior**:
+  1. Website copy removes inaccurate MIT license, credit-point/weighted GPA, letter-grade/class-average/rubric, 2-way Google Tasks, `"University"` list, and local-only preference sync claims, adding accurate documentation of Global Search (`/` / `Alt+K`), What's New strip, Semester Progress, Scoped Sync (`C1`), Lecturer/TA filtering with durations, 4 Theme modes, Card-based Settings, and Local Folder Sync across both English and full Hebrew (`data-i18n` / RTL).
+  2. `#feedback` survey validates 1–5 star rating, supports optional topic tags, browser pill, comment, and honeypot, and posts JSON to `POST /api/feedback` (falling back gracefully to a pre-filled `mailto:` link if the endpoint is unreachable).
+  3. `website/feedback-server/server.mjs` persists valid submissions to `feedback.jsonl`, silently ignores honeypot spam, enforces per-IP rate limiting (`429`), rejects bad payloads (`400`), and passes all `node --test` assertions (`website/feedback-server/server.test.mjs`).

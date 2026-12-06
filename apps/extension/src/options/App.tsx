@@ -17,6 +17,7 @@ import type {
   PanoptoRecordingType,
   GroupedCoursesResult,
   SyncProgressState,
+  SyncScope,
 } from '@tautracker/moodle-client';
 import {
   parseTauCourseMetadata,
@@ -574,7 +575,8 @@ function SyncProgressWindow({
         target &&
         !target.closest('.sync-progress-window') &&
         !target.closest('.sync-progress-collapsed') &&
-        !target.closest('.header-sync-btn')
+        !target.closest('.header-sync-btn') &&
+        !target.closest('.scoped-refresh-btn')
       ) {
         onCollapse();
       }
@@ -640,75 +642,73 @@ function SyncProgressWindow({
     );
   }
 
-  const STAGE_ORDER: Record<string, number> = {
-    idle: 0,
-    init: 1,
-    mapping: 2,
-    global_fetch: 3,
-    courses: 4,
-    activities: 5,
-    panopto: 6,
-    finalizing: hasPanopto ? 7 : 6,
-    complete: hasPanopto ? 8 : 7,
-  };
-
-  const currentStageIndex = isComplete
-    ? (hasPanopto ? 8 : 7)
-    : (STAGE_ORDER[currentStage] ?? (isSyncing ? 1 : 0));
-
-  const tasks = [
+  const syncScope: SyncScope = syncState?.scope || 'all';
+  const rawTasks: Array<{ id: string; title: string; subtext?: string }> = [
     {
       id: 'init',
-      order: 1,
       title: t('sync_task_init'),
     },
     {
       id: 'mapping',
-      order: 2,
       title: t('sync_task_mapping'),
     },
-    {
+  ];
+
+  if (syncScope !== 'recordings') {
+    rawTasks.push({
       id: 'global_fetch',
-      order: 3,
       title: t('sync_task_global_fetch'),
-    },
-    {
+    });
+  }
+
+  if (syncScope === 'all') {
+    rawTasks.push({
       id: 'courses',
-      order: 4,
       title: t('sync_task_courses'),
       subtext:
         currentStage === 'courses' && (syncState?.totalCourses || 0) > 0
           ? `${syncState?.coursesCompleted || 0} / ${syncState?.totalCourses} ${t('sync_courses_scanned')}`
           : undefined,
-    },
-    {
+    });
+  }
+
+  if (syncScope !== 'recordings') {
+    rawTasks.push({
       id: 'activities',
-      order: 5,
       title: t('sync_task_activities'),
       subtext:
         currentStage === 'activities' && (syncState?.totalActivities || 0) > 0
           ? `${syncState?.activitiesCompleted || 0} / ${syncState?.totalActivities} ${t('sync_activities_checked')}`
           : undefined,
-    },
-    ...(hasPanopto
-      ? [
-        {
-          id: 'panopto',
-          order: 6,
-          title: t('sync_task_panopto'),
-          subtext:
-            currentStage === 'panopto' && (syncState?.totalPanoptoCourses || 0) > 0
-              ? `${syncState?.panoptoCoursesCompleted || 0} / ${syncState?.totalPanoptoCourses} ${t('sync_panopto_scanned')}`
-              : undefined,
-        },
-      ]
-      : []),
-    {
-      id: 'finalizing',
-      order: hasPanopto ? 7 : 6,
-      title: t('sync_task_finalizing'),
-    },
-  ];
+    });
+  }
+
+  if (syncScope === 'recordings' || (syncScope === 'all' && hasPanopto)) {
+    rawTasks.push({
+      id: 'panopto',
+      title: t('sync_task_panopto'),
+      subtext:
+        currentStage === 'panopto' && (syncState?.totalPanoptoCourses || 0) > 0
+          ? `${syncState?.panoptoCoursesCompleted || 0} / ${syncState?.totalPanoptoCourses} ${t('sync_panopto_scanned')}`
+          : undefined,
+    });
+  }
+
+  rawTasks.push({
+    id: 'finalizing',
+    title: t('sync_task_finalizing'),
+  });
+
+  const tasks = rawTasks.map((item, idx) => ({ ...item, order: idx + 1 }));
+  const STAGE_ORDER: Record<string, number> = {
+    idle: 0,
+    ...Object.fromEntries(tasks.map((task) => [task.id, task.order])),
+    complete: tasks.length + 1,
+  };
+
+  const currentStageIndex = isComplete
+    ? tasks.length + 1
+    : (STAGE_ORDER[currentStage] ?? (isSyncing ? 1 : 0));
 
   return (
     <div
@@ -736,7 +736,13 @@ function SyncProgressWindow({
             </svg>
           )}
           <span className="sync-window-title">
-            {isComplete ? t('sync_success') : syncError ? t('sync_failed') : t('sync_window_title')}
+            {isComplete
+              ? t('sync_success')
+              : syncError
+                ? t('sync_failed')
+                : syncScope === 'recordings'
+                  ? t('sync_window_title_panopto')
+                  : t('sync_window_title')}
           </span>
         </div>
         <button
@@ -2095,13 +2101,13 @@ export default function App() {
     }
   }
 
-  async function handleManualSync(): Promise<SyncResult | null> {
+  async function handleManualSync(scope: SyncScope = 'all'): Promise<SyncResult | null> {
     setLoading(true);
     setShowSyncWindow(true);
     setIsSyncWindowCollapsed(false);
     setSyncError(null);
     try {
-      const res = await syncNowOnBackground();
+      const res = await syncNowOnBackground(scope);
       if (res?.success && res.result) {
         setSyncResult(res.result);
         if (settings?.googleTasksEnabled && (res.result as any).googleSyncError) {
@@ -4220,6 +4226,8 @@ export default function App() {
                       setFocusedRecordingId(recordingId);
                       setActiveTab('recordings');
                     }}
+                    onRefreshAssignments={() => handleManualSync('assignments')}
+                    isSyncing={loading || isSyncing}
                   />
                 ) : activeTab === 'recordings' ? (
                   <RecordingsTab
@@ -4260,8 +4268,10 @@ export default function App() {
                       const updated = { ...settings, panoptoEnabled: true, panoptoSyncFromDate: normalized };
                       setSettingsState(updated);
                       await setSettings({ panoptoEnabled: true, panoptoSyncFromDate: normalized });
-                      handleManualSync();
+                      handleManualSync(syncResult ? 'recordings' : 'all');
                     }}
+                    onRefreshRecordings={() => handleManualSync('recordings')}
+                    isSyncing={loading || isSyncing}
                     focusedRecordingId={focusedRecordingId}
                     onClearFocusedRecording={() => setFocusedRecordingId(null)}
                     onFocusAssignment={(assignId) => {
@@ -4363,7 +4373,7 @@ export default function App() {
                           await setCachedSyncResult(updatedResult).catch(() => {});
                         }
                       } else if (normalizedNext !== prevDate && (updated.panoptoEnabled ?? true)) {
-                        handleManualSync();
+                        handleManualSync(syncResult ? 'recordings' : 'all');
                       }
                     }}
                     onTogglePanopto={async (enabled: boolean) => {
@@ -4399,7 +4409,7 @@ export default function App() {
                           : { panoptoEnabled: enabled }
                       );
                       if (enabled) {
-                        handleManualSync();
+                        handleManualSync(syncResult ? 'recordings' : 'all');
                       }
                     }}
                     panoptoJustEnabled={panoptoJustEnabled}
@@ -8021,6 +8031,8 @@ function AssignmentsTab({
   focusedAssignId,
   onClearFocusedAssign,
   onFocusRecording,
+  onRefreshAssignments,
+  isSyncing = false,
 }: {
   assignments: EnhancedAssignment[];
   recordings?: PanoptoRecording[];
@@ -8036,6 +8048,8 @@ function AssignmentsTab({
   focusedAssignId?: number | null;
   onClearFocusedAssign?: () => void;
   onFocusRecording?: (recordingId: string) => void;
+  onRefreshAssignments?: () => void;
+  isSyncing?: boolean;
 } & TabProps) {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterPending, setFilterPending] = useState<boolean>(true);
@@ -8294,6 +8308,19 @@ function AssignmentsTab({
             </svg>
             <span>{showCalendarView ? t('hide_calendar_view') : t('calendar_view')}</span>
           </button>
+
+          {onRefreshAssignments && (
+            <button
+              type="button"
+              className={`scoped-refresh-btn ${isSyncing ? 'is-syncing' : ''}`}
+              onClick={onRefreshAssignments}
+              disabled={isSyncing}
+              title={t('refresh_assignments_only')}
+              aria-label={t('refresh_assignments_only')}
+            >
+              <SyncIcon size={14} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -8719,6 +8746,8 @@ function RecordingsTab({
   focusedRecordingId,
   onClearFocusedRecording,
   onFocusAssignment,
+  onRefreshRecordings,
+  isSyncing = false,
 }: {
   recordings: PanoptoRecording[];
   assignments?: EnhancedAssignment[];
@@ -8736,6 +8765,8 @@ function RecordingsTab({
   focusedRecordingId?: string | null;
   onClearFocusedRecording?: () => void;
   onFocusAssignment?: (assignmentId: number) => void;
+  onRefreshRecordings?: () => void;
+  isSyncing?: boolean;
 } & TabProps) {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCourseFilter, setSelectedCourseFilter] = useState<'all' | number>('all');
@@ -9372,6 +9403,19 @@ function RecordingsTab({
             </svg>
             <span>{showCalendarView ? t('hide_calendar_view') : t('calendar_view')}</span>
           </button>
+
+          {onRefreshRecordings && (
+            <button
+              type="button"
+              className={`scoped-refresh-btn ${isSyncing ? 'is-syncing' : ''}`}
+              onClick={onRefreshRecordings}
+              disabled={isSyncing}
+              title={t('refresh_recordings_only')}
+              aria-label={t('refresh_recordings_only')}
+            >
+              <SyncIcon size={14} />
+            </button>
+          )}
         </div>
       </div>
 

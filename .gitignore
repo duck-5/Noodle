@@ -78,6 +78,7 @@ node_modules/
 dist/
 dist-*/
 build/
+website/data/
 *.zip
 .expo/
 web-build/

@@ -22,7 +22,7 @@ import { fetchCourseFormatState, fetchSesskeyFromJar, ParsedCourseFormatState } 
 import { groupEnrolledCourses } from './courseGrouping.js';
 import { buildAuthenticatedFileUrl } from './zipBuilder.js';
 import { parseTauCourseMetadata } from './courseParser.js';
-import { SmartProgressCalculator, SyncProgressState } from './syncProgress.js';
+import { SmartProgressCalculator, SyncProgressState, SyncScope } from './syncProgress.js';
 import { CookieJar, scrapeZoomMeetingsWithToken, isZoomUrl, isZoomJoinUrl, isZoomOrMeetingName, parseZoomUrl, extractZoomLinksFromHtml, decodeHTMLEntities } from './zoomScraper.js';
 import { CookieAdapter, FetchFn, isBrowserEnvironment } from './runtimeEnv.js';
 import {
@@ -124,6 +124,10 @@ export function isCourseModuleLocked(
 }
 
 export interface RunSyncOptions {
+  /** Partial or full sync scope (`'all'` by default; `'assignments'` or `'recordings'` skips unrelated stages). */
+  scope?: SyncScope;
+  /** Optional cached assignments used in `'assignments'` scoped mode to preserve section names/IDs when Stage 1 is skipped. */
+  cachedAssignments?: Assignment[];
   /** @deprecated Legacy Web Scraping fallback option (removed from extension Settings UI; pure REST/AJAX is standard). */
   enableScraping?: boolean;
   enablePanopto?: boolean;
@@ -159,8 +163,13 @@ export async function runSync(
   onPartialSync?: (partial: Partial<SyncResult>) => void,
   options?: RunSyncOptions
 ): Promise<SyncResult> {
+  const syncScope: SyncScope = options?.scope ?? 'all';
   const enableScraping = options?.enableScraping ?? false;
   const enablePanopto = options?.enablePanopto ?? false;
+  const runGlobalFetch = syncScope === 'all' || syncScope === 'assignments';
+  const runStage1Courses = syncScope === 'all';
+  const runStage2Activities = syncScope === 'all' || syncScope === 'assignments';
+  const runStage3Panopto = syncScope === 'recordings' || (syncScope === 'all' && enablePanopto);
   const panoptoSyncFromDate = normalizePanoptoSyncFromDate(options?.panoptoSyncFromDate);
   const coursesPanoptoMap = options?.coursesPanoptoMap || {};
   const cachedDiscoveredPanoptoFolders = options?.cachedDiscoveredPanoptoFolders || {};
@@ -288,22 +297,46 @@ export async function runSync(
     return panoptoAuthPromise;
   };
 
+  const progressWeights =
+    syncScope === 'assignments'
+      ? {
+          initTarget: 10,
+          mappingTarget: 22,
+          globalQueriesTarget: 42,
+          coursesTarget: 42,
+          activitiesTarget: 94,
+          panoptoTarget: 94,
+          finalizingTarget: 98,
+        }
+      : syncScope === 'recordings'
+        ? {
+            initTarget: 8,
+            mappingTarget: 20,
+            globalQueriesTarget: 20,
+            coursesTarget: 20,
+            activitiesTarget: 20,
+            panoptoTarget: 95,
+            finalizingTarget: 98,
+          }
+        : enablePanopto
+          ? {
+              initTarget: 5,
+              mappingTarget: 12,
+              globalQueriesTarget: 22,
+              coursesTarget: 55,
+              activitiesTarget: 75,
+              panoptoTarget: 95,
+              finalizingTarget: 98,
+            }
+          : undefined;
+
   const progress = new SmartProgressCalculator(
     trackedCourseIds.length,
     (msg, state) => {
       onProgress(msg, state);
     },
-    enablePanopto
-      ? {
-        initTarget: 5,
-        mappingTarget: 12,
-        globalQueriesTarget: 22,
-        coursesTarget: 55,
-        activitiesTarget: 75,
-        panoptoTarget: 95,
-        finalizingTarget: 98,
-      }
-      : undefined
+    progressWeights,
+    syncScope
   );
   progress.start('Fetching Moodle user info...');
   let userId: number;
@@ -410,7 +443,8 @@ export async function runSync(
   const moduleCompletionMap = new Map<number, { completion?: number; completiondata?: any }>();
   const isBrowserEnv = isBrowserEnvironment();
 
-  await Promise.all([
+  if (runGlobalFetch) {
+    await Promise.all([
     (async () => {
       try {
         const assignmentsResp = await client.getAssignments(trackedCourseIds);
@@ -511,10 +545,28 @@ export async function runSync(
       }
     })
   ]);
-  progress.setGlobalQueriesDone('Global activities and grades loaded.');
-  progress.setTotalCourses(trackedCourseIds.length);
+    progress.setGlobalQueriesDone('Global activities and grades loaded.');
+  }
   const cmidToSectionMap = new Map<number, string>();
   const cmidToSectionIdMap = new Map<number, number>();
+  if (!runStage1Courses && runStage2Activities && Array.isArray(options?.cachedAssignments)) {
+    for (const cachedAssign of options.cachedAssignments) {
+      if (cachedAssign.cmid) {
+        if (cachedAssign.sectionName && !cmidToSectionMap.has(Number(cachedAssign.cmid))) {
+          cmidToSectionMap.set(Number(cachedAssign.cmid), cachedAssign.sectionName);
+        }
+        if (
+          typeof cachedAssign.sectionId === 'number' &&
+          !cmidToSectionIdMap.has(Number(cachedAssign.cmid))
+        ) {
+          cmidToSectionIdMap.set(Number(cachedAssign.cmid), cachedAssign.sectionId);
+        }
+      }
+    }
+  }
+  if (runStage1Courses) {
+    progress.setTotalCourses(trackedCourseIds.length);
+  }
   const lockedCmids = new Set<number>();
   const lockedActivityUids = new Set<string>();
   const now = new Date();
@@ -836,7 +888,8 @@ export async function runSync(
 
   // Stage 1: Fetch course contents & format state first so cmidToSectionMap,
   // cmidToSectionIdMap, moduleCompletionMap, and fallback activities are populated
-  await batchPromises(trackedCourseIds, isBrowserEnv ? 20 : 12, async (courseId) => {
+  if (runStage1Courses) {
+    await batchPromises(trackedCourseIds, isBrowserEnv ? 20 : 12, async (courseId) => {
     const courseName = getCourseDisplayName(courseId);
     const courseInfo = courseMap.get(courseId);
     const courseBaseUrl = courseInfo?.instanceUrl
@@ -1499,56 +1552,59 @@ export async function runSync(
       });
     }
     progress.courseCompleted(courseName);
-  });
-
-  // Level 1 Complete: Emit all course contents, files, folders, links, sections, and direct meetings atomically
-  if (onPartialSync) {
-    onPartialSync({
-      files: [...files],
-      folders: [...folders],
-      links: [...links],
-      meetings: [...meetings],
-      sections: [...sections],
-      announcements: [...announcements],
     });
+
+    // Level 1 Complete: Emit all course contents, files, folders, links, sections, and direct meetings atomically
+    if (onPartialSync) {
+      onPartialSync({
+        files: [...files],
+        folders: [...folders],
+        links: [...links],
+        meetings: [...meetings],
+        sections: [...sections],
+        announcements: [...announcements],
+      });
+    }
   }
 
   // Stage 2: Process all assignments, quizzes, and deferred Zoom LTI/view scraping concurrently
   // (decoupled from Level 1 emit, with bounded concurrency on mobile/non-browser runtimes)
-  const stage2AssignBatch = isBrowserEnv ? 50 : 12;
-  const stage2QuizBatch = isBrowserEnv ? 30 : 12;
-  progress.setTotalActivities(rawAssignments.length, rawQuizzes.length);
-  await Promise.all([
-    batchPromises(rawAssignments, stage2AssignBatch, async (assign) => {
-      await processAssignment(assign);
-    }),
-    batchPromises(rawQuizzes, stage2QuizBatch, async (quiz) => {
-      await processQuiz(quiz);
-    }),
-    allZoomScrapeTasks.length > 0
-      ? batchPromises(allZoomScrapeTasks, 6, (fn) => fn())
-      : Promise.resolve(),
-  ]);
+  if (runStage2Activities) {
+    const stage2AssignBatch = isBrowserEnv ? 50 : 12;
+    const stage2QuizBatch = isBrowserEnv ? 30 : 12;
+    progress.setTotalActivities(rawAssignments.length, rawQuizzes.length);
+    await Promise.all([
+      batchPromises(rawAssignments, stage2AssignBatch, async (assign) => {
+        await processAssignment(assign);
+      }),
+      batchPromises(rawQuizzes, stage2QuizBatch, async (quiz) => {
+        await processQuiz(quiz);
+      }),
+      allZoomScrapeTasks.length > 0
+        ? batchPromises(allZoomScrapeTasks, 6, (fn) => fn())
+        : Promise.resolve(),
+    ]);
 
-  // Sync sectionName for known assignments in case contents finished after assignment processed
-  for (const assign of assignments) {
-    if (!assign.sectionName) {
-      const secName = cmidToSectionMap.get(Number(assign.cmid));
-      if (secName) assign.sectionName = secName;
+    // Sync sectionName for known assignments in case contents finished after assignment processed
+    for (const assign of assignments) {
+      if (!assign.sectionName) {
+        const secName = cmidToSectionMap.get(Number(assign.cmid));
+        if (secName) assign.sectionName = secName;
+      }
+    }
+
+    // Level 2 Complete: Emit all assignments, quizzes, grade summaries, and any LTI-scraped Zoom meetings atomically
+    if (onPartialSync) {
+      onPartialSync({
+        assignments: [...assignments],
+        gradeSummaries: { ...gradeSummaries },
+        ...(allZoomScrapeTasks.length > 0 ? { meetings: [...meetings] } : {}),
+      });
     }
   }
 
-  // Level 2 Complete: Emit all assignments, quizzes, grade summaries, and any LTI-scraped Zoom meetings atomically
-  if (onPartialSync) {
-    onPartialSync({
-      assignments: [...assignments],
-      gradeSummaries: { ...gradeSummaries },
-      ...(allZoomScrapeTasks.length > 0 ? { meetings: [...meetings] } : {}),
-    });
-  }
-
   // Stage 3: Dedicated Panopto Recordings Discovery & Sync (isolated from core Moodle content)
-  if (enablePanopto && trackedCourseIds.length > 0) {
+  if (runStage3Panopto && trackedCourseIds.length > 0) {
     progress.setTotalPanoptoCourses(trackedCourseIds.length);
     let initialPanoptoAuthed = false;
     let panoptoAuthErrorReported = false;
@@ -2054,35 +2110,37 @@ export async function runSync(
     return numsA.every((n, i) => n === numsB[i]);
   };
 
-  for (const assign of assignments) {
-    if (LATE_BOX_REGEX.test(assign.name)) {
-      assign.isLateSubmissionBox = true;
-      const normalizedLate = normalizeTitle(assign.name);
-      if (!normalizedLate || normalizedLate.length < 2) continue;
-      const lateNums = extractNumericTokens(normalizedLate);
+  if (runStage2Activities) {
+    for (const assign of assignments) {
+      if (LATE_BOX_REGEX.test(assign.name)) {
+        assign.isLateSubmissionBox = true;
+        const normalizedLate = normalizeTitle(assign.name);
+        if (!normalizedLate || normalizedLate.length < 2) continue;
+        const lateNums = extractNumericTokens(normalizedLate);
 
-      const regularAssign = assignments.find((other) => {
-        const assignUid = assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
-        const otherUid = other.uid || `${other.activityType || 'assign'}:${other.id}`;
-        if (other.courseId !== assign.courseId || otherUid === assignUid) return false;
-        if ((other.activityType || 'assign') !== (assign.activityType || 'assign')) return false;
-        if (LATE_BOX_REGEX.test(other.name)) return false;
-        const normalizedOther = normalizeTitle(other.name);
-        if (!normalizedOther || normalizedOther.length < 2) return false;
-        if (!sameNumericTokens(normalizedLate, normalizedOther)) return false;
-        if (lateNums.length === 0) {
-          return normalizedLate === normalizedOther;
+        const regularAssign = assignments.find((other) => {
+          const assignUid = assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
+          const otherUid = other.uid || `${other.activityType || 'assign'}:${other.id}`;
+          if (other.courseId !== assign.courseId || otherUid === assignUid) return false;
+          if ((other.activityType || 'assign') !== (assign.activityType || 'assign')) return false;
+          if (LATE_BOX_REGEX.test(other.name)) return false;
+          const normalizedOther = normalizeTitle(other.name);
+          if (!normalizedOther || normalizedOther.length < 2) return false;
+          if (!sameNumericTokens(normalizedLate, normalizedOther)) return false;
+          if (lateNums.length === 0) {
+            return normalizedLate === normalizedOther;
+          }
+          return (
+            normalizedLate === normalizedOther ||
+            isWordBoundaryMatch(normalizedLate, normalizedOther) ||
+            isWordBoundaryMatch(normalizedOther, normalizedLate)
+          );
+        });
+
+        if (regularAssign && (regularAssign.status === 'Submitted' || regularAssign.isCompleted)) {
+          assign.isHidden = true;
+          assign.status = 'Submitted';
         }
-        return (
-          normalizedLate === normalizedOther ||
-          isWordBoundaryMatch(normalizedLate, normalizedOther) ||
-          isWordBoundaryMatch(normalizedOther, normalizedLate)
-        );
-      });
-
-      if (regularAssign && (regularAssign.status === 'Submitted' || regularAssign.isCompleted)) {
-        assign.isHidden = true;
-        assign.status = 'Submitted';
       }
     }
   }
@@ -2090,13 +2148,15 @@ export async function runSync(
   progress.finalizing('Finalizing sync results...');
 
   // Ensure assignments are deterministically ordered matching raw Moodle discovery sequence
-  assignments.sort((a, b) => {
-    const uidA = a.uid || `${a.activityType || 'assign'}:${a.id}`;
-    const uidB = b.uid || `${b.activityType || 'assign'}:${b.id}`;
-    const orderA = rawOrderMap.has(uidA) ? rawOrderMap.get(uidA)! : 999999 + a.id;
-    const orderB = rawOrderMap.has(uidB) ? rawOrderMap.get(uidB)! : 999999 + b.id;
-    return orderA - orderB;
-  });
+  if (runStage2Activities) {
+    assignments.sort((a, b) => {
+      const uidA = a.uid || `${a.activityType || 'assign'}:${a.id}`;
+      const uidB = b.uid || `${b.activityType || 'assign'}:${b.id}`;
+      const orderA = rawOrderMap.has(uidA) ? rawOrderMap.get(uidA)! : 999999 + a.id;
+      const orderB = rawOrderMap.has(uidB) ? rawOrderMap.get(uidB)! : 999999 + b.id;
+      return orderA - orderB;
+    });
+  }
 
   progress.complete('Sync completed.');
   return {

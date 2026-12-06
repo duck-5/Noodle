@@ -8,6 +8,7 @@ import {
   CookieJar,
   fetchCourseStaffFromParticipantsPage,
   type SyncResult,
+  type SyncScope,
   type CourseStaffMember,
   getActivityUid,
   isActivityHidden,
@@ -141,7 +142,9 @@ const messageHandler = (message: any, _sender: any, sendResponse?: (res?: any) =
         return { success: false, error: err?.message || String(err), errorcode: err?.errorcode };
       });
   } else if (message.type === 'SYNC_NOW') {
-    promise = performBackgroundSync(true)
+    const scope: SyncScope =
+      message.scope === 'assignments' || message.scope === 'recordings' ? message.scope : 'all';
+    promise = performBackgroundSync(true, scope)
       .then((result) => ({ success: true, result }))
       .catch((err) => ({ success: false, error: err?.message || String(err) }));
   } else if (message.type === 'GET_SYNC_STATUS') {
@@ -788,7 +791,7 @@ let activeBackgroundSyncPromise: Promise<SyncResult> | null = null;
 let activeSyncProgressPercent = 0;
 let activeSyncState: any = null;
 
-async function performBackgroundSync(isManual = false): Promise<SyncResult> {
+async function performBackgroundSync(isManual = false, scope: SyncScope = 'all'): Promise<SyncResult> {
   if (activeBackgroundSyncPromise) {
     console.log('[serviceWorker] Returning existing in-flight background sync promise');
     return await activeBackgroundSyncPromise;
@@ -796,7 +799,7 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
 
   activeBackgroundSyncPromise = (async () => {
     activeSyncProgressPercent = 2;
-    console.log(`--- STARTING SYNC (Triggered ${isManual ? 'manually' : 'via periodic alarm'}) ---`);
+    console.log(`--- STARTING SYNC (Triggered ${isManual ? 'manually' : 'via periodic alarm'}, scope=${scope}) ---`);
     let token = await getStoredToken();
 
     if (!token) {
@@ -885,6 +888,8 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
           browser.runtime.sendMessage({ type: 'SYNC_PARTIAL', partial }).catch(() => { });
         },
         {
+          scope,
+          cachedAssignments: prevResult?.assignments,
           enableScraping: false,
           enablePanopto: settings.panoptoEnabled ?? true,
           panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
@@ -941,6 +946,8 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
                 browser.runtime.sendMessage({ type: 'SYNC_PARTIAL', partial }).catch(() => { });
               },
               {
+                scope,
+                cachedAssignments: prevResult?.assignments,
                 enableScraping: false,
                 enablePanopto: settings.panoptoEnabled ?? true,
                 panoptoSyncFromDate: settings.panoptoSyncFromDate ?? null,
@@ -978,6 +985,29 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
       throw new Error('Sync failed: No result returned');
     }
 
+    // Merge scoped sync results onto previous cache so untouched fields remain intact
+    if (scope === 'assignments' && prevResult) {
+      result = {
+        ...prevResult,
+        assignments: result.assignments,
+        gradeSummaries: result.gradeSummaries,
+        errors: result.errors,
+        syncedAt: result.syncedAt,
+      };
+    } else if (scope === 'recordings' && prevResult) {
+      result = {
+        ...prevResult,
+        recordings: result.recordings,
+        courseStaff: { ...(prevResult.courseStaff || {}), ...(result.courseStaff || {}) },
+        discoveredPanoptoFolders: {
+          ...(prevResult.discoveredPanoptoFolders || {}),
+          ...(result.discoveredPanoptoFolders || {}),
+        },
+        errors: result.errors,
+        syncedAt: result.syncedAt,
+      };
+    }
+
     // Save results to storage
     if (result.courseStaff && Object.keys(result.courseStaff).length > 0) {
       await mergeCachedCourseStaff(result.courseStaff);
@@ -985,19 +1015,21 @@ async function performBackgroundSync(isManual = false): Promise<SyncResult> {
     await setCachedSyncResult(result);
     await updateActionBadge();
 
-    // Enqueue newly added or updated files for local FS mirroring (non-blocking)
-    enqueueLocalFsSync({ reauthenticate: reauthenticateForLocalFs }).catch((e) => {
-      console.warn('[LocalFS] Non-fatal error queueing files after sync:', e);
-    });
+    // Enqueue newly added or updated files for local FS mirroring (full sync only)
+    if (scope === 'all') {
+      enqueueLocalFsSync({ reauthenticate: reauthenticateForLocalFs }).catch((e) => {
+        console.warn('[LocalFS] Non-fatal error queueing files after sync:', e);
+      });
+    }
 
     // Check and fire notifications for new or upcoming assignments
-    if (settings.notificationsEnabled) {
+    if ((scope === 'all' || scope === 'assignments') && settings.notificationsEnabled) {
       await checkAndNotify(result.assignments, prevResult?.assignments || [], settings);
     }
 
     // Trigger Google Tasks sync if enabled
     let googleSyncError: string | null = null;
-    if (settings.googleTasksEnabled) {
+    if ((scope === 'all' || scope === 'assignments') && settings.googleTasksEnabled) {
       try {
         await triggerGoogleTasksSync(false);
         await browser.storage.local.set({ googleTasksAuthError: null, googleTasksLastSync: Date.now(), lastGoogleAuthAlertTime: 0 });
