@@ -242,6 +242,7 @@ document.addEventListener('DOMContentLoaded', () => {
     'feedback.thanksTitle': 'תודה רבה על המשוב!',
     'feedback.thanksDesc': 'התשובה שלך נשמרה בהצלחה ותעזור לנו לתעדף את השדרוגים הבאים.',
     'feedback.sendAnother': 'שלח משוב נוסף',
+    'feedback.rateLimited': 'נשלח משוב ממש עכשיו — אנא המתינו מספר שניות ונסו שוב.',
     'feedback.fallbackDesc': 'שרת המשוב אינו זמין כרגע — ניתן לשלוח את התשובות בקליק אחד במייל:',
     'feedback.fallbackBtn': 'שליחה במייל ↗',
 
@@ -584,6 +585,14 @@ document.addEventListener('DOMContentLoaded', () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
+        if (res.status === 429) {
+          const msg =
+            currentLang === 'he'
+              ? HE_TRANSLATIONS['feedback.rateLimited']
+              : 'Please wait a few seconds before submitting again.';
+          showSurveyError(msg);
+          return;
+        }
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }

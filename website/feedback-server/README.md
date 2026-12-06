@@ -4,10 +4,14 @@ Lightweight, zero-dependency Node.js microservice that receives `POST /api/feedb
 
 ## Features
 - Zero external npm dependencies (`node:http`, `node:fs/promises`, `node:crypto`).
-- Validates rating (`1–5`), topic tags whitelist, browser enum, and comment length (`<= 1500` chars).
+- Validates rating (`1–5`), topic tags whitelist, browser enum, and comment length (`<= 1500` chars), stripping control characters.
 - Silently ignores bots filling the hidden `website` honeypot field.
-- Sliding-window per-IP rate limiting (reading `CF-Connecting-IP` / `X-Forwarded-For`, default 5 submissions per 10 minutes).
-- Optional read endpoint `GET /api/feedback/list` gated by `Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` (returns `404` when unset).
+- Multi-layer anti-spam & anti-abuse protection:
+  - Global cooldown (`FEEDBACK_GLOBAL_COOLDOWN_MS`, default `1000` ms) rejecting multiple reviews per second even across rotating IPs.
+  - Per-IP cooldown (`FEEDBACK_IP_COOLDOWN_MS`, default `10000` ms) + sliding window (`FEEDBACK_RATE_LIMIT_MAX` / `FEEDBACK_RATE_LIMIT_WINDOW_MS`, default `5` per `10m`) + global burst cap (`FEEDBACK_GLOBAL_BURST_MAX`).
+  - Duplicate non-empty comment suppression (`FEEDBACK_DUPLICATE_WINDOW_MS`, default `5m`).
+  - Optional `Origin` allowlist (`FEEDBACK_ALLOWED_ORIGINS`), payload size limits (`8192` bytes + `Content-Length` pre-check), Slowloris HTTP timeouts, write-backlog cap, and max storage quota (`FEEDBACK_MAX_STORAGE_BYTES`, default `20 MiB`).
+- Optional read endpoint `GET /api/feedback/list` gated by `Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` + auth failure throttling (returns `404` when unset).
 
 ## Wiring into `ServerPages` Docker + Nginx
 

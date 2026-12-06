@@ -21,13 +21,20 @@ const ALLOWED_TAGS = new Set([
 const ALLOWED_BROWSERS = new Set(['', 'chrome', 'firefox', 'not_installed']);
 const MAX_BODY_BYTES = 8192;
 const MAX_COMMENT_CHARS = 1500;
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
-function sendJson(res, statusCode, payload) {
+function sanitizeText(str, maxLen) {
+  return str.replace(CONTROL_CHARS_RE, ' ').trim().slice(0, maxLen);
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -35,16 +42,23 @@ function sendJson(res, statusCode, payload) {
 function getClientIp(req) {
   const cfIp = req.headers['cf-connecting-ip'];
   if (typeof cfIp === 'string' && cfIp.trim()) {
-    return cfIp.trim();
+    return cfIp.trim().slice(0, 64);
   }
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
+    return xff.split(',')[0].trim().slice(0, 64);
   }
   return req.socket?.remoteAddress || 'unknown';
 }
 
 async function readJsonBody(req) {
+  const contentLength = Number(req.headers['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    const err = new Error('Payload too large');
+    err.statusCode = 413;
+    throw err;
+  }
+
   const chunks = [];
   let totalBytes = 0;
 
@@ -78,42 +92,149 @@ export function createFeedbackServer(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(__dirname, '..', 'data');
   const feedbackFile = path.join(dataDir, 'feedback.jsonl');
   const adminToken = options.adminToken ?? process.env.FEEDBACK_ADMIN_TOKEN ?? '';
-  const rateLimitMax = options.rateLimitMax ?? Number(process.env.FEEDBACK_RATE_LIMIT_MAX || 5);
+  const rateLimitMax = options.rateLimitMax ?? Number(process.env.FEEDBACK_RATE_LIMIT_MAX ?? 5);
   const rateLimitWindowMs =
-    options.rateLimitWindowMs ?? Number(process.env.FEEDBACK_RATE_LIMIT_WINDOW_MS || 10 * 60 * 1000);
+    options.rateLimitWindowMs ?? Number(process.env.FEEDBACK_RATE_LIMIT_WINDOW_MS ?? 10 * 60 * 1000);
+  const ipCooldownMs = options.ipCooldownMs ?? Number(process.env.FEEDBACK_IP_COOLDOWN_MS ?? 10_000);
+  const globalCooldownMs =
+    options.globalCooldownMs ?? Number(process.env.FEEDBACK_GLOBAL_COOLDOWN_MS ?? 1000);
+  const globalBurstMax =
+    options.globalBurstMax ?? Number(process.env.FEEDBACK_GLOBAL_BURST_MAX ?? 20);
+  const globalBurstWindowMs =
+    options.globalBurstWindowMs ?? Number(process.env.FEEDBACK_GLOBAL_BURST_WINDOW_MS ?? 10_000);
+  const duplicateWindowMs =
+    options.duplicateWindowMs ?? Number(process.env.FEEDBACK_DUPLICATE_WINDOW_MS ?? 5 * 60 * 1000);
+  const maxStorageBytes =
+    options.maxStorageBytes ?? Number(process.env.FEEDBACK_MAX_STORAGE_BYTES ?? 20 * 1024 * 1024);
+  const maxPendingWrites = options.maxPendingWrites ?? 20;
+  const allowedOrigins = new Set(
+    options.allowedOrigins ??
+      (process.env.FEEDBACK_ALLOWED_ORIGINS
+        ? process.env.FEEDBACK_ALLOWED_ORIGINS.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [])
+  );
 
   const ipTimestamps = new Map();
+  const authFailureTimestamps = new Map();
+  const recentPayloadHashes = new Map();
+  let globalRequestTimestamps = [];
+  let lastAcceptedGlobalAt = 0;
+  let pendingWrites = 0;
   let writeChain = Promise.resolve();
 
-  function isRateLimited(ip, now = Date.now()) {
+  function pruneOldMapEntries(map, cutoff) {
+    if (map.size <= 5000) return;
+    for (const [key, list] of map.entries()) {
+      if (list.every((ts) => ts <= cutoff)) {
+        map.delete(key);
+      }
+    }
+  }
+
+  function checkIpAndBurstLimits(ip, now = Date.now()) {
+    if (globalBurstMax > 0 && globalBurstWindowMs > 0) {
+      const burstCutoff = now - globalBurstWindowMs;
+      globalRequestTimestamps = globalRequestTimestamps.filter((ts) => ts > burstCutoff);
+      if (globalRequestTimestamps.length >= globalBurstMax) {
+        return { limited: true, retryAfterSec: Math.max(1, Math.ceil(globalBurstWindowMs / 1000)) };
+      }
+      globalRequestTimestamps.push(now);
+    }
+
     const cutoff = now - rateLimitWindowMs;
     const recent = (ipTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
+    const lastForIp = recent.length > 0 ? recent[recent.length - 1] : 0;
+
+    if (ipCooldownMs > 0 && lastForIp && now - lastForIp < ipCooldownMs) {
+      ipTimestamps.set(ip, recent);
+      return {
+        limited: true,
+        retryAfterSec: Math.max(1, Math.ceil((ipCooldownMs - (now - lastForIp)) / 1000)),
+      };
+    }
+
     if (recent.length >= rateLimitMax) {
       ipTimestamps.set(ip, recent);
-      return true;
+      return { limited: true, retryAfterSec: 60 };
     }
+
     recent.push(now);
     ipTimestamps.set(ip, recent);
-    if (ipTimestamps.size > 5000) {
-      for (const [key, list] of ipTimestamps.entries()) {
-        if (list.every((ts) => ts <= cutoff)) {
-          ipTimestamps.delete(key);
-        }
-      }
+    pruneOldMapEntries(ipTimestamps, cutoff);
+    return { limited: false, retryAfterSec: 0 };
+  }
+
+  function isDuplicatePayload(entry, now = Date.now()) {
+    if (duplicateWindowMs <= 0 || !entry.comment) return false;
+    const digest = crypto
+      .createHash('sha256')
+      .update(`${entry.rating}|${entry.tags.join(',')}|${entry.browser}|${entry.comment.toLowerCase()}`)
+      .digest('hex');
+
+    const cutoff = now - duplicateWindowMs;
+    for (const [key, ts] of recentPayloadHashes.entries()) {
+      if (ts <= cutoff) recentPayloadHashes.delete(key);
+    }
+
+    const prev = recentPayloadHashes.get(digest);
+    if (prev && prev > cutoff) {
+      return true;
+    }
+    recentPayloadHashes.set(digest, now);
+    if (recentPayloadHashes.size > 2000) {
+      const oldestKey = recentPayloadHashes.keys().next().value;
+      if (oldestKey) recentPayloadHashes.delete(oldestKey);
     }
     return false;
   }
 
-  async function appendFeedbackEntry(entry) {
-    writeChain = writeChain.then(async () => {
-      await fs.mkdir(dataDir, { recursive: true });
-      await fs.appendFile(feedbackFile, `${JSON.stringify(entry)}\n`, 'utf8');
-    });
-    return writeChain;
+  function isAdminAuthRateLimited(ip, now = Date.now()) {
+    const cutoff = now - 5 * 60 * 1000;
+    const recent = (authFailureTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
+    authFailureTimestamps.set(ip, recent);
+    return recent.length >= 10;
   }
 
-  return http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', 'http://localhost');
+  function recordAdminAuthFailure(ip, now = Date.now()) {
+    const cutoff = now - 5 * 60 * 1000;
+    const recent = (authFailureTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
+    recent.push(now);
+    authFailureTimestamps.set(ip, recent);
+    pruneOldMapEntries(authFailureTimestamps, cutoff);
+  }
+
+  async function appendFeedbackEntry(entry) {
+    pendingWrites += 1;
+    const next = writeChain.then(async () => {
+      await fs.mkdir(dataDir, { recursive: true });
+      const stat = await fs.stat(feedbackFile).catch((err) => {
+        if (err?.code === 'ENOENT') return null;
+        throw err;
+      });
+      if (stat && maxStorageBytes > 0 && stat.size >= maxStorageBytes) {
+        const err = new Error('Feedback storage quota reached');
+        err.statusCode = 507;
+        throw err;
+      }
+      await fs.appendFile(feedbackFile, `${JSON.stringify(entry)}\n`, 'utf8');
+    });
+    writeChain = next.catch(() => {});
+    try {
+      return await next;
+    } finally {
+      pendingWrites = Math.max(0, pendingWrites - 1);
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return sendJson(res, 400, { error: 'Malformed request URL' });
+    }
     const pathname = reqUrl.pathname;
     const method = (req.method || 'GET').toUpperCase();
 
@@ -125,6 +246,10 @@ export function createFeedbackServer(options = {}) {
       if (!adminToken) {
         return sendJson(res, 404, { error: 'Not found' });
       }
+      const ip = getClientIp(req);
+      if (isAdminAuthRateLimited(ip)) {
+        return sendJson(res, 429, { error: 'Too many failed attempts' }, { 'Retry-After': '300' });
+      }
       const authHeader = req.headers.authorization || '';
       const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
       const expectedBuf = Buffer.from(adminToken, 'utf8');
@@ -133,6 +258,7 @@ export function createFeedbackServer(options = {}) {
         expectedBuf.length !== providedBuf.length ||
         !crypto.timingSafeEqual(expectedBuf, providedBuf)
       ) {
+        recordAdminAuthFailure(ip);
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
       try {
@@ -153,14 +279,26 @@ export function createFeedbackServer(options = {}) {
     }
 
     if (method === 'POST' && pathname === '/api/feedback') {
+      if (allowedOrigins.size > 0 && typeof req.headers.origin === 'string' && req.headers.origin) {
+        if (!allowedOrigins.has(req.headers.origin)) {
+          return sendJson(res, 403, { error: 'Origin not allowed' });
+        }
+      }
+
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
       if (!contentType.includes('application/json')) {
         return sendJson(res, 415, { error: 'Expected application/json' });
       }
 
       const ip = getClientIp(req);
-      if (isRateLimited(ip)) {
-        return sendJson(res, 429, { error: 'Too many submissions. Please try again later.' });
+      const limitCheck = checkIpAndBurstLimits(ip);
+      if (limitCheck.limited) {
+        return sendJson(
+          res,
+          429,
+          { error: 'Too many submissions. Please try again later.' },
+          { 'Retry-After': String(limitCheck.retryAfterSec) }
+        );
       }
 
       let body;
@@ -184,7 +322,7 @@ export function createFeedbackServer(options = {}) {
         return sendJson(res, 400, { error: 'rating must be an integer between 1 and 5' });
       }
 
-      const rawTags = Array.isArray(body.tags) ? body.tags : [];
+      const rawTags = Array.isArray(body.tags) ? body.tags.slice(0, 16) : [];
       const tags = [];
       for (const tag of rawTags) {
         if (typeof tag === 'string' && ALLOWED_TAGS.has(tag) && !tags.includes(tag)) {
@@ -198,16 +336,36 @@ export function createFeedbackServer(options = {}) {
       }
 
       const comment =
-        typeof body.comment === 'string' ? body.comment.trim().slice(0, MAX_COMMENT_CHARS) : '';
+        typeof body.comment === 'string' ? sanitizeText(body.comment, MAX_COMMENT_CHARS) : '';
       const lang = body.lang === 'he' ? 'he' : 'en';
       const userAgent =
         typeof req.headers['user-agent'] === 'string'
-          ? req.headers['user-agent'].slice(0, 300)
+          ? sanitizeText(req.headers['user-agent'], 300)
           : '';
+
+      if (pendingWrites >= maxPendingWrites) {
+        return sendJson(
+          res,
+          503,
+          { error: 'Server is busy, please try again shortly.' },
+          { 'Retry-After': '5' }
+        );
+      }
+
+      const now = Date.now();
+      if (globalCooldownMs > 0 && lastAcceptedGlobalAt && now - lastAcceptedGlobalAt < globalCooldownMs) {
+        const waitSec = Math.max(1, Math.ceil((globalCooldownMs - (now - lastAcceptedGlobalAt)) / 1000));
+        return sendJson(
+          res,
+          429,
+          { error: 'Please wait a moment before submitting.' },
+          { 'Retry-After': String(waitSec) }
+        );
+      }
 
       const entry = {
         id: crypto.randomUUID(),
-        receivedAt: new Date().toISOString(),
+        receivedAt: new Date(now).toISOString(),
         rating,
         tags,
         browser,
@@ -216,10 +374,25 @@ export function createFeedbackServer(options = {}) {
         userAgent,
       };
 
+      if (isDuplicatePayload(entry, now)) {
+        return sendJson(
+          res,
+          429,
+          { error: 'Duplicate submission ignored.' },
+          { 'Retry-After': '60' }
+        );
+      }
+
+      // Reserve global slot synchronously before awaiting disk I/O to block concurrent sub-second bursts
+      lastAcceptedGlobalAt = now;
+
       try {
         await appendFeedbackEntry(entry);
         return sendJson(res, 201, { ok: true, id: entry.id });
       } catch (err) {
+        if (err?.statusCode === 507) {
+          return sendJson(res, 507, { error: 'Feedback storage full' });
+        }
         console.error('[feedback-server] Failed saving feedback:', err);
         return sendJson(res, 500, { error: 'Failed to store feedback' });
       }
@@ -227,6 +400,11 @@ export function createFeedbackServer(options = {}) {
 
     return sendJson(res, 404, { error: 'Not found' });
   });
+
+  server.requestTimeout = 5000;
+  server.headersTimeout = 3000;
+  server.keepAliveTimeout = 2000;
+  return server;
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
@@ -236,4 +414,11 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   server.listen(port, host, () => {
     console.log(`[noodle-feedback] Listening on http://${host}:${port}`);
   });
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

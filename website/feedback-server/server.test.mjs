@@ -17,6 +17,9 @@ describe('noodle feedback-server', () => {
       adminToken: 'secret-test-token',
       rateLimitMax: 3,
       rateLimitWindowMs: 60_000,
+      ipCooldownMs: 0,
+      globalCooldownMs: 0,
+      duplicateWindowMs: 0,
     });
     await new Promise((resolve) => {
       server.listen(0, '127.0.0.1', () => resolve());
@@ -128,5 +131,85 @@ describe('noodle feedback-server', () => {
       body: JSON.stringify({ rating: 4 }),
     });
     assert.equal(limitedRes.status, 429);
+  });
+
+  it('blocks multiple reviews in a second globally even from rotating IPs, blocks duplicates, and checks Origin/storage cap', async () => {
+    const strictTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-strict-'));
+    const strictServer = createFeedbackServer({
+      dataDir: strictTmp,
+      ipCooldownMs: 5000,
+      globalCooldownMs: 1000,
+      duplicateWindowMs: 60_000,
+      allowedOrigins: ['https://noodle.mantin.dev'],
+      maxStorageBytes: 120,
+    });
+    await new Promise((resolve) => strictServer.listen(0, '127.0.0.1', resolve));
+    const strictUrl = `http://127.0.0.1:${strictServer.address().port}`;
+
+    try {
+      const badOriginRes = await fetch(`${strictUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example.com',
+          'CF-Connecting-IP': '203.0.113.1',
+        },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(badOriginRes.status, 403);
+
+      const firstRes = await fetch(`${strictUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://noodle.mantin.dev',
+          'CF-Connecting-IP': '203.0.113.2',
+        },
+        body: JSON.stringify({ rating: 5, comment: 'Great\x07\x1b app' }),
+      });
+      assert.equal(firstRes.status, 201);
+
+      // Concurrent/immediate request from a DIFFERENT IP within the same second must be rejected (429)
+      const secondIpSameSecond = await fetch(`${strictUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://noodle.mantin.dev',
+          'CF-Connecting-IP': '203.0.113.3',
+        },
+        body: JSON.stringify({ rating: 4, comment: 'Different comment' }),
+      });
+      assert.equal(secondIpSameSecond.status, 429);
+      assert.ok(secondIpSameSecond.headers.get('retry-after'));
+
+      // Wait >1s so global cooldown clears, then verify duplicate comment is still blocked
+      await new Promise((r) => setTimeout(r, 1100));
+      const dupRes = await fetch(`${strictUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '203.0.113.4',
+        },
+        body: JSON.stringify({ rating: 5, comment: 'Great\x07\x1b app' }),
+      });
+      assert.equal(dupRes.status, 429);
+
+      // Different comment hits 507 once maxStorageBytes (120B) is exceeded by the first entry
+      const overCapRes = await fetch(`${strictUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '203.0.113.5',
+        },
+        body: JSON.stringify({ rating: 4, comment: 'New feedback past storage quota' }),
+      });
+      assert.equal(overCapRes.status, 507);
+
+      const stored = await fs.readFile(path.join(strictTmp, 'feedback.jsonl'), 'utf8');
+      assert.equal(stored.includes('\x07') || stored.includes('\x1b'), false);
+    } finally {
+      await new Promise((resolve) => strictServer.close(resolve));
+      await fs.rm(strictTmp, { recursive: true, force: true });
+    }
   });
 });
