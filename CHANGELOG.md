@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Missed Recurring Zoom Panopto Recitations (`packages/moodle-client/src/panoptoScraper.ts`, `packages/moodle-client/__tests__/panopto.test.ts`, `TC-PAN-03`)**:
+  - Removed title-based cross-date recitation grouping in `filterAndDeduplicateRecordings` that collapsed all recitations sharing the same normalized title into only the single newest `publishedDate` (which silently dropped recurring weekly Zoom recitations such as `"תרגול שלישי רביעי 17:00-18:00"` in Waves, recurring TA-hosted sessions in Software 1 and Methods of Theoretical Physics 1, and multi-TA numbered recitations uploaded on different days).
+  - Deduplicated recordings strictly by Panopto session/delivery ID (`DeliveryID` / `ViewerUrl` ID) while merging missing metadata (`publishedDate`, `host`, `folderId`, `durationSeconds`) across sources and hardening `fetchPanoptoFolderSessions` ID fallback extraction.
+
 ### Added
 - **Scoped Partial Sync (`#63`, `C1`) & Website Fact-Checking / Self-Hosted Feedback Survey (`packages/moodle-client`, `apps/extension`, `website/`)**:
   - **Scoped Partial Sync (`#63`, `C1`, `TC-SYNC-SCOPE-01`)**: Added `SyncScope = 'all' | 'assignments' | 'recordings'` and `cachedAssignments` support in `packages/moodle-client` (`syncProgress.ts`, `syncEngine.ts`), merged scoped results non-destructively into `cachedSyncResult` in `apps/extension/src/background/serviceWorker.ts` (scoping Local FS sync to `'all'` and Google Tasks/deadline alerts to `'all' | 'assignments'`), added contextual `.scoped-refresh-btn` icons inside Assignments & Recordings filter bars, switched Panopto enable/date-widening actions to run `'recordings'`-only sync, and added stage filtering to `SyncProgressWindow` (`__tests__/scopedSync.test.ts`).

@@ -35,7 +35,7 @@ When implementing features in TypeScript, refer to the corresponding legacy Pyth
 | `legacy/clients/moodle_client.py` | `get_course_contents()` | `packages/moodle-client/moodleApi.ts` | Retrieve sections list for file/zoom parsing. |
 | `legacy/clients/moodle_client.py` | `parse_course_metadata()` | `packages/moodle-client/courseParser.ts` | Parse TAU shortname string via regex patterns. |
 | `legacy/clients/google_client.py` | `sync_task()` | `packages/moodle-client/googleTasksSync.ts` | Google Tasks REST client logic. |
-| `legacy/clients/panopto_client.py` | `PanoptoClient` / `_filter_and_deduplicate` | `packages/moodle-client/panoptoScraper.ts` | 3-tier Panopto folder discovery, session fetching, recitation deduplication & section matching. |
+| `legacy/clients/panopto_client.py` | `PanoptoClient` / `_filter_and_deduplicate` | `packages/moodle-client/panoptoScraper.ts` | 3-tier Panopto folder discovery, session fetching, session-ID deduplication & section matching. |
 | `legacy/server/services/sync_service.py`| `run_sync_task()` | `packages/moodle-client/syncEngine.ts` | Orchestrates the sync sequence. |
 
 ---

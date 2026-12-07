@@ -361,7 +361,7 @@ When `enablePanopto: true` (`ExtensionSettings.panoptoEnabled`) is enabled, Nood
 * **`filterAndDeduplicateRecordings(recordings, classificationOptions)`**:
   * Filters out invalid/garbage titles (`len < 5` or lacking alphabetical/Hebrew characters) and accidental short clips (`durationSeconds < 60`).
   * Preserves `host`, resolved `type`, and `classificationSource`.
-  * Deduplicates recitation series by stripping part suffixes (`חלק 1`, `part 2`, `a-c`), grouping by base recitation title, and keeping all parts from the most recent `publishedDate`.
+  * Deduplicates recordings strictly by Panopto session/delivery ID (`DeliveryID` / `ViewerUrl` ID), enriching missing metadata (`publishedDate`, `host`, `folderId`, `durationSeconds`) across sources while preserving all distinct recurring weekly Zoom sessions (e.g. `"תרגול שלישי רביעי 17:00-18:00"`) and multi-TA uploads across dates.
 * **`matchRecordingToSection(recording, courseSectionNames)`**:
   * Associates each recording with a Moodle course section by matching lecture/recitation/week numbers or title keyword overlap, falling back to `'הקלטות פנופטו'`.
 
