@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
-## [4.2.2] - 2026-12-09
+## [4.2.3] - 2026-12-09
 
 ### Added
 - **Signed Android APK GitHub Release CI, `withNoodleNative` Expo Config Plugin & In-App APK Update Checker (`#62`, `D6`, `.github/workflows/`, `apps/mobile/`, `scripts/verify-release.mjs`, `TC-MOB-025`, `TC-CICD-02`)**:
@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - Added `apps/mobile/src/services/updateChecker.ts` (`api.github.com/repos/duck-5/Noodle/releases/latest` with 6-hour SQLite cache, APK asset verification, and per-version dismissal) surfaced via a non-intrusive dismissible banner in `apps/mobile/src/app/_layout.tsx` and a manual `"Check for Updates"` action + synced `v4.2.0` badge in `apps/mobile/src/app/(tabs)/settings.tsx`.
 
 ### Fixed
+- **Misnamed JPEG Header in `logo-glow.png` Breaking Android `AAPT2` Resource Crunch (`apps/mobile/assets/images/logo-glow.png`, `apps/mobile/__tests__/unit/releaseAndUpdate.test.ts`)**: Re-encoded `logo-glow.png` from JFIF/JPEG bytes into a genuine 8-bit PNG so `:app:mergeReleaseResources` (`Aapt2CompileRunnable`) compiles all drawable assets cleanly, and added an automated PNG magic-header regression test across `apps/mobile/assets/`.
 - **Panopto Merge Conflict Duplication in `@tautracker/moodle-client` (`packages/moodle-client/src/panoptoScraper.ts`)**: Resolved duplicated variable declarations and misaligned `try/catch` braces introduced during the `panopto` branch merge (`ef564f6`) that broke `pnpm run build:moodle-client` (`postinstall`).
 - **Missed Recurring Zoom Panopto Recitations (`packages/moodle-client/src/panoptoScraper.ts`, `packages/moodle-client/__tests__/panopto.test.ts`, `TC-PAN-03`)**:
   - Removed title-based cross-date recitation grouping in `filterAndDeduplicateRecordings` that collapsed all recitations sharing the same normalized title into only the single newest `publishedDate` (which silently dropped recurring weekly Zoom recitations such as `"תרגול שלישי רביעי 17:00-18:00"` in Waves, recurring TA-hosted sessions in Software 1 and Methods of Theoretical Physics 1, and multi-TA numbered recitations uploaded on different days).

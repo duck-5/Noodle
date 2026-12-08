@@ -165,6 +165,34 @@ dependencies {
       expect(moduleKt).toContain('nidp.tau.ac.il');
       expect(packageKt).toContain('class NoodleNativePackage : BaseReactPackage()');
     });
+
+    it('ensures every .png asset in apps/mobile/assets has a genuine PNG header for Android AAPT2 compilation', () => {
+      const mobileRoot = path.resolve(
+        (globalThis as any).process?.cwd?.() || '.'
+      );
+      const assetsDir = path.join(mobileRoot, 'assets');
+      const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+      const collectPngs = (dir: string): string[] => {
+        const out: string[] = [];
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            out.push(...collectPngs(full));
+          } else if (entry.name.toLowerCase().endsWith('.png')) {
+            out.push(full);
+          }
+        }
+        return out;
+      };
+
+      const pngFiles = collectPngs(assetsDir);
+      expect(pngFiles.length).toBeGreaterThan(0);
+      for (const pngPath of pngFiles) {
+        const header = fs.readFileSync(pngPath).subarray(0, 8);
+        expect(Array.from(header)).toEqual(pngMagic);
+      }
+    });
   });
 
   describe('updateChecker.ts GitHub Releases APK update check', () => {
