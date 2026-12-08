@@ -44,6 +44,11 @@ exclude_extensions = {
     '.xpi',
     '.crx',
     '.pem',
+    '.keystore',
+    '.jks',
+    '.p12',
+    '.pfx',
+    '.key',
     '.log',
 }
 
