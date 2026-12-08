@@ -2,7 +2,7 @@
   "expo": {
     "name": "Noodle",
     "slug": "noodle",
-    "version": "4.2.1",
+    "version": "4.2.2",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": ["mobile", "noodle", "com.noodle.tau", "com.googleusercontent.apps.510394355212-opk74l9lv3e44sv3m1c1u96ocsdn1n0j"],
@@ -24,7 +24,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.noodle.tau",
-      "versionCode": 40201
+      "versionCode": 40202
     },
     "web": {
       "output": "static",

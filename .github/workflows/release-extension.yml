@@ -162,11 +162,13 @@ jobs:
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "[OK] Android target: versionName=${VERSION}, versionCode=${VERSION_CODE}"
 
-      - name: Set up JDK 17 (Temurin)
+      - name: Set up JDK 17 & 21 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: |
+            21
+            17
 
       - name: Decode & validate Android release keystore
         env:
@@ -189,14 +191,28 @@ jobs:
             -alias "$ANDROID_KEY_ALIAS" > /dev/null
           echo "[OK] Validated keystore and alias '${ANDROID_KEY_ALIAS}'."
 
-      - name: Set up Android SDK & accept licenses
-        uses: android-actions/setup-android@v3
-
-      - name: Ensure Android SDK packages & licenses are installed
+      - name: Configure Android SDK, accept licenses & install build packages
         run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found at $SDK_DIR"
+            exit 1
+          fi
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "${SDK_DIR}/platform-tools" >> "$GITHUB_PATH"
+
+          SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager binary not found under $SDK_DIR/cmdline-tools"
+            exit 1
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "[OK] Using sdkmanager at $SDKMANAGER (ANDROID_HOME=$SDK_DIR)"
+
           set +o pipefail
-          yes | sdkmanager --licenses > /dev/null 2>&1
-          yes | sdkmanager \
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0" \
@@ -208,6 +224,7 @@ jobs:
             echo "::error::sdkmanager failed with exit code ${SDK_EXIT}"
             exit "$SDK_EXIT"
           fi
+          echo "[OK] Installed Android SDK 36, build-tools 36.0.0, CMake 3.22.1, and NDK 27.1.12297006."
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -256,9 +273,11 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           chmod +x ./gradlew
           ./gradlew app:assembleRelease \
             -PreactNativeArchitectures=armeabi-v7a,arm64-v8a \
+            -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64 \
             --max-workers=2 \
             --no-daemon \
             --stacktrace

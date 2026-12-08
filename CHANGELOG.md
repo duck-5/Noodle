@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
-## [4.2.1] - 2026-12-09
+## [4.2.2] - 2026-12-09
 
 ### Added
 - **Signed Android APK GitHub Release CI, `withNoodleNative` Expo Config Plugin & In-App APK Update Checker (`#62`, `D6`, `.github/workflows/`, `apps/mobile/`, `scripts/verify-release.mjs`, `TC-MOB-025`, `TC-CICD-02`)**:
