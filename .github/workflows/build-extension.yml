@@ -35,6 +35,22 @@ jobs:
       - name: Run Moodle Client Unit Tests
         run: pnpm test:moodle-client
 
+      - name: Run Mobile TypeScript & Unit Tests
+        run: |
+          pnpm --filter mobile run typecheck
+          pnpm --filter mobile test
+
+      - name: Verify Mobile Android Prebuild & Native Bridge Plugin
+        working-directory: apps/mobile
+        env:
+          EXPO_NO_TELEMETRY: '1'
+        run: |
+          pnpm exec expo prebuild --platform android --no-install --clean
+          test -f android/app/src/main/java/com/noodle/tau/NoodleNativeModule.kt
+          test -f android/app/src/main/java/com/noodle/tau/NoodleNativePackage.kt
+          grep -q "NoodleNativePackage()" android/app/src/main/java/com/noodle/tau/MainApplication.kt
+          rm -rf android
+
       - name: Run Cross-Browser Build Parity Tests
         run: pnpm test:parity
 

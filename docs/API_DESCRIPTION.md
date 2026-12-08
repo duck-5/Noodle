@@ -213,11 +213,12 @@ Noodle synchronizes pending assignments to the user's Google Tasks account using
 *   `expo-background-fetch` & `expo-task-manager`: Registers OS-level background sync workers (using iOS background tasks and Android `WorkManager`) to trigger periodic syncing.
 *   `expo-notifications`: Handles scheduling, clearing, and triggering of local push alerts on the user's mobile device, configuring `shouldPlaySound: true` and the Android `deadline-reminders` high-importance channel while omitting string `sound: 'default'` so Android uses the channel default sound (**E11**).
 *   `expo-file-system` & `expo-sharing`: Downloads authenticated course files (`?token={wstoken}`) and pure-TS folder ZIPs to sandboxed cache; file rows open in the native viewer via `FileProvider` `contentUri` (`openContentUri`), while `downloadMoodleFile` / `downloadMoodleFolderZip` invoke Android's native File Explorer (`Intent.ACTION_CREATE_DOCUMENT` via `NoodleNativeModule.saveFileWithSystemExplorer`) and fall back to MediaStore/SAF/`expo-sharing` only when `ACTION_CREATE_DOCUMENT` is unsupported (never on user cancellation, with `cleanupTempZip()` always running) (**C3, E8**).
-*   `NoodleNativeModule` (`apps/mobile/android/.../NoodleNativeModule.kt` & `apps/mobile/src/services/nativeBridge.ts`):
+*   `NoodleNativeModule` (`apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, injected via `apps/mobile/plugins/withNoodleNative.js`, & `apps/mobile/src/services/nativeBridge.ts`):
     *   `hasPanoptoAuthCookie()` / `hasPanoptoAuthCookieNative()`: Inspects Android `CookieManager` on `https://tau.cloud.panopto.eu` & `/Panopto/` for `.ASPXAUTH` (**C1**).
     *   `saveFileWithSystemExplorer(sourcePath, fileName, mimeType)` / `saveFileWithSystemExplorerNative()`: Launches `Intent.ACTION_CREATE_DOCUMENT`, streams on `ioExecutor` via `BaseActivityEventListener`, returns `{ saved, uri, cancelled }` (**C3**).
     *   `fetchMoodleMobileTokenViaLaunch(username, idNumber, password)` / `fetchMoodleMobileTokenViaLaunchNative()`: Non-redirecting OkHttp + WebView `CookieManager` hybrid `CookieJar` following `/admin/tool/mobile/launch.php` & SAML NIDP forms to extract `moodlemobile://token=` (**C5**).
     *   Also exposes `openContentUri`, `saveToMediaStoreDownloads`, `flushCookies`, and `clearAllCookies`.
+*   `updateChecker.ts` (`apps/mobile/src/services/updateChecker.ts`): Queries `GET https://api.github.com/repos/duck-5/Noodle/releases/latest` (6-hour SQLite cache in `preferences`, strict `https://github.com/duck-5/Noodle/` asset URL validation, draft/prerelease exclusion) to notify sideloaded Android users when a newer `noodle-v<version>-android.apk` release is available (**D6**).
 
 ---
 

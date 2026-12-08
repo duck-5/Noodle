@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+  checkMobileVersionAlignment,
   extractChangelogSection,
   parseReleaseTag,
   verifyExtensionVersions,
@@ -76,5 +77,33 @@ test('extractChangelogSection prefers exact version section and falls back to Un
   const fallbackDefault = extractChangelogSection('# Changelog\n', '9.9.9');
   assert.equal(fallbackDefault.source, 'fallback');
   assert.equal(fallbackDefault.markdown, 'Release v9.9.9. See CHANGELOG.md for details.');
+});
+
+test('checkMobileVersionAlignment reports alignment when apps/mobile exists and ignores missing fixtures', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noodle-mobile-ver-test-'));
+  try {
+    assert.deepEqual(checkMobileVersionAlignment('4.1.0', tmpDir), {
+      present: false,
+      aligned: true,
+      appJsonVersion: null,
+      mobilePackageVersion: null,
+    });
+
+    const mobileDir = path.join(tmpDir, 'apps', 'mobile');
+    fs.mkdirSync(mobileDir, { recursive: true });
+    fs.writeFileSync(path.join(mobileDir, 'app.json'), JSON.stringify({ expo: { version: '4.1.0' } }));
+    fs.writeFileSync(path.join(mobileDir, 'package.json'), JSON.stringify({ version: '4.1.0' }));
+
+    assert.deepEqual(checkMobileVersionAlignment('4.1.0', tmpDir), {
+      present: true,
+      aligned: true,
+      appJsonVersion: '4.1.0',
+      mobilePackageVersion: '4.1.0',
+    });
+
+    assert.equal(checkMobileVersionAlignment('4.2.0', tmpDir).aligned, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

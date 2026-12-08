@@ -50,6 +50,32 @@ export function verifyExtensionVersions(expectedVersion, rootDir = DEFAULT_ROOT_
 }
 
 /**
+ * Checks whether apps/mobile/app.json and apps/mobile/package.json match the release tag version.
+ * Returns { aligned, appJsonVersion, mobilePackageVersion } without failing extension-only fixtures.
+ */
+export function checkMobileVersionAlignment(expectedVersion, rootDir = DEFAULT_ROOT_DIR) {
+  const appJsonPath = path.join(rootDir, 'apps', 'mobile', 'app.json');
+  const mobilePkgPath = path.join(rootDir, 'apps', 'mobile', 'package.json');
+  if (!fs.existsSync(appJsonPath) || !fs.existsSync(mobilePkgPath)) {
+    return { present: false, aligned: true, appJsonVersion: null, mobilePackageVersion: null };
+  }
+
+  const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf-8'));
+  const mobilePkg = JSON.parse(fs.readFileSync(mobilePkgPath, 'utf-8'));
+  const appJsonVersion = appJson?.expo?.version ?? null;
+  const mobilePackageVersion = mobilePkg?.version ?? null;
+  const aligned =
+    appJsonVersion === expectedVersion && mobilePackageVersion === expectedVersion;
+
+  return {
+    present: true,
+    aligned,
+    appJsonVersion,
+    mobilePackageVersion,
+  };
+}
+
+/**
  * Extracts the markdown body for `## [<version>]` from CHANGELOG.md.
  * Falls back to `## [Unreleased]` if a dedicated version section is not yet cut.
  */
@@ -113,6 +139,17 @@ function main() {
   const { tag, version } = parseReleaseTag(rawTag);
   verifyExtensionVersions(version, rootDir);
   console.log(`[OK] Verified tag "${tag}" matches manifest.json and package.json (v${version}).`);
+
+  const mobileAlignment = checkMobileVersionAlignment(version, rootDir);
+  if (mobileAlignment.present) {
+    if (mobileAlignment.aligned) {
+      console.log(`[OK] Verified mobile app.json and package.json match v${version}.`);
+    } else {
+      console.warn(
+        `::notice::apps/mobile versions (app.json="${mobileAlignment.appJsonVersion}", package.json="${mobileAlignment.mobilePackageVersion}") differ from tag v${version}; CI will stamp NOODLE_RELEASE_VERSION=${version} on the Android APK.`
+      );
+    }
+  }
 
   const changelogPath = path.join(rootDir, 'CHANGELOG.md');
   const changelogText = fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, 'utf-8') : '';

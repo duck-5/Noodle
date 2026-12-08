@@ -232,6 +232,8 @@ graph LR
 | **TC-WEB-001** | Official Website Showcase & Responsive Feature Explorer | Website (noodle.mantin.dev) | Automated & Browser Agent | Web Showcase & Landing |
 | **TC-MOB-01** | Animated Splash & Brand Launch Screen | Mobile Only | Browser Agent | Mobile Specials |
 | **TC-MOB-02** | Offline SQLite Cache Rendering | Mobile Only | Automated & Browser Agent | Mobile Specials |
+| **TC-MOB-025** | Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`#62`) | Mobile Only | Automated | Mobile Release & Updates |
+| **TC-CICD-02** | Tag-Triggered Signed Android Release APK Build, `apksigner` v2+ Verification & GitHub Release Asset (`#62`) | Mobile & CI | Automated | CI/CD Release |
 | **TC-EDGE-01** | Token Expiration During Active Sync | All (Mobile + Chrome + Firefox) | Automated & Browser Agent | Edge & Stress |
 | **TC-EDGE-02** | Corrupted / Malformed Course Metadata | All (Mobile + Chrome + Firefox) | Automated | Edge & Stress |
 | **TC-EDGE-03** | High Course Volume Stress (30+ Courses) | All (Mobile + Chrome + Firefox) | Automated & Browser Agent | Edge & Stress |
@@ -2248,3 +2250,21 @@ graph LR
   1. Website copy removes inaccurate MIT license, credit-point/weighted GPA, letter-grade/class-average/rubric, 2-way Google Tasks, `"University"` list, and local-only preference sync claims, adding accurate documentation of Global Search (`/` / `Alt+K`), What's New strip, Semester Progress, Scoped Sync (`C1`), Lecturer/TA filtering with durations, 4 Theme modes, Card-based Settings, and Local Folder Sync across both English and full Hebrew (`data-i18n` / RTL).
   2. `#feedback` survey validates 1–5 star rating, supports optional topic tags, browser pill, comment, and honeypot, and posts JSON to `POST /api/feedback` (falling back gracefully to a pre-filled `mailto:` link if the endpoint is unreachable).
   3. `website/feedback-server/server.mjs` persists valid submissions to `feedback.jsonl`, silently ignores honeypot spam, enforces global 1-per-second cooldown (`globalCooldownMs`), per-IP cooldown (`ipCooldownMs`) + sliding-window rate limiting (`429`), duplicate comment suppression, optional `Origin` allowlist (`403`), control-char sanitization, and storage quota (`507`), rejects bad payloads (`400`), and passes all 5 `node --test` assertions (`website/feedback-server/server.test.mjs`).
+
+#### TC-MOB-025: Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`D6`, `#62`)
+* **Platform Target**: `Mobile Only`
+* **Modality**: `Automated`
+* **Target Components**: `apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `apps/mobile/native/android/com/noodle/tau/NoodleNativePackage.kt`, `apps/mobile/plugins/withNoodleNative.js`, `apps/mobile/app.json`, `apps/mobile/src/services/updateChecker.ts`, `apps/mobile/src/app/_layout.tsx`, `apps/mobile/src/app/(tabs)/settings.tsx`, `apps/mobile/__tests__/unit/releaseAndUpdate.test.ts`
+* **Expected Behavior**:
+  1. `withNoodleNative.js` derives strictly monotonic Android `versionCode = major * 10000 + minor * 100 + patch` (honoring `NOODLE_RELEASE_VERSION`), copies `NoodleNativeModule.kt` and `NoodleNativePackage.kt` (`BaseReactPackage` New Architecture interop) into `android/app/src/main/java/com/noodle/tau/`, registers `add(NoodleNativePackage())` in `MainApplication.kt`, injects Android 11+ `<queries>` (`VIEW */*`, `CREATE_DOCUMENT */*`, `https`/`http`, `CustomTabsService`, `zoomus`, `mailto`), `POST_NOTIFICATIONS`, `ACCESS_NETWORK_STATE`, and `android:resizeableActivity="true"` into `AndroidManifest.xml`, adds `com.squareup.okhttp3:okhttp` and v1/v2/v3 `signingConfigs.release` (`NOODLE_REQUIRE_RELEASE_SIGNING` guard) into `app/build.gradle`, and trims `reactNativeArchitectures` to `armeabi-v7a,arm64-v8a` with `-Xmx4096m` Gradle heap.
+  2. `updateChecker.ts` checks `https://api.github.com/repos/duck-5/Noodle/releases/latest` (6-hour SQLite cache, draft/prerelease exclusion, strict `https://github.com/duck-5/Noodle/` `.apk` asset verification, per-version dismissal in `dismissed_update_version`) and surfaces a non-intrusive dismissible `apk-update-banner` in `_layout.tsx` plus a manual `settings-check-updates-btn` and synced `v<version>` badge in `settings.tsx`.
+* **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test` (`__tests__/unit/releaseAndUpdate.test.ts`), and `pnpm --filter mobile exec expo prebuild --platform android --no-install --clean`.
+
+#### TC-CICD-02: Parallel Signed Android Release APK Build, `apksigner` v2+ Verification & GitHub Release Publishing (`D6`, `#62`)
+* **Platform Target**: `Mobile & GitHub Actions CI`
+* **Modality**: `Automated`
+* **Target Components**: `.github/workflows/release-extension.yml`, `.github/workflows/build-extension.yml`, `scripts/verify-release.mjs`, `scripts/verify-release.test.mjs`, `docs/developer-guide.md`
+* **Expected Behavior**:
+  1. On `v*` tag pushes (and standalone via `workflow_dispatch`), `build-android` validates `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` upfront with `keytool -list`, runs mobile `typecheck` & unit tests, runs `expo prebuild --platform android --no-install --clean`, and assembles a signed release APK (`armeabi-v7a,arm64-v8a`) with `NOODLE_REQUIRE_RELEASE_SIGNING=true`.
+  2. Post-build verification asserts embedded `assets/index.android.bundle`, APK Signature Scheme v2+ (`apksigner verify --min-sdk-version 24 --print-certs`) with a non-debug certificate, and `aapt2 dump badging` match for `com.noodle.tau`, `versionCode`, `versionName`, `armeabi-v7a`, and `arm64-v8a`, wiping the temporary keystore in `if: always()`.
+  3. On `v*` tag pushes, `release` combines browser extension archives and `noodle-v<version>-android.apk`, generates a unified `SHA256SUMS.txt`, and publishes all assets atomically via `gh release create`.

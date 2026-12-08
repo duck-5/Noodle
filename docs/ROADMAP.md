@@ -36,7 +36,7 @@ This roadmap organizes Noodle's upcoming work around **student adoption**: getti
 
 ---
 
-## Milestone 2: Mobile Distributable v1 (`mobile-launch`) — IN PROGRESS (`D1`–`D5` COMPLETED `#57`–`#61`; `D6` `#62` remaining)
+## Milestone 2: Mobile Distributable v1 (`mobile-launch`) — COMPLETED (`D1`–`D6`, `#57`–`#62`)
 *Goal: Polish the Mobile Cockpit (`apps/mobile`) to match Extension quality and automate signed Android APK releases on GitHub.*
 
 | ID | Item | Details & Implementation Notes | Value | Difficulty |
@@ -46,7 +46,7 @@ This roadmap organizes Noodle's upcoming work around **student adoption**: getti
 | **D3** *(Done, #59)* | **Mobile first-run polish & silent 14-day recordings default** | Add client-only Trust Card on `onboarding.tsx` Step 1, show loading skeletons on Home during first sync, default `panoptoSyncFromDate` silently to 14 days for new users (instead of `null` full-semester flood), show the start-date picker + *"All past recordings will appear unwatched"* warning in Settings and when enabling Recordings for the first time, and remove leftover Beta wording in `settings.tsx` / `i18n.ts`. | 5 | 2 |
 | **D4** *(Done, #60)* | **Buttery-smooth horizontal tab swiping** | Replace the competing `PanResponder` + `Tabs` wrapper in `(tabs)/_layout.tsx` (which slid the bottom bar off-screen) with a `withLayoutContext` + `TabRouter` UI-thread `Gesture.Pan()` + Reanimated 1:1 horizontal pager keeping the bottom tab bar anchored. | 4 | 4 |
 | **D5** *(Done, #61)* | **Smoother flowing glow on closest task** | Rebuild `ClosestTaskGlowWrap` in `NoodleAnimations.tsx` using a UI-thread `react-native-reanimated` rotating gradient border mask (`1.5px` ring) matching the extension's `conic-gradient` beam. | 3 | 3 |
-| **D6** | **Signed Android APK on tag + in-app update check** | Move untracked `apps/mobile/android/` custom Kotlin code (`NoodleNativeModule.kt`, `MainApplication.kt`, `AndroidManifest.xml`) into an Expo config plugin (or track `android/`), configure release keystore signing via GitHub Secrets, derive monotonic `versionCode` from semver, trim release ABIs (`armeabi-v7a,arm64-v8a`), attach `noodle-v<version>-android.apk` to GitHub Releases on tag, and add an in-app GitHub Releases update check. | 5 | 3 |
+| **D6** *(Done, #62)* | **Signed Android APK on tag + in-app update check** | Tracked `NoodleNativeModule.kt` & `NoodleNativePackage.kt` under `apps/mobile/native/android/com/noodle/tau/` wired via Expo config plugin `apps/mobile/plugins/withNoodleNative.js`, configured v1/v2/v3 release keystore signing via GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`), derived monotonic `versionCode` (`major*10000 + minor*100 + patch`), trimmed release ABIs (`armeabi-v7a,arm64-v8a`), attached verified `noodle-v<version>-android.apk` + `SHA256SUMS.txt` to GitHub Releases on `v*` tag push (plus `workflow_dispatch`), and added an in-app GitHub Releases APK update check (`updateChecker.ts`). | 5 | 3 |
 
 ---
 

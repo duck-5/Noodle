@@ -301,6 +301,12 @@ export const translations = {
     session_expired_desc: "הסשן שלך פג. התחבר מחדש בלחיצה אחת כדי להמשיך בסנכרון.",
     reconnect_btn: "התחבר מחדש",
     reconnecting_btn: "מתחבר מחדש...",
+    update_available_title: "גרסה חדשה זמינה: v{version}",
+    update_available_desc: "הורד והתקן את קובץ ה-APK המעודכן מ-GitHub Releases.",
+    update_download_btn: "הורד APK",
+    check_updates_btn: "בדוק עדכונים",
+    checking_updates_btn: "בודק עדכונים...",
+    up_to_date_notice: "האפליקציה מעודכנת לגרסה האחרונה (v{version}).",
   },
   en: {
     // Navigation tabs
@@ -600,6 +606,12 @@ export const translations = {
     session_expired_desc: "Your Moodle session expired. Reconnect in one tap to resume syncing.",
     reconnect_btn: "Reconnect",
     reconnecting_btn: "Reconnecting...",
+    update_available_title: "New version available: v{version}",
+    update_available_desc: "Download and install the latest signed APK from GitHub Releases.",
+    update_download_btn: "Download APK",
+    check_updates_btn: "Check for Updates",
+    checking_updates_btn: "Checking...",
+    up_to_date_notice: "You are on the latest version (v{version}).",
   },
 } as const;
 

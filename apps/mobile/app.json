@@ -2,7 +2,7 @@
   "expo": {
     "name": "Noodle",
     "slug": "noodle",
-    "version": "1.0.0",
+    "version": "4.1.0",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": ["mobile", "noodle", "com.noodle.tau", "com.googleusercontent.apps.510394355212-opk74l9lv3e44sv3m1c1u96ocsdn1n0j"],
@@ -19,10 +19,12 @@
     "android": {
       "adaptiveIcon": {
         "backgroundColor": "#FAF5EB",
-        "foregroundImage": "./assets/images/android-icon-foreground.png"
+        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.noodle.tau"
+      "package": "com.noodle.tau",
+      "versionCode": 40100
     },
     "web": {
       "output": "static",
@@ -43,7 +45,8 @@
             "imageWidth": 120
           }
         }
-      ]
+      ],
+      "./plugins/withNoodleNative"
     ],
     "experiments": {
       "typedRoutes": true,

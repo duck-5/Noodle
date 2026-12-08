@@ -86,26 +86,52 @@ pnpm test:e2e:headed
 
 ---
 
-## 6. Automated GitHub Releases (Tag Push)
+## 6. Automated GitHub Releases (Browser Extensions & Signed Android APK)
 
-Tag pushes matching `v*` (e.g., `git tag v4.0.4 && git push origin v4.0.4`) trigger [`.github/workflows/release-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/release-extension.yml), while regular branch pushes and PRs run [`.github/workflows/build-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/build-extension.yml) (with `tags-ignore: ['v*']` to avoid duplicate runs).
+Tag pushes matching `v*` (e.g., `git tag v4.1.1 && git push origin v4.1.1`) trigger [`.github/workflows/release-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/release-extension.yml) (running `build-extension` and `build-android` in parallel before publishing a single atomic GitHub Release), while regular branch pushes and PRs run [`.github/workflows/build-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/build-extension.yml) (with `tags-ignore: ['v*']` to avoid duplicate runs). You can also trigger **`Release Extension & Android APK`** manually via **Actions -> Run workflow** (`workflow_dispatch`) to build, sign, verify, and download a phone-installable Android `.apk` artifact without publishing a live tag release.
+
+### Generating the Android Release Keystore (One-Time Setup)
+Generate a dedicated production PKCS12 signing keystore (keep a secure offline backup — Android requires the **same signing certificate** across all future APK upgrades on users' phones!):
+
+```bash
+keytool -genkeypair -v \
+  -storetype PKCS12 \
+  -keystore noodle-release.keystore \
+  -alias noodle \
+  -keyalg RSA \
+  -keysize 4096 \
+  -validity 10000 \
+  -dname "CN=Noodle TAU, OU=Mobile, O=Noodle, L=Tel Aviv, C=IL"
+
+# Encode as a single-line Base64 string for GitHub Actions secret ANDROID_KEYSTORE_BASE64:
+base64 -w 0 noodle-release.keystore
+```
+*(Never commit `noodle-release.keystore` to git; `*.keystore` / `*.jks` are gitignored.)*
 
 ### Pre-Release Checklist
-1. Bump `version` in both `apps/extension/src/manifest.json` and `apps/extension/package.json` to match `<version>` (`X.Y.Z`).
+1. Bump `version` to `<version>` (`X.Y.Z`) across:
+   - `apps/extension/src/manifest.json` and `apps/extension/package.json`
+   - `apps/mobile/app.json` (`expo.version`) and `apps/mobile/package.json` *(Note: `apps/mobile/plugins/withNoodleNative.js` automatically derives monotonic Android `versionCode = major * 10000 + minor * 100 + patch` and CI stamps `NOODLE_RELEASE_VERSION=<version>` during `expo prebuild`.)*
 2. Move release notes in `CHANGELOG.md` under `## [<version>] - YYYY-MM-DD` (if omitted, `scripts/verify-release.mjs` falls back to `## [Unreleased]` with a warning).
-3. Ensure repository Actions secrets are configured for Mozilla AMO signing:
+3. Ensure repository Actions secrets are configured for **Android Release APK Signing** (`build-android` job):
+   - `ANDROID_KEYSTORE_BASE64`: Base64-encoded release keystore file
+   - `ANDROID_KEYSTORE_PASSWORD`: Keystore password
+   - `ANDROID_KEY_ALIAS`: Key alias inside the keystore (e.g., `noodle`)
+   - `ANDROID_KEY_PASSWORD`: Private key password (same as `ANDROID_KEYSTORE_PASSWORD` for PKCS12 keystores)
+4. Ensure repository Actions secrets are configured for **Mozilla AMO Signing** (`build-extension` job):
    - `WEB_EXT_API_KEY`: AMO JWT issuer (`user:...`)
    - `WEB_EXT_API_SECRET`: AMO JWT secret
    - Optional repository variable `AMO_CHANNEL`: defaults to `listed` (submits `releases/noodle-v<version>-source-code.zip` via `--upload-source-code`); set to `unlisted` for self-distributed `.xpi` releases.
-4. Optional Chrome Web Store automated upload & publish (`publish-chrome-web-store` job, non-blocking — skipped gracefully if any secret is unset):
+5. Optional **Chrome Web Store** automated upload & publish (`publish-chrome-web-store` job, non-blocking — skipped gracefully if any secret is unset):
    - `CWS_EXTENSION_ID`: 32-character extension ID from Chrome Web Store Developer Dashboard
    - `CWS_CLIENT_ID`: Google Cloud OAuth 2.0 Client ID (with Chrome Web Store API enabled)
    - `CWS_CLIENT_SECRET`: Google Cloud OAuth 2.0 Client Secret
    - `CWS_REFRESH_TOKEN`: OAuth 2.0 Refresh Token (publish the GCP OAuth consent screen to **Production** so refresh tokens do not expire after 7 days)
 
 ### Generated Release Assets
+- `noodle-v<version>-android.apk` — Production-signed universal ARM (`armeabi-v7a` + `arm64-v8a`) Android APK verified with APK Signature Scheme v1/v2/v3, embedded Hermes bytecode bundle (`assets/index.android.bundle`), and monotonic `versionCode`
 - `noodle-v<version>-chrome.zip` — Chrome MV3 package (`manifest.json` `"key"` stripped for Chrome Web Store compliance)
 - `noodle-v<version>-firefox.zip` — Firefox MV3 package (`dist-firefox/`)
 - `noodle-v<version>-firefox.xpi` — AMO-signed Firefox package (`web-ext sign`)
 - `noodle-v<version>-source-code.zip` — AMO reviewer source archive (`scripts/package-source.py`)
-- `SHA256SUMS.txt` — SHA-256 checksums for all release archives
+- `SHA256SUMS.txt` — Unified SHA-256 checksums for all release archives and the signed Android APK

@@ -69,6 +69,13 @@ import {
   exportConfigBackupJson,
   importConfigBackupJson,
 } from '@/services/settingsSyncService';
+import {
+  checkMobileAppUpdate,
+  clearDismissedUpdateVersion,
+  getInstalledAppVersion,
+  MobileUpdateCheckResult,
+  openUpdateDownloadUrl,
+} from '@/services/updateChecker';
 
 const SYNC_INTERVAL_OPTIONS = [15, 30, 60, 120] as const;
 
@@ -275,6 +282,10 @@ export default function SettingsScreen() {
   const [mockToggleBusy, setMockToggleBusy] = useState<boolean>(false);
   const [aboutExpanded, setAboutExpanded] = useState<boolean>(false);
   const [disconnecting, setDisconnecting] = useState<boolean>(false);
+  const [updateCheckBusy, setUpdateCheckBusy] = useState<boolean>(false);
+  const [updateCheckInfo, setUpdateCheckInfo] = useState<MobileUpdateCheckResult | null>(null);
+  const [updateStatusNotice, setUpdateStatusNotice] = useState<string | null>(null);
+  const installedVersion = useMemo(() => getInstalledAppVersion(), []);
 
   useEffect(() => {
     let active = true;
@@ -1753,7 +1764,7 @@ export default function SettingsScreen() {
                   ]}
                 >
                   <Text style={[styles.versionBadgeText, { color: theme.primary }]}>
-                    v4.1 • Mobile 1.0.0
+                    v{installedVersion}
                   </Text>
                 </View>
               </View>
@@ -1873,7 +1884,89 @@ export default function SettingsScreen() {
               </Text>
               <ExternalLinkIcon size={12} color={theme.textSecondary} />
             </Pressable>
+
+            {Platform.OS !== 'web' && (
+              <Pressable
+                testID="settings-check-updates-btn"
+                disabled={updateCheckBusy}
+                onPress={() => {
+                  if (updateCheckInfo?.updateAvailable && updateCheckInfo.downloadUrl) {
+                    void openUpdateDownloadUrl(updateCheckInfo.downloadUrl);
+                    return;
+                  }
+                  setUpdateCheckBusy(true);
+                  setUpdateStatusNotice(null);
+                  clearDismissedUpdateVersion();
+                  void checkMobileAppUpdate({ force: true, requireApkAsset: false })
+                    .then((res) => {
+                      setUpdateCheckInfo(res);
+                      if (res.updateAvailable && res.latestVersion) {
+                        setUpdateStatusNotice(
+                          t('update_available_title', { version: res.latestVersion })
+                        );
+                      } else {
+                        setUpdateStatusNotice(
+                          t('up_to_date_notice', { version: res.currentVersion })
+                        );
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => setUpdateCheckBusy(false));
+                }}
+                style={({ pressed }) => [
+                  styles.aboutLinkBtn,
+                  {
+                    backgroundColor: updateCheckInfo?.updateAvailable
+                      ? `${theme.primary}18`
+                      : theme.background,
+                    borderColor: updateCheckInfo?.updateAvailable
+                      ? theme.primary
+                      : theme.border,
+                    flexDirection: rowDir,
+                    opacity: pressed || updateCheckBusy ? 0.75 : 1,
+                  },
+                ]}
+              >
+                <View style={[styles.aboutLinkIconWrap, { backgroundColor: `${theme.primary}22` }]}>
+                  {updateCheckBusy ? (
+                    <ActivityIndicator size="small" color={theme.primary} />
+                  ) : (
+                    <DownloadIcon size={14} color={theme.primary} />
+                  )}
+                </View>
+                <Text
+                  style={[
+                    styles.aboutLinkText,
+                    { color: updateCheckInfo?.updateAvailable ? theme.primary : theme.text },
+                  ]}
+                >
+                  {updateCheckBusy
+                    ? t('checking_updates_btn')
+                    : updateCheckInfo?.updateAvailable && updateCheckInfo.latestVersion
+                      ? `${t('update_download_btn')} (v${updateCheckInfo.latestVersion})`
+                      : t('check_updates_btn')}
+                </Text>
+                {updateCheckInfo?.updateAvailable ? (
+                  <ExternalLinkIcon size={12} color={theme.primary} />
+                ) : null}
+              </Pressable>
+            )}
           </View>
+
+          {updateStatusNotice ? (
+            <Text
+              testID="settings-update-status-text"
+              style={[
+                styles.statusNote,
+                {
+                  color: updateCheckInfo?.updateAvailable ? theme.primary : theme.secondary,
+                  textAlign,
+                },
+              ]}
+            >
+              {updateStatusNotice}
+            </Text>
+          ) : null}
 
           {/* Expandable Privacy & Features Summary */}
           <Pressable

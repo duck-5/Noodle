@@ -1,16 +1,23 @@
-name: Release Extension
+name: Release Extension & Android APK
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override for manual signed APK test build (defaults to apps/mobile/app.json)'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Verify, Package, Sign & Publish Release
+  build-extension:
+    name: Verify, Package & Sign Browser Extensions
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -31,7 +38,9 @@ jobs:
 
       - name: Verify tag matches manifest/package versions & extract changelog notes
         id: meta
-        run: node scripts/verify-release.mjs --tag "${{ github.ref_name }}" --output "${{ runner.temp }}/release-notes.md"
+        run: |
+          mkdir -p releases
+          node scripts/verify-release.mjs --tag "${{ github.ref_name }}" --output "releases/release-notes.md"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -47,7 +56,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build and package Chrome, Firefox & AMO source ZIP archives
-        run: python3 scripts/build-releases.py --version "${{ steps.meta.outputs.version }}"
+        run: |
+          cp releases/release-notes.md "${{ runner.temp }}/release-notes.md"
+          python3 scripts/build-releases.py --version "${{ steps.meta.outputs.version }}"
+          cp "${{ runner.temp }}/release-notes.md" releases/release-notes.md
 
       - name: Verify Chrome & Firefox manifest build parity
         run: pnpm test:parity
@@ -79,35 +91,299 @@ jobs:
           mv "$XPI_FILE" "releases/noodle-v${VERSION}-firefox.xpi"
           rm -rf releases/xpi-tmp
 
-      - name: Generate SHA-256 checksums
-        run: |
-          cd releases
-          sha256sum *.zip *.xpi > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Upload workflow release artifacts
+      - name: Upload browser extension release staging artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: noodle-release-v${{ steps.meta.outputs.version }}
+          name: extension-staging-v${{ steps.meta.outputs.version }}
+          path: releases/
+
+  build-android:
+    name: Build, Sign & Verify Android Release APK
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Android release keystore secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$ANDROID_KEY_ALIAS" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android signing secret(s): ${MISSING[*]}. See docs/developer-guide.md for keystore generation instructions."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release version & monotonic Android versionCode
+        id: meta
+        env:
+          IS_TAG_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$IS_TAG_PUSH" = "true" ]; then
+            node scripts/verify-release.mjs --tag "$REF_NAME"
+            VERSION="${REF_NAME#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="$(node -p "require('./apps/mobile/app.json').expo.version")"
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid resolved Android version '${VERSION}'. Expected X.Y.Z format."
+            exit 1
+          fi
+
+          VERSION_CODE="$(node -p "require('./apps/mobile/plugins/withNoodleNative').computeAndroidVersionCode('${VERSION}')")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "[OK] Android target: versionName=${VERSION}, versionCode=${VERSION_CODE}"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Decode & validate Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/noodle-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded ANDROID_KEYSTORE_BASE64 produced an empty file."
+            exit 1
+          fi
+
+          keytool -list \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "[OK] Validated keystore and alias '${ANDROID_KEY_ALIAS}'."
+
+      - name: Set up Android SDK & accept licenses
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android SDK licenses are accepted
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Mobile TypeScript check & unit tests
+        run: |
+          pnpm --filter mobile run typecheck
+          pnpm --filter mobile test
+
+      - name: Generate native Android project via Expo Prebuild
+        working-directory: apps/mobile
+        env:
+          EXPO_NO_TELEMETRY: '1'
+          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NOODLE_ANDROID_ABIS: armeabi-v7a,arm64-v8a
+        run: |
+          pnpm exec expo prebuild --platform android --no-install --clean
+
+          for REQUIRED_FILE in \
+            "android/app/src/main/java/com/noodle/tau/NoodleNativeModule.kt" \
+            "android/app/src/main/java/com/noodle/tau/NoodleNativePackage.kt"; do
+            if [ ! -f "$REQUIRED_FILE" ]; then
+              echo "::error::Missing required native file after expo prebuild: $REQUIRED_FILE"
+              exit 1
+            fi
+          done
+          grep -q "NoodleNativePackage()" android/app/src/main/java/com/noodle/tau/MainApplication.kt
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Assemble signed release APK (armeabi-v7a, arm64-v8a)
+        working-directory: apps/mobile/android
+        env:
+          EXPO_NO_TELEMETRY: '1'
+          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NOODLE_REQUIRE_RELEASE_SIGNING: 'true'
+          NOODLE_UPLOAD_STORE_FILE: ${{ runner.temp }}/noodle-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew app:assembleRelease \
+            -PreactNativeArchitectures=armeabi-v7a,arm64-v8a \
+            --no-daemon \
+            --stacktrace
+
+      - name: Verify APK signature schemes (v1/v2/v3), embedded bundle & manifest metadata
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          mkdir -p releases/android
+          BUILT_APK="$(find apps/mobile/android/app/build/outputs/apk/release -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [ -z "$BUILT_APK" ] || [ ! -f "$BUILT_APK" ]; then
+            echo "::error::Gradle assembleRelease did not produce a signed APK under apps/mobile/android/app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          TARGET_APK="releases/android/noodle-v${VERSION}-android.apk"
+          cp "$BUILT_APK" "$TARGET_APK"
+
+          APK_SIZE_BYTES="$(stat -c%s "$TARGET_APK")"
+          if [ "$APK_SIZE_BYTES" -lt 5242880 ]; then
+            echo "::error::APK size (${APK_SIZE_BYTES} bytes) is unexpectedly small (< 5 MiB); bundle or native libs may be missing."
+            exit 1
+          fi
+
+          # 1. Verify standalone JS/Hermes bundle is embedded inside the APK
+          if ! unzip -l "$TARGET_APK" | grep -q "assets/index.android.bundle"; then
+            echo "::error::APK is missing assets/index.android.bundle (cannot run standalone on a mobile phone)."
+            exit 1
+          fi
+
+          # 2. Verify cryptographic signature schemes (v2+ required by Android 11+ / targetSdk 36) and reject debug certificates
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          SIGN_OUTPUT="$("$APKSIGNER" verify --verbose --min-sdk-version 24 --print-certs "$TARGET_APK")"
+          echo "$SIGN_OUTPUT"
+
+          if ! echo "$SIGN_OUTPUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::APK is missing APK Signature Scheme v2 (required for installation on Android 11+)."
+            exit 1
+          fi
+
+          if echo "$SIGN_OUTPUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK was signed with the Android Debug certificate instead of the release keystore!"
+            exit 1
+          fi
+
+          # 3. Verify package ID, versionCode, versionName, and ARM 32/64-bit native ABIs
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
+          if [ -z "$AAPT2" ]; then
+            echo "::error::aapt2 not found in $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          BADGING="$("$AAPT2" dump badging "$TARGET_APK")"
+          echo "$BADGING" | head -n 25
+
+          if ! echo "$BADGING" | grep -q "name='com.noodle.tau'"; then
+            echo "::error::APK package name mismatch; expected com.noodle.tau"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"; then
+            echo "::error::APK versionCode mismatch; expected ${EXPECTED_VERSION_CODE}"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "versionName='${VERSION}'"; then
+            echo "::error::APK versionName mismatch; expected ${VERSION}"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "'arm64-v8a'" || ! echo "$BADGING" | grep -q "'armeabi-v7a'"; then
+            echo "::error::APK is missing required physical device ABIs (armeabi-v7a and/or arm64-v8a)."
+            exit 1
+          fi
+
+          (cd releases/android && sha256sum "noodle-v${VERSION}-android.apk" > "noodle-v${VERSION}-android.apk.sha256")
+          cat "releases/android/noodle-v${VERSION}-android.apk.sha256"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/noodle-release.keystore"
+
+      - name: Upload signed Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noodle-android-apk-v${{ steps.meta.outputs.version }}
+          path: releases/android/
+
+  release:
+    name: Publish GitHub Release (Extensions + Signed Android APK)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-extension
+      - build-android
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ needs.build-extension.outputs.version }}
+
+    steps:
+      - name: Download browser extension artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-staging-v${{ needs.build-extension.outputs.version }}
+          path: releases/
+
+      - name: Download signed Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: noodle-android-apk-v${{ needs.build-extension.outputs.version }}
+          path: releases/
+
+      - name: Generate unified SHA-256 checksums
+        run: |
+          cd releases
+          rm -f *.apk.sha256
+          sha256sum *.zip *.xpi *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noodle-release-v${{ needs.build-extension.outputs.version }}
           path: releases/
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.build-extension.outputs.version }}
         run: |
           gh release create "${{ github.ref_name }}" \
             "releases/noodle-v${VERSION}-chrome.zip" \
             "releases/noodle-v${VERSION}-firefox.zip" \
             "releases/noodle-v${VERSION}-firefox.xpi" \
             "releases/noodle-v${VERSION}-source-code.zip" \
+            "releases/noodle-v${VERSION}-android.apk" \
             "releases/SHA256SUMS.txt" \
             --title "Noodle ${{ github.ref_name }}" \
-            --notes-file "${{ runner.temp }}/release-notes.md" \
+            --notes-file "releases/release-notes.md" \
             --verify-tag
 
   publish-chrome-web-store:
     name: Publish to Chrome Web Store
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: release
     runs-on: ubuntu-latest
     continue-on-error: true

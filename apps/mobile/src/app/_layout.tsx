@@ -9,9 +9,17 @@ import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import { SsoWebViewModal } from '@/components/SsoWebViewModal';
 import { SyncProgressBanner } from '@/components/SyncProgressBanner';
 import { TourOverlay } from '@/components/TourOverlay';
-import { CloseIcon, RefreshIcon, ShieldIcon } from '@/components/icons/NoodleIcons';
+import { CloseIcon, DownloadIcon, RefreshIcon, ShieldIcon } from '@/components/icons/NoodleIcons';
 import { AppStateProvider, useAppState } from '@/hooks/use-app-state';
 import { PreferencesProvider, usePreferences } from '@/hooks/use-preferences';
+import {
+  checkMobileAppUpdate,
+  dismissUpdateVersion,
+  getDismissedUpdateVersion,
+  MobileUpdateCheckResult,
+  openUpdateDownloadUrl,
+  shouldAutoCheckForApkUpdates,
+} from '@/services/updateChecker';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -30,6 +38,7 @@ function InnerLayout() {
   } = useAppState();
   const [reconnectModalVisible, setReconnectModalVisible] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<MobileUpdateCheckResult | null>(null);
 
   const isDark = effectiveThemeName === 'dark' || effectiveThemeName === 'coffee';
 
@@ -64,12 +73,39 @@ function InnerLayout() {
     }
   }, [isInitialized, isAuthenticated, hasCompletedOnboarding, segments, router]);
 
+  useEffect(() => {
+    if (!isInitialized || !isAuthenticated || !hasCompletedOnboarding) return;
+    if (!shouldAutoCheckForApkUpdates()) return;
+
+    let mounted = true;
+    void checkMobileAppUpdate()
+      .then((res) => {
+        if (!mounted || !res.updateAvailable || !res.latestVersion) return;
+        if (getDismissedUpdateVersion() === res.latestVersion) return;
+        setAvailableUpdate(res);
+      })
+      .catch(() => {});
+
+    return () => {
+      mounted = false;
+    };
+  }, [isInitialized, isAuthenticated, hasCompletedOnboarding]);
+
   const firstSegment = segments[0] as string | undefined;
   const showReconnectBanner =
     isInitialized &&
     isAuthenticated &&
     hasCompletedOnboarding &&
     sessionExpired &&
+    firstSegment !== 'onboarding' &&
+    firstSegment !== 'oauth2redirect';
+
+  const showUpdateBanner =
+    isInitialized &&
+    isAuthenticated &&
+    hasCompletedOnboarding &&
+    !showReconnectBanner &&
+    Boolean(availableUpdate?.updateAvailable && availableUpdate.latestVersion) &&
     firstSegment !== 'onboarding' &&
     firstSegment !== 'oauth2redirect';
 
@@ -144,6 +180,74 @@ function InnerLayout() {
             <TouchableOpacity
               testID="session-dismiss-btn"
               onPress={clearSessionExpired}
+              style={[styles.dismissBtn, { backgroundColor: theme.backgroundSelected }]}
+              accessibilityLabel={t('cancel')}
+            >
+              <CloseIcon size={15} color={theme.textSecondary} />
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {showUpdateBanner && availableUpdate?.latestVersion && (
+        <View
+          pointerEvents="box-none"
+          style={[
+            styles.reconnectOverlay,
+            { top: Math.max(insets.top, 8) + 8 },
+          ]}
+        >
+          <View
+            testID="apk-update-banner"
+            style={[
+              styles.reconnectCard,
+              {
+                backgroundColor: theme.backgroundElement,
+                borderColor: theme.primary,
+                flexDirection: rowDir,
+              },
+            ]}
+          >
+            <View style={[styles.reconnectIconWrap, { backgroundColor: `${theme.primary}20` }]}>
+              <DownloadIcon size={18} color={theme.primary} />
+            </View>
+
+            <View style={styles.reconnectTextCol}>
+              <Text style={[styles.reconnectTitle, { color: theme.text, textAlign }]}>
+                {t('update_available_title', { version: availableUpdate.latestVersion })}
+              </Text>
+              <Text
+                style={[styles.reconnectDesc, { color: theme.textSecondary, textAlign }]}
+                numberOfLines={2}
+              >
+                {t('update_available_desc')}
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              testID="apk-update-download-btn"
+              onPress={() => {
+                void openUpdateDownloadUrl(availableUpdate.downloadUrl);
+              }}
+              style={[
+                styles.reconnectBtn,
+                { backgroundColor: theme.primary, flexDirection: rowDir },
+              ]}
+            >
+              <DownloadIcon size={14} color={theme.onPrimary} />
+              <Text style={[styles.reconnectBtnText, { color: theme.onPrimary }]}>
+                {t('update_download_btn')}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              testID="apk-update-dismiss-btn"
+              onPress={() => {
+                if (availableUpdate.latestVersion) {
+                  dismissUpdateVersion(availableUpdate.latestVersion);
+                }
+                setAvailableUpdate(null);
+              }}
               style={[styles.dismissBtn, { backgroundColor: theme.backgroundSelected }]}
               accessibilityLabel={t('cancel')}
             >
