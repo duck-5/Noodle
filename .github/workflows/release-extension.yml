@@ -88,7 +88,7 @@ jobs:
             --approval-timeout=300000 \
             "${EXTRA_ARGS[@]}" || true
 
-          XPI_FILE="$(find releases/xpi-tmp -maxdepth 1 -type f -name '*.xpi' | head -n 1)"
+          XPI_FILE="$(find releases/xpi-tmp -maxdepth 1 -type f -name '*.xpi' | sort | tail -n 1)"
           if [ -n "$XPI_FILE" ]; then
             mv "$XPI_FILE" "releases/noodle-v${VERSION}-firefox.xpi"
             echo "[OK] Signed Firefox package ready: releases/noodle-v${VERSION}-firefox.xpi"
@@ -194,13 +194,20 @@ jobs:
 
       - name: Ensure Android SDK packages & licenses are installed
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager \
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1
+          yes | sdkmanager \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "cmake;3.22.1" \
             "ndk;27.1.12297006" > /dev/null
+          SDK_EXIT=$?
+          set -o pipefail
+          if [ "$SDK_EXIT" -ne 0 ]; then
+            echo "::error::sdkmanager failed with exit code ${SDK_EXIT}"
+            exit "$SDK_EXIT"
+          fi
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -262,7 +269,7 @@ jobs:
           EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           mkdir -p releases/android
-          BUILT_APK="$(find apps/mobile/android/app/build/outputs/apk/release -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          BUILT_APK="$(find apps/mobile/android/app/build/outputs/apk/release -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | tail -n 1)"
           if [ -z "$BUILT_APK" ] || [ ! -f "$BUILT_APK" ]; then
             echo "::error::Gradle assembleRelease did not produce a signed APK under apps/mobile/android/app/build/outputs/apk/release"
             exit 1
@@ -311,7 +318,7 @@ jobs:
           fi
 
           BADGING="$("$AAPT2" dump badging "$TARGET_APK")"
-          echo "$BADGING" | head -n 25
+          printf '%s\n' "$BADGING" | head -n 25 || true
 
           if ! echo "$BADGING" | grep -q "name='com.noodle.tau'"; then
             echo "::error::APK package name mismatch; expected com.noodle.tau"

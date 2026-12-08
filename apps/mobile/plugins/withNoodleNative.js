@@ -1,12 +1,5 @@
 const fs = require('fs');
 const path = require('path');
-const {
-  withAndroidManifest,
-  withAppBuildGradle,
-  withDangerousMod,
-  withGradleProperties,
-  withMainApplication,
-} = require('expo/config-plugins');
 
 /**
  * Computes a monotonically increasing Android integer versionCode from a dotted version string.
@@ -223,6 +216,14 @@ function patchAppBuildGradleSource(contents, versionName, versionCode) {
 }
 
 const withNoodleNative = (initialConfig) => {
+  const {
+    withAndroidManifest,
+    withAppBuildGradle,
+    withDangerousMod,
+    withGradleProperties,
+    withMainApplication,
+  } = require('expo/config-plugins');
+
   const config = { ...initialConfig };
 
   const resolvedVersion = String(
