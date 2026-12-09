@@ -303,8 +303,13 @@ jobs:
             exit 1
           fi
 
-          # 1. Verify standalone JS/Hermes bundle is embedded inside the APK
-          if ! unzip -l "$TARGET_APK" | grep -q "assets/index.android.bundle"; then
+          # 1. Verify standalone JS/Hermes bundle is embedded inside the APK (write to file to avoid SIGPIPE under set -o pipefail)
+          ENTRIES_FILE="${{ runner.temp }}/apk-entries.txt"
+          SIGN_FILE="${{ runner.temp }}/apk-sign.txt"
+          BADGING_FILE="${{ runner.temp }}/apk-badging.txt"
+
+          unzip -l "$TARGET_APK" > "$ENTRIES_FILE"
+          if ! grep -Fq "assets/index.android.bundle" "$ENTRIES_FILE"; then
             echo "::error::APK is missing assets/index.android.bundle (cannot run standalone on a mobile phone)."
             exit 1
           fi
@@ -316,15 +321,15 @@ jobs:
             exit 1
           fi
 
-          SIGN_OUTPUT="$("$APKSIGNER" verify --verbose --min-sdk-version 24 --print-certs "$TARGET_APK")"
-          echo "$SIGN_OUTPUT"
+          "$APKSIGNER" verify --verbose --min-sdk-version 24 --print-certs "$TARGET_APK" > "$SIGN_FILE"
+          cat "$SIGN_FILE"
 
-          if ! echo "$SIGN_OUTPUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+          if ! grep -Eq "Verified using v2 scheme.*:[[:space:]]*true" "$SIGN_FILE"; then
             echo "::error::APK is missing APK Signature Scheme v2 (required for installation on Android 11+)."
             exit 1
           fi
 
-          if echo "$SIGN_OUTPUT" | grep -qi "CN=Android Debug"; then
+          if grep -Fqi "CN=Android Debug" "$SIGN_FILE"; then
             echo "::error::APK was signed with the Android Debug certificate instead of the release keystore!"
             exit 1
           fi
@@ -336,22 +341,22 @@ jobs:
             exit 1
           fi
 
-          BADGING="$("$AAPT2" dump badging "$TARGET_APK")"
-          printf '%s\n' "$BADGING" | head -n 25 || true
+          "$AAPT2" dump badging "$TARGET_APK" > "$BADGING_FILE"
+          head -n 25 "$BADGING_FILE" || true
 
-          if ! echo "$BADGING" | grep -q "name='com.noodle.tau'"; then
+          if ! grep -Fq "name='com.noodle.tau'" "$BADGING_FILE"; then
             echo "::error::APK package name mismatch; expected com.noodle.tau"
             exit 1
           fi
-          if ! echo "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"; then
+          if ! grep -Fq "versionCode='${EXPECTED_VERSION_CODE}'" "$BADGING_FILE"; then
             echo "::error::APK versionCode mismatch; expected ${EXPECTED_VERSION_CODE}"
             exit 1
           fi
-          if ! echo "$BADGING" | grep -q "versionName='${VERSION}'"; then
+          if ! grep -Fq "versionName='${VERSION}'" "$BADGING_FILE"; then
             echo "::error::APK versionName mismatch; expected ${VERSION}"
             exit 1
           fi
-          if ! echo "$BADGING" | grep -q "'arm64-v8a'" || ! echo "$BADGING" | grep -q "'armeabi-v7a'"; then
+          if ! grep -Fq "'arm64-v8a'" "$BADGING_FILE" || ! grep -Fq "'armeabi-v7a'" "$BADGING_FILE"; then
             echo "::error::APK is missing required physical device ABIs (armeabi-v7a and/or arm64-v8a)."
             exit 1
           fi
@@ -414,8 +419,12 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
           VERSION: ${{ needs.build-extension.outputs.version }}
         run: |
+          ls -lh releases/
+
           RELEASE_FILES=(
             "releases/noodle-v${VERSION}-chrome.zip"
             "releases/noodle-v${VERSION}-firefox.zip"
@@ -427,11 +436,30 @@ jobs:
           fi
           RELEASE_FILES+=( "releases/SHA256SUMS.txt" )
 
-          gh release create "${{ github.ref_name }}" \
-            "${RELEASE_FILES[@]}" \
-            --title "Noodle ${{ github.ref_name }}" \
-            --notes-file "releases/release-notes.md" \
-            --verify-tag
+          for REQUIRED_PATH in "${RELEASE_FILES[@]}" "releases/release-notes.md"; do
+            if [ ! -s "$REQUIRED_PATH" ]; then
+              echo "::error::Missing or empty required release file: $REQUIRED_PATH"
+              exit 1
+            fi
+          done
+
+          if gh release view "$TAG_NAME" --repo "$GH_REPO" > /dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --repo "$GH_REPO" \
+              --title "Noodle ${TAG_NAME}" \
+              --notes-file "releases/release-notes.md"
+            gh release upload "$TAG_NAME" \
+              "${RELEASE_FILES[@]}" \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "${RELEASE_FILES[@]}" \
+              --repo "$GH_REPO" \
+              --title "Noodle ${TAG_NAME}" \
+              --notes-file "releases/release-notes.md" \
+              --verify-tag
+          fi
 
   publish-chrome-web-store:
     name: Publish to Chrome Web Store

@@ -1,5 +1,6 @@
 package com.noodle.tau
 
+import android.annotation.TargetApi
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
@@ -239,45 +240,59 @@ class NoodleNativeModule(
     }
 
     ioExecutor.execute {
-      val resolver = reactApplicationContext.contentResolver
-      var insertedUri: Uri? = null
-      try {
-        val cleanName = fileName.trim().ifEmpty { "download_${System.currentTimeMillis()}" }
-        val resolvedMime = mimeType.trim().ifEmpty { "application/octet-stream" }
-        val values = ContentValues().apply {
-          put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
-          put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
-          put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Noodle")
-          put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
+      writeToMediaStoreDownloadsApi29(sourcePath, fileName, mimeType, promise)
+    }
+  }
 
-        val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-          ?: throw IOException("MediaStore.Downloads returned null URI")
-        insertedUri = itemUri
-
-        openSourceInputStream(sourcePath).use { input ->
-          val output = resolver.openOutputStream(itemUri)
-            ?: throw IOException("Unable to open MediaStore OutputStream for $itemUri")
-          output.use { out ->
-            copyStream64K(input, out)
-            out.flush()
-          }
-        }
-
-        val publishValues = ContentValues().apply {
-          put(MediaStore.MediaColumns.IS_PENDING, 0)
-        }
-        resolver.update(itemUri, publishValues, null, null)
-        promise.resolve(itemUri.toString())
-      } catch (err: Throwable) {
-        if (insertedUri != null) {
-          try {
-            resolver.delete(insertedUri, null, null)
-          } catch (_: Throwable) {
-          }
-        }
-        promise.reject("MEDIASTORE_SAVE_FAILED", err.message ?: "Failed to save to MediaStore Downloads.", err)
+  @TargetApi(Build.VERSION_CODES.Q)
+  private fun writeToMediaStoreDownloadsApi29(
+    sourcePath: String,
+    fileName: String,
+    mimeType: String,
+    promise: Promise,
+  ) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      promise.reject("API_BELOW_Q", "MediaStore.Downloads requires Android 10 (API 29) or higher.")
+      return
+    }
+    val resolver = reactApplicationContext.contentResolver
+    var insertedUri: Uri? = null
+    try {
+      val cleanName = fileName.trim().ifEmpty { "download_${System.currentTimeMillis()}" }
+      val resolvedMime = mimeType.trim().ifEmpty { "application/octet-stream" }
+      val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
+        put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Noodle")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
       }
+
+      val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: throw IOException("MediaStore.Downloads returned null URI")
+      insertedUri = itemUri
+
+      openSourceInputStream(sourcePath).use { input ->
+        val output = resolver.openOutputStream(itemUri)
+          ?: throw IOException("Unable to open MediaStore OutputStream for $itemUri")
+        output.use { out ->
+          copyStream64K(input, out)
+          out.flush()
+        }
+      }
+
+      val publishValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.IS_PENDING, 0)
+      }
+      resolver.update(itemUri, publishValues, null, null)
+      promise.resolve(itemUri.toString())
+    } catch (err: Throwable) {
+      if (insertedUri != null) {
+        try {
+          resolver.delete(insertedUri, null, null)
+        } catch (_: Throwable) {
+        }
+      }
+      promise.reject("MEDIASTORE_SAVE_FAILED", err.message ?: "Failed to save to MediaStore Downloads.", err)
     }
   }
 
@@ -722,7 +737,7 @@ class NoodleNativeModule(
   ): HttpFollowOutcome {
     var currentReq = initialRequest
     for (hop in 0 until MAX_REDIRECT_HOPS) {
-      client.newCall(currentReq).execute().use { response ->
+      val nextReq: Request = client.newCall(currentReq).execute().use { response ->
         val code = response.code
         if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
           val location = response.header("Location")?.trim()
@@ -758,26 +773,26 @@ class NoodleNativeModule(
           } else {
             nextBuilder.get()
           }
-          currentReq = nextBuilder.build()
-          continue
-        }
-
-        val bodyHtml = response.body?.string().orEmpty()
-        val inlineMatch = MOBILE_TOKEN_SCHEME_REGEX.find(bodyHtml)
-        if (inlineMatch != null) {
-          val matchedUrl = decodeHtmlEntities(inlineMatch.value)
-          val inlineToken = extractMoodleTokenFromUrl(matchedUrl)
-          if (inlineToken != null) {
-            return HttpFollowOutcome.TokenCaptured(token = inlineToken, redirectUrl = matchedUrl)
+          nextBuilder.build()
+        } else {
+          val bodyHtml = response.body?.string().orEmpty()
+          val inlineMatch = MOBILE_TOKEN_SCHEME_REGEX.find(bodyHtml)
+          if (inlineMatch != null) {
+            val matchedUrl = decodeHtmlEntities(inlineMatch.value)
+            val inlineToken = extractMoodleTokenFromUrl(matchedUrl)
+            if (inlineToken != null) {
+              return HttpFollowOutcome.TokenCaptured(token = inlineToken, redirectUrl = matchedUrl)
+            }
           }
-        }
 
-        return HttpFollowOutcome.LandingPage(
-          url = currentReq.url,
-          statusCode = code,
-          html = bodyHtml,
-        )
+          return HttpFollowOutcome.LandingPage(
+            url = currentReq.url,
+            statusCode = code,
+            html = bodyHtml,
+          )
+        }
       }
+      currentReq = nextReq
     }
     throw IOException("Exceeded maximum redirect hops ($MAX_REDIRECT_HOPS)")
   }

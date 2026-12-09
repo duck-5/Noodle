@@ -163,6 +163,8 @@ dependencies {
       expect(moduleKt).toContain('"INVALID_CREDENTIALS"');
       expect(moduleKt).toContain('"TOKEN_LAUNCH_FAILED"');
       expect(moduleKt).toContain('nidp.tau.ac.il');
+      expect(moduleKt).toContain('@TargetApi(Build.VERSION_CODES.Q)');
+      expect(moduleKt).toContain('val nextReq: Request = client.newCall(currentReq).execute().use');
       expect(packageKt).toContain('class NoodleNativePackage : BaseReactPackage()');
     });
 

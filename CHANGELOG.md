@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [4.2.4] - 2026-12-09
+
+### Fixed
+- **Kotlin 2.1 Compilation & API-29 Lint Guard in `NoodleNativeModule.kt` (`#62`, `apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `TC-MOB-025`)**: Replaced a Kotlin 2.2-only non-local `continue` inside an inline `response.use { ... }` lambda in `executeAndFollowForToken` so `:app:compileReleaseKotlin` succeeds cleanly under React Native 0.85's Kotlin `2.1.20` compiler (`-Werror`), and extracted `@TargetApi(Build.VERSION_CODES.Q)` `writeToMediaStoreDownloadsApi29` with an inline `SDK_INT` check for Android Lint `NewApi` (`minSdkVersion 24`).
+- **GitHub Release CI `SIGPIPE` & Checkout-Less `gh release create --repo` Hardening (`#62`, `.github/workflows/release-extension.yml`, `TC-CICD-02`)**: Redirected `unzip -l`, `apksigner verify`, and `aapt2 dump badging` outputs to temporary files instead of piping into `grep -q` under `set -o pipefail` (preventing exit code `141` `SIGPIPE` false negatives on large APKs), and added explicit `--repo "$GH_REPO"`, pre-flight non-empty asset checks, and idempotent `gh release upload --clobber` retry handling to the checkout-less `release` job.
+
+---
+
 ## [4.2.3] - 2026-12-09
 
 ### Added
