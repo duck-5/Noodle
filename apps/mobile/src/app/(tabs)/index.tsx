@@ -58,6 +58,7 @@ import {
 import {
   AnimatedProgressBar,
   ClosestTaskGlowWrap,
+  ReanimatedLayoutBox,
   SpinningIcon,
   animateLayout,
 } from '@/components/ui/NoodleAnimations';
@@ -264,6 +265,8 @@ export default function DashboardScreen() {
   const [globalSearchVisible, setGlobalSearchVisible] = useState(false);
   const [progressMenuOpen, setProgressMenuOpen] = useState(false);
   const [progressInfoOpen, setProgressInfoOpen] = useState(false);
+  const [pendingExpanded, setPendingExpanded] = useState(false);
+  const [catchUpExpanded, setCatchUpExpanded] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -288,14 +291,6 @@ export default function DashboardScreen() {
   const semesterProgressMode: SemesterProgressMode = normalizeSemesterProgressMode(
     settings.semesterProgressMode
   );
-
-  const navigateToTab = (href: '/assignments' | '/recordings') => {
-    if (typeof router.navigate === 'function') {
-      router.navigate(href as Href);
-    } else {
-      router.push(href as Href);
-    }
-  };
 
   const getCourseColor = (courseId: number, fallbackIdx: number = 0): string => {
     return (
@@ -597,8 +592,12 @@ export default function DashboardScreen() {
     }),
     [coursesPanoptoStaff, effectiveCourseStaffMap]
   );
-  const visiblePendingQueue = pendingQueue.slice(0, HOME_QUEUE_LIMIT);
-  const visibleCatchUpQueue = catchUpQueue.slice(0, HOME_QUEUE_LIMIT);
+  const visiblePendingQueue = pendingExpanded
+    ? pendingQueue
+    : pendingQueue.slice(0, HOME_QUEUE_LIMIT);
+  const visibleCatchUpQueue = catchUpExpanded
+    ? catchUpQueue
+    : catchUpQueue.slice(0, HOME_QUEUE_LIMIT);
   const showFirstSyncSplash =
     isFirstSyncLoading &&
     pendingQueue.length === 0 &&
@@ -989,7 +988,12 @@ export default function DashboardScreen() {
           <View
             style={[
               styles.heroGrid,
-              isWideHero && panoptoEnabled && !selectedAssignment && { flexDirection: rowDir },
+              isWideHero &&
+                panoptoEnabled &&
+                !selectedAssignment && {
+                  flexDirection: rowDir,
+                  alignItems: 'flex-start',
+                },
             ]}
           >
             <View
@@ -1059,7 +1063,7 @@ export default function DashboardScreen() {
                   </Text>
                 </View>
               ) : (
-                <View style={styles.queueList}>
+                <ReanimatedLayoutBox style={styles.queueList}>
                   {visiblePendingQueue.map((task, idx) => {
                     const taskColor = getCourseColor(task.courseId);
                     const taskCourse = getCourseDisplayName(
@@ -1229,9 +1233,10 @@ export default function DashboardScreen() {
                   {pendingQueue.length > HOME_QUEUE_LIMIT && (
                     <TouchableOpacity
                       testID="home-view-all-assignments-btn"
-                      onPress={() => navigateToTab('/assignments')}
+                      onPress={() => setPendingExpanded((prev) => !prev)}
                       activeOpacity={0.75}
                       accessibilityRole="button"
+                      accessibilityState={{ expanded: pendingExpanded }}
                       style={[
                         styles.viewAllFooterBtn,
                         {
@@ -1247,16 +1252,18 @@ export default function DashboardScreen() {
                           { color: theme.primary },
                         ]}
                       >
-                        {t('view_all_count', { count: pendingQueue.length })}
+                        {pendingExpanded
+                          ? t('show_less')
+                          : t('view_all_count', { count: pendingQueue.length })}
                       </Text>
-                      {isRtl ? (
-                        <ChevronLeftIcon size={14} color={theme.primary} />
+                      {pendingExpanded ? (
+                        <ChevronUpIcon size={14} color={theme.primary} />
                       ) : (
-                        <ChevronRightIcon size={14} color={theme.primary} />
+                        <ChevronDownIcon size={14} color={theme.primary} />
                       )}
                     </TouchableOpacity>
                   )}
-                </View>
+                </ReanimatedLayoutBox>
               )}
               </View>
 
@@ -1345,7 +1352,7 @@ export default function DashboardScreen() {
                     </Text>
                   </View>
                 ) : (
-                  <View style={styles.queueList}>
+                  <ReanimatedLayoutBox style={styles.queueList}>
                     {visibleCatchUpQueue.map((rec) => {
                       const recColor = getCourseColor(rec.courseId);
                       const recCourse = getCourseDisplayName(
@@ -1495,9 +1502,10 @@ export default function DashboardScreen() {
                     {catchUpQueue.length > HOME_QUEUE_LIMIT && (
                       <TouchableOpacity
                         testID="home-view-all-recordings-btn"
-                        onPress={() => navigateToTab('/recordings')}
+                        onPress={() => setCatchUpExpanded((prev) => !prev)}
                         activeOpacity={0.75}
                         accessibilityRole="button"
+                        accessibilityState={{ expanded: catchUpExpanded }}
                         style={[
                           styles.viewAllFooterBtn,
                           {
@@ -1513,16 +1521,18 @@ export default function DashboardScreen() {
                             { color: theme.primary },
                           ]}
                         >
-                          {t('view_all_count', { count: catchUpQueue.length })}
+                          {catchUpExpanded
+                            ? t('show_less')
+                            : t('view_all_count', { count: catchUpQueue.length })}
                         </Text>
-                        {isRtl ? (
-                          <ChevronLeftIcon size={14} color={theme.primary} />
+                        {catchUpExpanded ? (
+                          <ChevronUpIcon size={14} color={theme.primary} />
                         ) : (
-                          <ChevronRightIcon size={14} color={theme.primary} />
+                          <ChevronDownIcon size={14} color={theme.primary} />
                         )}
                       </TouchableOpacity>
                     )}
-                  </View>
+                  </ReanimatedLayoutBox>
                 )}
               </View>
             )}

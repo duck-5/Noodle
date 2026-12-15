@@ -729,7 +729,7 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     view.unmount();
   });
 
-  it('caps Home Upcoming & Catch-Up queues to top 5 items with "View all (N)" buttons (D1)', () => {
+  it('caps Home Upcoming & Catch-Up queues to top 5 items and expands/collapses inline via "View all (N)" (D1)', () => {
     const prevSync = mockAppState.syncResult;
     const futureBase = Date.now() + 86_400_000;
     const manyAssignments = Array.from({ length: 7 }, (_, i) => ({
@@ -773,9 +773,21 @@ describe('Mobile v4.1 screens and components integration tests', () => {
 
     mockPush.mockClear();
     fireEvent.press(viewAllAssign);
-    expect(mockPush).toHaveBeenCalledWith('/assignments');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(view.getByText('Queued Assignment 6')).toBeTruthy();
+    expect(view.getByText('Queued Assignment 7')).toBeTruthy();
+    expect(view.getByText(translate('show_less', undefined, 'en'))).toBeTruthy();
+
+    fireEvent.press(view.getByTestId('home-view-all-assignments-btn'));
+    expect(view.queryByText('Queued Assignment 6')).toBeNull();
+
     fireEvent.press(viewAllRec);
-    expect(mockPush).toHaveBeenCalledWith('/recordings');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(view.getByText('Queued Recording 6')).toBeTruthy();
+    expect(view.getByText('Queued Recording 7')).toBeTruthy();
+
+    fireEvent.press(view.getByTestId('home-view-all-recordings-btn'));
+    expect(view.queryByText('Queued Recording 6')).toBeNull();
 
     view.unmount();
     mockAppState.syncResult = prevSync;
