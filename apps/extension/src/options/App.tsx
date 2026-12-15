@@ -87,6 +87,8 @@ import {
   DISMISSED_UPDATE_VERSION_KEY,
   getLastSeenSnapshot,
   setLastSeenSnapshot,
+  LAST_SEEN_SNAPSHOT_KEY,
+  type LastSeenSnapshot,
 } from '../shared/storage.js';
 import {
   searchNoodleItems,
@@ -96,6 +98,8 @@ import {
 import {
   buildSyncSnapshot,
   computeWhatsNewDiff,
+  mergeSyncSnapshots,
+  type WhatsNewCategory,
   type WhatsNewDiff,
 } from '../shared/whatsNew.js';
 import {
@@ -957,7 +961,9 @@ export default function App() {
   const [tourStep, setTourStep] = useState<number>(-1);
   const [tourCompleted, setTourCompleted] = useState<boolean>(true);
   const [globalSearchOpen, setGlobalSearchOpen] = useState<boolean>(false);
-  const [whatsNewDiff, setWhatsNewDiff] = useState<WhatsNewDiff | null>(null);
+  // undefined = not yet loaded from storage; null = loaded and absent (first sync)
+  const [lastSeenSnapshot, setLastSeenSnapshotState] = useState<LastSeenSnapshot | null | undefined>(undefined);
+  const [settledSyncResult, setSettledSyncResult] = useState<SyncResult | null>(null);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ message, type });
@@ -1336,13 +1342,17 @@ export default function App() {
         Promise.all([getTrackedCourseIds(), getSettings(), getCachedSyncResult(), getCachedCourseStaff()]).then(([ids, extSettings, cached, staffCache]) => {
           setTrackedCourseIdsState(ids);
           setSettingsState(extSettings);
-          if (cached) setSyncResult(cached);
+          if (cached) {
+            setSyncResult(cached);
+            setSettledSyncResult(cached);
+          }
           if (staffCache && Object.keys(staffCache).length > 0) {
             setCachedCourseStaff(staffCache);
           }
         });
         if (msg.result) {
           setSyncResult(msg.result);
+          setSettledSyncResult(msg.result);
         }
       }
     };
@@ -1370,6 +1380,10 @@ export default function App() {
         }
         if (changes.cachedSyncResult?.newValue) {
           setSyncResult(changes.cachedSyncResult.newValue);
+          setSettledSyncResult(changes.cachedSyncResult.newValue);
+        }
+        if (LAST_SEEN_SNAPSHOT_KEY in changes) {
+          setLastSeenSnapshotState(changes[LAST_SEEN_SNAPSHOT_KEY]?.newValue || null);
         }
         if ('cachedCourseStaff' in changes) {
           setCachedCourseStaff(changes.cachedCourseStaff?.newValue || {});
@@ -1725,11 +1739,14 @@ export default function App() {
         });
       }
 
-      const [cached, storedStaff] = await Promise.all([
+      const [cached, storedStaff, storedSnapshot] = await Promise.all([
         getCachedSyncResult(),
         getCachedCourseStaff(),
+        getLastSeenSnapshot(),
       ]);
       setSyncResult(cached);
+      setSettledSyncResult(cached);
+      setLastSeenSnapshotState(storedSnapshot);
       const mergedStaffCache: Record<number, CourseStaffMember[]> = {
         ...(cached?.courseStaff || {}),
         ...storedStaff,
@@ -1865,6 +1882,7 @@ export default function App() {
           const res = await syncNowOnBackground();
           if (res?.success && res.result) {
             setSyncResult(res.result);
+            setSettledSyncResult(res.result);
           }
           return; // Skip normal onboarding
         }
@@ -2024,6 +2042,7 @@ export default function App() {
       const res = await syncNowOnBackground();
       if (res?.success && res.result) {
         setSyncResult(res.result);
+        setSettledSyncResult(res.result);
         if (pendingLabHideCourseIds.length > 0) {
           const expandedLabIds = expandTrackedCourseIds(pendingLabHideCourseIds, groupedCoursesResult);
           const latestSettings = await getSettings();
@@ -2058,6 +2077,7 @@ export default function App() {
       const res = await syncNowOnBackground(scope);
       if (res?.success && res.result) {
         setSyncResult(res.result);
+        setSettledSyncResult(res.result);
         if (settings?.googleTasksEnabled && (res.result as any).googleSyncError) {
           showToast(t('google_tasks_auth_warning_title'), 'error');
           setGoogleTasksAuthError((res.result as any).googleSyncError);
@@ -2111,6 +2131,8 @@ export default function App() {
       setToken(null);
       setTrackedCourseIdsState([]);
       setSyncResult(null);
+      setSettledSyncResult(null);
+      setLastSeenSnapshotState(null);
       setCachedCourseStaff({});
       autoFetchedStaffCourseIdsRef.current.clear();
       setAvailableCourses([]);
@@ -3050,33 +3072,40 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleGlobalKeyDown, true);
   }, [onboardingStep]);
 
-  // Issue #53: Compute "What's New Since Your Last Visit" diff whenever syncResult is available
+  // Issue #53: Compute "What's New Since Your Last Visit" diff synchronously from settled sync data
+  // (avoids async storage round-trips, layout pop-in, and partial-sync stage flicker/false positives).
+  const whatsNewDiff = useMemo<WhatsNewDiff | null>(() => {
+    if (onboardingStep !== 3 || !settledSyncResult || !lastSeenSnapshot) {
+      return null;
+    }
+    const diff = computeWhatsNewDiff(lastSeenSnapshot, settledSyncResult);
+    return diff && diff.totalCount > 0 ? diff : null;
+  }, [onboardingStep, lastSeenSnapshot, settledSyncResult]);
+
+  // Capture initial baseline snapshot once after first settled sync (never while a partial sync is in progress).
   useEffect(() => {
-    if (onboardingStep !== 3 || !syncResult) return;
-    let cancelled = false;
-    (async () => {
-      const prevSnapshot = await getLastSeenSnapshot();
-      if (cancelled) return;
-      if (!prevSnapshot) {
-        await setLastSeenSnapshot(buildSyncSnapshot(syncResult));
-        if (!cancelled) setWhatsNewDiff(null);
-        return;
-      }
-      const diff = computeWhatsNewDiff(prevSnapshot, syncResult);
-      if (!cancelled) {
-        setWhatsNewDiff(diff && diff.totalCount > 0 ? diff : null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [onboardingStep, syncResult]);
+    if (onboardingStep !== 3 || !settledSyncResult || isSyncing || lastSeenSnapshot !== null) {
+      return;
+    }
+    const initial = buildSyncSnapshot(settledSyncResult);
+    setLastSeenSnapshotState(initial);
+    void setLastSeenSnapshot(initial);
+  }, [onboardingStep, settledSyncResult, isSyncing, lastSeenSnapshot]);
 
   const handleDismissWhatsNew = async () => {
-    setWhatsNewDiff(null);
-    if (syncResult) {
-      await setLastSeenSnapshot(buildSyncSnapshot(syncResult));
-    }
+    const baseSync = settledSyncResult || syncResult;
+    if (!baseSync) return;
+    const merged = mergeSyncSnapshots(lastSeenSnapshot ?? null, baseSync);
+    setLastSeenSnapshotState(merged);
+    await setLastSeenSnapshot(merged);
+  };
+
+  const handleAcknowledgeWhatsNewCategory = async (category: WhatsNewCategory) => {
+    const baseSync = settledSyncResult || syncResult;
+    if (!baseSync) return;
+    const merged = mergeSyncSnapshots(lastSeenSnapshot ?? null, baseSync, { [category]: true });
+    setLastSeenSnapshotState(merged);
+    await setLastSeenSnapshot(merged);
   };
 
   const handleGlobalSearchSelect = (item: SearchResultItem) => {
@@ -4121,15 +4150,19 @@ export default function App() {
                     localFsStatus={localFsStatus}
                     whatsNewDiff={whatsNewDiff}
                     onDismissWhatsNew={handleDismissWhatsNew}
+                    onAcknowledgeWhatsNewCategory={handleAcknowledgeWhatsNewCategory}
                     onJumpToGrades={() => {
+                      void handleAcknowledgeWhatsNewCategory('grades');
                       setSelectedCourseId(null);
                       setActiveTab('grades');
                     }}
                     onJumpToRecordings={() => {
+                      void handleAcknowledgeWhatsNewCategory('recordings');
                       setSelectedCourseId(null);
                       setActiveTab('recordings');
                     }}
                     onJumpToAssignments={() => {
+                      void handleAcknowledgeWhatsNewCategory('deadlines');
                       setSelectedCourseId(null);
                       setAssignmentFilterCourseId(null);
                       setActiveTab('assignments');
@@ -5976,6 +6009,7 @@ function DashboardTab({
   onReconnectLocalFs,
   whatsNewDiff,
   onDismissWhatsNew,
+  onAcknowledgeWhatsNewCategory,
   onJumpToGrades,
   onJumpToRecordings,
   onJumpToAssignments,
@@ -6019,6 +6053,7 @@ function DashboardTab({
   onReconnectLocalFs?: () => void;
   whatsNewDiff?: WhatsNewDiff | null;
   onDismissWhatsNew?: () => void;
+  onAcknowledgeWhatsNewCategory?: (category: WhatsNewCategory) => void;
   onJumpToGrades?: () => void;
   onJumpToRecordings?: () => void;
   onJumpToAssignments?: () => void;
@@ -6416,6 +6451,7 @@ function DashboardTab({
                 type="button"
                 className="whats-new-chip chip-files"
                 onClick={() => {
+                  onAcknowledgeWhatsNewCategory?.('files');
                   const firstCourseId = whatsNewDiff.newFiles[0]?.courseId;
                   if (firstCourseId) onGoToCourse(firstCourseId);
                 }}

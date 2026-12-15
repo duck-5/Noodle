@@ -536,6 +536,7 @@ export const LAST_SEEN_SNAPSHOT_KEY = 'last_seen_snapshot_local';
 
 export interface LastSeenSnapshot {
   capturedAt: string;
+  courseIds?: number[];
   grades: Record<string, number | string>;
   files: string[];
   recordings: string[];

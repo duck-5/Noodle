@@ -8,6 +8,7 @@ import {
   buildSyncSnapshot,
   computeWhatsNewDiff,
   getCourseFileSignature,
+  mergeSyncSnapshots,
 } from '../src/shared/whatsNew.js';
 import { resetAllExtensionMocks } from './__mocks__/webextensionPolyfill.js';
 
@@ -126,10 +127,11 @@ describe('whatsNew', () => {
     const snapshot = buildSyncSnapshot(syncResult);
 
     expect(snapshot.capturedAt).toBe('2026-12-01T10:00:00Z');
+    expect(snapshot.courseIds).toEqual([101]);
     // Only assign:1 has a grade; gradeSummary item with cmid 1001 is deduplicated
     expect(snapshot.grades).toEqual({ 'assign:1': 90 });
     expect(snapshot.files).toEqual([
-      '101:https://moodle.tau.ac.il/webservice/pluginfile.php/1/Lecture_01.pdf',
+      '101:https://moodle.tau.ac.il/pluginfile.php/1/Lecture_01.pdf',
     ]);
     expect(snapshot.recordings).toEqual(['rec-1']);
     expect(snapshot.deadlines).toEqual({
@@ -254,5 +256,108 @@ describe('whatsNew', () => {
 
     await setLastSeenSnapshot(null);
     expect(await getLastSeenSnapshot()).toBeNull();
+  });
+
+  it('ignores URL format drift (/webservice/pluginfile.php vs /pluginfile.php, content revision bumps, legacy snapshots) and numeric/string grade equivalence', () => {
+    const prev = createBaseSyncResult();
+    prev.files[0].fileUrl =
+      'https://moodle.tau.ac.il/webservice/pluginfile.php/123/mod_resource/content/1/Lecture%2001.pdf?token=old';
+    // Simulate a legacy stored snapshot (pre-normalization) without courseIds
+    const legacySnapshot = {
+      capturedAt: prev.syncedAt,
+      grades: { 'assign:1': '90.00' },
+      files: [
+        '101:https://moodle.tau.ac.il/webservice/pluginfile.php/123/mod_resource/content/1/Lecture%2001.pdf',
+      ],
+      recordings: ['REC-1'],
+      deadlines: {
+        'assign:1': '2026-11-15T23:59:00Z',
+        'assign:2': '2026-12-10T23:59:00Z',
+      },
+    };
+
+    const next = createBaseSyncResult();
+    next.files[0].fileUrl =
+      'https://moodle.tau.ac.il/pluginfile.php/123/mod_resource/content/4/Lecture 01.pdf?forcedownload=1';
+    next.assignments[0].grade = 90;
+    next.recordings![0].id = 'rec-1';
+
+    expect(computeWhatsNewDiff(legacySnapshot, next)).toBeNull();
+  });
+
+  it('does not report existing content from a newly tracked course as "new"', () => {
+    const prev = createBaseSyncResult();
+    const snapshot = buildSyncSnapshot(prev);
+
+    const next = createBaseSyncResult();
+    next.courses!.push({
+      id: 202,
+      courseId: '0368200001',
+      shortname: '0368200001-2026a',
+      fullname: 'מבני נתונים',
+      semester: 'SemesterA',
+      year: '2026',
+    });
+    next.files.push({
+      id: 901,
+      fileName: 'Syllabus.pdf',
+      fileUrl: 'https://moodle.tau.ac.il/pluginfile.php/9/Syllabus.pdf',
+      fileSize: 10000,
+      mimeType: 'application/pdf',
+      sectionName: 'כללי',
+      timeModified: 1700000000,
+      courseId: 202,
+      courseName: 'מבני נתונים',
+    });
+    next.recordings!.push({
+      id: 'rec-202-1',
+      title: 'הרצאה 1',
+      recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=rec-202-1',
+      publishedDate: '2026-10-20',
+      type: 'Lecture',
+      courseId: 202,
+      courseName: 'מבני נתונים',
+    });
+
+    expect(computeWhatsNewDiff(snapshot, next)).toBeNull();
+  });
+
+  it('mergeSyncSnapshots preserves previously seen items across transient sync drops (no false positives on recovery)', () => {
+    const initial = createBaseSyncResult();
+    const snap1 = buildSyncSnapshot(initial);
+
+    // Transient failure: Panopto recordings temporarily empty on a degraded sync
+    const degraded = createBaseSyncResult();
+    degraded.recordings = [];
+    const mergedAfterDegraded = mergeSyncSnapshots(snap1, degraded);
+
+    // Recovery: Panopto comes back with the same recording
+    const recovered = createBaseSyncResult();
+    expect(computeWhatsNewDiff(mergedAfterDegraded, recovered)).toBeNull();
+  });
+
+  it('mergeSyncSnapshots with categories only acknowledges the chosen category', () => {
+    const prev = createBaseSyncResult();
+    const snap = buildSyncSnapshot(prev);
+
+    const next = createBaseSyncResult();
+    next.assignments[1].grade = 96;
+    next.files.push({
+      id: 302,
+      fileName: 'Lecture_02.pdf',
+      fileUrl: 'https://moodle.tau.ac.il/pluginfile.php/1/Lecture_02.pdf',
+      fileSize: 60000,
+      mimeType: 'application/pdf',
+      sectionName: 'הרצאות',
+      timeModified: 1700100000,
+      courseId: 101,
+      courseName: 'מבוא לאלגוריתמים',
+    });
+
+    const afterFilesAck = mergeSyncSnapshots(snap, next, { files: true });
+    const remainingDiff = computeWhatsNewDiff(afterFilesAck, next);
+    expect(remainingDiff).not.toBeNull();
+    expect(remainingDiff!.newFiles).toHaveLength(0);
+    expect(remainingDiff!.newGrades).toHaveLength(1);
   });
 });

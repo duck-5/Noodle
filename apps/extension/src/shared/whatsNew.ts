@@ -59,10 +59,66 @@ export interface WhatsNewDiff {
   totalCount: number;
 }
 
+export function normalizeFileUrlForSignature(rawUrl: string): string {
+  const withoutQueryOrHash = (rawUrl || '').split(/[?#]/)[0].trim();
+  if (!withoutQueryOrHash) return '';
+
+  let normalized = withoutQueryOrHash
+    .replace(/\/webservice\/pluginfile\.php\//i, '/pluginfile.php/')
+    .replace(/(\/mod_[^/]+\/content\/)\d+(\/)/i, '$10$2')
+    .replace(/\/+$/, '');
+
+  try {
+    const parsed = new URL(normalized);
+    normalized = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${parsed.pathname}`;
+  } catch {
+    // Non-URL identifier — keep as-is
+  }
+
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch {
+    // Malformed percent-encoding — keep as-is
+  }
+
+  return normalized;
+}
+
+export function normalizeCourseFileSignature(sig: string): string {
+  const colonIdx = sig.indexOf(':');
+  if (colonIdx <= 0) return sig.trim();
+  const coursePrefix = sig.slice(0, colonIdx);
+  const identifier = sig.slice(colonIdx + 1);
+  const normalizedIdentifier = identifier.includes('://')
+    ? normalizeFileUrlForSignature(identifier)
+    : identifier.trim();
+  return `${coursePrefix}:${normalizedIdentifier}`;
+}
+
 export function getCourseFileSignature(file: CourseFile): string {
-  const cleanUrl = (file.fileUrl || '').split('?')[0].trim();
-  const identifier = cleanUrl || file.fileName;
+  const cleanUrl = normalizeFileUrlForSignature(file.fileUrl || '');
+  const identifier = cleanUrl || (file.fileName || '').trim();
   return `${file.courseId}:${identifier}`;
+}
+
+function normalizeRecordingId(id: string | null | undefined): string {
+  return (id || '').trim().toLowerCase();
+}
+
+function normalizeGradeValue(grade: number | string | null | undefined): string | null {
+  if (grade === null || grade === undefined) return null;
+  if (typeof grade === 'number') {
+    return Number.isFinite(grade) ? String(grade) : null;
+  }
+  const trimmed = String(grade).trim();
+  if (!trimmed || trimmed === '-' || trimmed === '—' || trimmed === 'N/A') {
+    return null;
+  }
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum)) {
+    return String(asNum);
+  }
+  return trimmed;
 }
 
 function normalizeDeadlineForCompare(deadline: string | null | undefined): string | null {
@@ -72,6 +128,27 @@ function normalizeDeadlineForCompare(deadline: string | null | undefined): strin
     return String(parsed);
   }
   return deadline.trim();
+}
+
+function collectSyncCourseIds(syncResult: SyncResult): number[] {
+  const ids = new Set<number>();
+  for (const c of syncResult.courses || []) {
+    if (typeof c?.id === 'number' && Number.isFinite(c.id)) ids.add(c.id);
+  }
+  for (const a of syncResult.assignments || []) {
+    if (typeof a?.courseId === 'number' && Number.isFinite(a.courseId)) ids.add(a.courseId);
+  }
+  for (const f of syncResult.files || []) {
+    if (typeof f?.courseId === 'number' && Number.isFinite(f.courseId)) ids.add(f.courseId);
+  }
+  for (const r of syncResult.recordings || []) {
+    if (typeof r?.courseId === 'number' && Number.isFinite(r.courseId)) ids.add(r.courseId);
+  }
+  for (const [courseIdStr, summary] of Object.entries(syncResult.gradeSummaries || {})) {
+    const cid = Number(summary?.courseId ?? courseIdStr);
+    if (Number.isFinite(cid)) ids.add(cid);
+  }
+  return Array.from(ids).sort((a, b) => a - b);
 }
 
 interface ExtractedGradeEntry {
@@ -98,7 +175,7 @@ function extractPublishedGrades(syncResult: SyncResult): ExtractedGradeEntry[] {
     if (a.cmid) {
       assignmentCmidKeys.add(`${a.courseId}:${a.cmid}`);
     }
-    if (a.grade !== null && a.grade !== undefined) {
+    if (normalizeGradeValue(a.grade) !== null) {
       const key = getActivityUid(a);
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
@@ -107,7 +184,7 @@ function extractPublishedGrades(syncResult: SyncResult): ExtractedGradeEntry[] {
           courseId: a.courseId,
           courseName: a.courseName || courseNameById.get(a.courseId) || `Course ${a.courseId}`,
           title: a.name,
-          gradeRaw: a.grade,
+          gradeRaw: a.grade as number | string,
           gradeMax: a.gradeMax,
           url: a.link,
         });
@@ -119,7 +196,7 @@ function extractPublishedGrades(syncResult: SyncResult): ExtractedGradeEntry[] {
     const courseId = Number(summary?.courseId ?? courseIdStr);
     const courseName = courseNameById.get(courseId) || `Course ${courseId}`;
     for (const item of summary?.items || []) {
-      if (item.gradeRaw === null || item.gradeRaw === undefined) continue;
+      if (normalizeGradeValue(item.gradeRaw) === null) continue;
       if (item.cmid && assignmentCmidKeys.has(`${courseId}:${item.cmid}`)) {
         // Already tracked via syncResult.assignments (prevents double-counting the same grade)
         continue;
@@ -132,7 +209,7 @@ function extractPublishedGrades(syncResult: SyncResult): ExtractedGradeEntry[] {
           courseId,
           courseName,
           title: item.itemName,
-          gradeRaw: item.gradeRaw,
+          gradeRaw: item.gradeRaw as number | string,
           gradeMax: item.gradeMax,
         });
       }
@@ -159,8 +236,9 @@ export function buildSyncSnapshot(syncResult: SyncResult): LastSeenSnapshot {
 
   const recordingSet = new Set<string>();
   for (const r of syncResult.recordings || []) {
-    if (r?.id) {
-      recordingSet.add(r.id);
+    const recId = normalizeRecordingId(r?.id);
+    if (recId) {
+      recordingSet.add(recId);
     }
   }
 
@@ -171,10 +249,83 @@ export function buildSyncSnapshot(syncResult: SyncResult): LastSeenSnapshot {
 
   return {
     capturedAt: syncResult.syncedAt || new Date().toISOString(),
+    courseIds: collectSyncCourseIds(syncResult),
     grades,
     files: Array.from(fileSet),
     recordings: Array.from(recordingSet),
     deadlines,
+  };
+}
+
+export type WhatsNewCategory = 'grades' | 'files' | 'recordings' | 'deadlines';
+
+/**
+ * Monotonically merges `currentSyncResult` into `prevSnapshot`.
+ * Preserves previously seen files, recordings, grades, and deadlines so a transient
+ * sync error (e.g. Panopto auth blip or course timeout) can never wipe seen state
+ * and trigger false-positive "new" items on the next successful sync.
+ *
+ * When `categories` is provided, only those categories are advanced while the others
+ * remain anchored at `prevSnapshot`.
+ */
+export function mergeSyncSnapshots(
+  prevSnapshot: LastSeenSnapshot | null,
+  currentSyncResult: SyncResult,
+  categories?: Partial<Record<WhatsNewCategory, boolean>>
+): LastSeenSnapshot {
+  const next = buildSyncSnapshot(currentSyncResult);
+  if (!prevSnapshot) {
+    return next;
+  }
+
+  const mergeAll = !categories;
+  const mergeGrades = mergeAll || Boolean(categories?.grades);
+  const mergeFiles = mergeAll || Boolean(categories?.files);
+  const mergeRecordings = mergeAll || Boolean(categories?.recordings);
+  const mergeDeadlines = mergeAll || Boolean(categories?.deadlines);
+
+  const mergedCourseIds = Array.from(
+    new Set<number>([...(prevSnapshot.courseIds || []), ...(next.courseIds || [])])
+  ).sort((a, b) => a - b);
+
+  const mergedGrades: Record<string, number | string> = {
+    ...(prevSnapshot.grades || {}),
+    ...(mergeGrades ? next.grades : {}),
+  };
+
+  const mergedFileSet = new Set<string>();
+  for (const sig of prevSnapshot.files || []) {
+    mergedFileSet.add(normalizeCourseFileSignature(sig));
+  }
+  if (mergeFiles) {
+    for (const sig of next.files) {
+      mergedFileSet.add(sig);
+    }
+  }
+
+  const mergedRecSet = new Set<string>();
+  for (const recId of prevSnapshot.recordings || []) {
+    const norm = normalizeRecordingId(recId);
+    if (norm) mergedRecSet.add(norm);
+  }
+  if (mergeRecordings) {
+    for (const recId of next.recordings) {
+      mergedRecSet.add(recId);
+    }
+  }
+
+  const mergedDeadlines: Record<string, string | null> = {
+    ...(prevSnapshot.deadlines || {}),
+    ...(mergeDeadlines ? next.deadlines : {}),
+  };
+
+  return {
+    capturedAt: next.capturedAt,
+    courseIds: mergedCourseIds,
+    grades: mergedGrades,
+    files: Array.from(mergedFileSet),
+    recordings: Array.from(mergedRecSet),
+    deadlines: mergedDeadlines,
   };
 }
 
@@ -190,12 +341,24 @@ export function computeWhatsNewDiff(
     return null;
   }
 
+  const knownCourseIds =
+    prevSnapshot.courseIds && prevSnapshot.courseIds.length > 0
+      ? new Set<number>(prevSnapshot.courseIds)
+      : null;
+
+  const isCoursePreviouslyTracked = (courseId: number): boolean =>
+    !knownCourseIds || knownCourseIds.has(courseId);
+
   const prevGrades = prevSnapshot.grades || {};
   const newGrades: WhatsNewGradeItem[] = [];
   for (const entry of extractPublishedGrades(currentSyncResult)) {
+    if (!isCoursePreviouslyTracked(entry.courseId)) continue;
     const hasPrev = Object.prototype.hasOwnProperty.call(prevGrades, entry.key);
     const prevVal = hasPrev ? prevGrades[entry.key] : null;
-    if (!hasPrev || prevVal !== entry.gradeRaw) {
+    const prevNorm = normalizeGradeValue(prevVal);
+    const curNorm = normalizeGradeValue(entry.gradeRaw);
+    if (curNorm === null) continue;
+    if (!hasPrev || prevNorm !== curNorm) {
       newGrades.push({
         key: entry.key,
         courseId: entry.courseId,
@@ -209,10 +372,13 @@ export function computeWhatsNewDiff(
     }
   }
 
-  const prevFileSet = new Set<string>(prevSnapshot.files || []);
+  const prevFileSet = new Set<string>(
+    (prevSnapshot.files || []).map((sig) => normalizeCourseFileSignature(sig))
+  );
   const seenNewFiles = new Set<string>();
   const newFiles: WhatsNewFileItem[] = [];
   for (const file of currentSyncResult.files || []) {
+    if (!isCoursePreviouslyTracked(file.courseId)) continue;
     const sig = getCourseFileSignature(file);
     if (!prevFileSet.has(sig) && !seenNewFiles.has(sig)) {
       seenNewFiles.add(sig);
@@ -228,13 +394,17 @@ export function computeWhatsNewDiff(
     }
   }
 
-  const prevRecSet = new Set<string>(prevSnapshot.recordings || []);
+  const prevRecSet = new Set<string>(
+    (prevSnapshot.recordings || []).map((id) => normalizeRecordingId(id)).filter(Boolean)
+  );
   const seenNewRecs = new Set<string>();
   const newRecordings: WhatsNewRecordingItem[] = [];
   for (const rec of currentSyncResult.recordings || []) {
-    if (!rec?.id) continue;
-    if (!prevRecSet.has(rec.id) && !seenNewRecs.has(rec.id)) {
-      seenNewRecs.add(rec.id);
+    if (!isCoursePreviouslyTracked(rec.courseId)) continue;
+    const normId = normalizeRecordingId(rec?.id);
+    if (!normId) continue;
+    if (!prevRecSet.has(normId) && !seenNewRecs.has(normId)) {
+      seenNewRecs.add(normId);
       newRecordings.push({
         id: rec.id,
         courseId: rec.courseId,
@@ -252,6 +422,7 @@ export function computeWhatsNewDiff(
   const prevDeadlines = prevSnapshot.deadlines || {};
   const deadlineChanges: WhatsNewDeadlineChangeItem[] = [];
   for (const a of currentSyncResult.assignments || []) {
+    if (!isCoursePreviouslyTracked(a.courseId)) continue;
     const uid = getActivityUid(a);
     if (!Object.prototype.hasOwnProperty.call(prevDeadlines, uid)) {
       continue;

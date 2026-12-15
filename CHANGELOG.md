@@ -10,10 +10,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [4.3.0] - 2026-12-15
+
+### Added
+- **Stable Cross-Platform Release (`Extension + Android APK`)**: Promotes all features and parity improvements from `v4.3.0-beta.1` (Light & System theme modes, enhanced `GradesTab` with Moodle Gradebook totals & feedback cleanup, cross-device `semesterProgressMode` sync, shared `@tautracker/moodle-client` search/UI helpers, localized notifications, hardened Panopto/SSO teardown, and Mobile parity upgrades) to stable `v4.3.0` across Chrome Web Store, Firefox AMO, and signed Android APK.
+
 ### Fixed
+- **"What's New Since Your Last Visit" Lag & False-Positive Alerts (`apps/extension/src/shared/whatsNew.ts`, `apps/extension/src/shared/storage.ts`, `apps/extension/src/options/App.tsx`, `apps/extension/__tests__/whatsNew.test.ts`)**:
+  - Eliminated delayed layout pop-in and mid-sync flicker by preloading `last_seen_snapshot_local` in `loadData()`, computing `whatsNewDiff` synchronously via `useMemo` from settled (non-partial) sync results instead of an async `useEffect` that re-ran on every `SYNC_PARTIAL` stage, and never initializing the baseline snapshot while a sync is in progress.
+  - Eliminated false-positive "new" items by adding canonical file URL normalization (`/webservice/pluginfile.php/` → `/pluginfile.php/`, `/content/<rev>/` revision normalization, URI decoding), numeric/string grade normalization (ignoring empty/`-` placeholders), case-insensitive recording ID normalization, and `courseIds` scoping so newly tracked courses do not report months-old content as new.
+  - Added monotonic snapshot merging (`mergeSyncSnapshots`) so transient sync drops (e.g. temporary Panopto auth or course timeout) never wipe previously seen items and cause false alerts upon recovery, and wired per-category acknowledgement when clicking individual What's New chips.
 - **CI Mobile Jest `--runInBand` Invocation & Extension Playwright E2E Spec Alignment (`.github/workflows/release-extension.yml`, `.github/workflows/build-extension.yml`, `apps/extension/e2e/`, `TC-EXT-03`, `TC-DASH-PROG-01`, `TC-EXT-015`, `TC-REC-TAB-01`, `TC-UI-01`, `TC-UI-02`)**:
   - Removed the extra `--` forwarder from `pnpm --filter mobile test --runInBand` in both CI workflows (which caused pnpm 11 to pass `--runInBand` to Jest as a test filename pattern and exit with code `1`).
   - Re-aligned stale Playwright E2E specs (`dashboard.spec.ts`, `theming.spec.ts`, `moodle-structures.spec.ts`, `auth.spec.ts`, `fixtures.ts`, `sync-devtools.spec.ts`) with the current 7-step Spotlight Tour, merged `Assignments / Recordings / Total / All` Semester Progress bar, `#e09f5a` Coffee accent color, pill/card Language & Theme pickers, emoji-free Course Detail badges, and concurrent `options.html` navigation handling.
+
+---
 
 ## [4.3.0-beta.1] - 2026-12-15
 
