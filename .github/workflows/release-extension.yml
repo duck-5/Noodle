@@ -17,7 +17,7 @@ permissions:
 jobs:
   build-extension:
     name: Verify, Package & Sign Browser Extensions
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -108,7 +108,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      tag_version: ${{ steps.meta.outputs.tag_version }}
       version_code: ${{ steps.meta.outputs.version_code }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
 
     steps:
       - name: Checkout repository
@@ -144,23 +146,33 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "$IS_TAG_PUSH" = "true" ]; then
-            node scripts/verify-release.mjs --tag "$REF_NAME"
-            VERSION="${REF_NAME#v}"
+            node scripts/verify-release.mjs --tag "$REF_NAME" --output "${{ runner.temp }}/release-notes.md"
+            TAG_VERSION="${REF_NAME#v}"
+            BASE_VERSION="${TAG_VERSION%%-*}"
           elif [ -n "$INPUT_VERSION" ]; then
-            VERSION="${INPUT_VERSION#v}"
+            TAG_VERSION="${INPUT_VERSION#v}"
+            BASE_VERSION="${TAG_VERSION%%-*}"
           else
-            VERSION="$(node -p "require('./apps/mobile/app.json').expo.version")"
+            BASE_VERSION="$(node -p "require('./apps/mobile/app.json').expo.version")"
+            TAG_VERSION="$BASE_VERSION"
           fi
 
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "::error::Invalid resolved Android version '${VERSION}'. Expected X.Y.Z format."
+          if ! [[ "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-((alpha|beta|rc)(\.[0-9]+)?))?$ ]]; then
+            echo "::error::Invalid resolved Android version '${TAG_VERSION}'. Expected X.Y.Z or X.Y.Z-beta.N format."
             exit 1
           fi
 
-          VERSION_CODE="$(node -p "require('./apps/mobile/plugins/withNoodleNative').computeAndroidVersionCode('${VERSION}')")"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          PRERELEASE="false"
+          if [ "$TAG_VERSION" != "$BASE_VERSION" ]; then
+            PRERELEASE="true"
+          fi
+
+          VERSION_CODE="$(node -p "require('./apps/mobile/plugins/withNoodleNative').computeAndroidVersionCode('${BASE_VERSION}')")"
+          echo "version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "[OK] Android target: versionName=${VERSION}, versionCode=${VERSION_CODE}"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "[OK] Android target: versionName=${TAG_VERSION}, baseVersion=${BASE_VERSION}, versionCode=${VERSION_CODE}, prerelease=${PRERELEASE}"
 
       - name: Set up JDK 17 & 21 (Temurin)
         uses: actions/setup-java@v4
@@ -237,13 +249,13 @@ jobs:
       - name: Run Mobile TypeScript check & unit tests
         run: |
           pnpm --filter mobile run typecheck
-          pnpm --filter mobile test
+          pnpm --filter mobile test -- --runInBand
 
       - name: Generate native Android project via Expo Prebuild
         working-directory: apps/mobile
         env:
           EXPO_NO_TELEMETRY: '1'
-          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.tag_version }}
           NOODLE_ANDROID_ABIS: armeabi-v7a,arm64-v8a
         run: |
           pnpm exec expo prebuild --platform android --no-install --clean
@@ -266,7 +278,7 @@ jobs:
         env:
           EXPO_NO_TELEMETRY: '1'
           CMAKE_BUILD_PARALLEL_LEVEL: '2'
-          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NOODLE_RELEASE_VERSION: ${{ steps.meta.outputs.tag_version }}
           NOODLE_REQUIRE_RELEASE_SIGNING: 'true'
           NOODLE_UPLOAD_STORE_FILE: ${{ runner.temp }}/noodle-release.keystore
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -284,7 +296,7 @@ jobs:
 
       - name: Verify APK signature schemes (v1/v2/v3), embedded bundle & manifest metadata
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.tag_version }}
           EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           mkdir -p releases/android
@@ -363,6 +375,9 @@ jobs:
 
           (cd releases/android && sha256sum "noodle-v${VERSION}-android.apk" > "noodle-v${VERSION}-android.apk.sha256")
           cat "releases/android/noodle-v${VERSION}-android.apk.sha256"
+          if [ -f "${{ runner.temp }}/release-notes.md" ]; then
+            cp "${{ runner.temp }}/release-notes.md" releases/android/release-notes.md
+          fi
 
       - name: Clean up temporary release keystore
         if: always()
@@ -371,21 +386,22 @@ jobs:
       - name: Upload signed Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: noodle-android-apk-v${{ steps.meta.outputs.version }}
+          name: noodle-android-apk-v${{ steps.meta.outputs.tag_version }}
           path: releases/android/
 
   release:
     name: Publish GitHub Release (Extensions + Signed Android APK)
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success' && (needs.build-extension.result == 'success' || needs.build-extension.result == 'skipped')
     needs:
       - build-extension
       - build-android
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ needs.build-extension.outputs.version }}
+      version: ${{ needs.build-android.outputs.version }}
 
     steps:
       - name: Download browser extension artifacts
+        if: needs.build-extension.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: extension-staging-v${{ needs.build-extension.outputs.version }}
@@ -394,7 +410,7 @@ jobs:
       - name: Download signed Android APK artifact
         uses: actions/download-artifact@v4
         with:
-          name: noodle-android-apk-v${{ needs.build-extension.outputs.version }}
+          name: noodle-android-apk-v${{ needs.build-android.outputs.tag_version }}
           path: releases/
 
       - name: Generate unified SHA-256 checksums
@@ -413,7 +429,7 @@ jobs:
       - name: Upload unified release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: noodle-release-v${{ needs.build-extension.outputs.version }}
+          name: noodle-release-v${{ needs.build-android.outputs.tag_version }}
           path: releases/
 
       - name: Publish GitHub Release
@@ -421,20 +437,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
-          VERSION: ${{ needs.build-extension.outputs.version }}
+          VERSION: ${{ needs.build-android.outputs.version }}
+          TAG_VERSION: ${{ needs.build-android.outputs.tag_version }}
+          IS_PRERELEASE: ${{ needs.build-android.outputs.prerelease }}
         run: |
           ls -lh releases/
 
-          RELEASE_FILES=(
-            "releases/noodle-v${VERSION}-chrome.zip"
-            "releases/noodle-v${VERSION}-firefox.zip"
-            "releases/noodle-v${VERSION}-source-code.zip"
-            "releases/noodle-v${VERSION}-android.apk"
-          )
-          if [ -f "releases/noodle-v${VERSION}-firefox.xpi" ]; then
-            RELEASE_FILES+=( "releases/noodle-v${VERSION}-firefox.xpi" )
+          RELEASE_FILES=()
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            RELEASE_FILES+=(
+              "releases/noodle-v${VERSION}-chrome.zip"
+              "releases/noodle-v${VERSION}-firefox.zip"
+              "releases/noodle-v${VERSION}-source-code.zip"
+            )
+            if [ -f "releases/noodle-v${VERSION}-firefox.xpi" ]; then
+              RELEASE_FILES+=( "releases/noodle-v${VERSION}-firefox.xpi" )
+            fi
           fi
-          RELEASE_FILES+=( "releases/SHA256SUMS.txt" )
+          RELEASE_FILES+=(
+            "releases/noodle-v${TAG_VERSION}-android.apk"
+            "releases/SHA256SUMS.txt"
+          )
 
           for REQUIRED_PATH in "${RELEASE_FILES[@]}" "releases/release-notes.md"; do
             if [ ! -s "$REQUIRED_PATH" ]; then
@@ -443,11 +466,17 @@ jobs:
             fi
           done
 
+          PRERELEASE_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_ARGS+=( --prerelease )
+          fi
+
           if gh release view "$TAG_NAME" --repo "$GH_REPO" > /dev/null 2>&1; then
             gh release edit "$TAG_NAME" \
               --repo "$GH_REPO" \
               --title "Noodle ${TAG_NAME}" \
-              --notes-file "releases/release-notes.md"
+              --notes-file "releases/release-notes.md" \
+              "${PRERELEASE_ARGS[@]}"
             gh release upload "$TAG_NAME" \
               "${RELEASE_FILES[@]}" \
               --repo "$GH_REPO" \
@@ -458,12 +487,13 @@ jobs:
               --repo "$GH_REPO" \
               --title "Noodle ${TAG_NAME}" \
               --notes-file "releases/release-notes.md" \
-              --verify-tag
+              --verify-tag \
+              "${PRERELEASE_ARGS[@]}"
           fi
 
   publish-chrome-web-store:
     name: Publish to Chrome Web Store
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: release
     runs-on: ubuntu-latest
     continue-on-error: true

@@ -14,12 +14,35 @@ import {
 
 const VERIFY_RELEASE_SCRIPT = fileURLToPath(new URL('./verify-release.mjs', import.meta.url));
 
-test('parseReleaseTag accepts vX.Y.Z and vX.Y.Z.W and rejects invalid tags', () => {
-  assert.deepEqual(parseReleaseTag('v4.0.3'), { tag: 'v4.0.3', version: '4.0.3' });
-  assert.deepEqual(parseReleaseTag('v4.0.3.1'), { tag: 'v4.0.3.1', version: '4.0.3.1' });
+test('parseReleaseTag accepts vX.Y.Z, vX.Y.Z.W, and prerelease suffixes while rejecting invalid tags', () => {
+  assert.deepEqual(parseReleaseTag('v4.0.3'), {
+    tag: 'v4.0.3',
+    version: '4.0.3',
+    prerelease: null,
+    tagVersion: '4.0.3',
+  });
+  assert.deepEqual(parseReleaseTag('v4.0.3.1'), {
+    tag: 'v4.0.3.1',
+    version: '4.0.3.1',
+    prerelease: null,
+    tagVersion: '4.0.3.1',
+  });
+  assert.deepEqual(parseReleaseTag('v4.3.0-beta.1'), {
+    tag: 'v4.3.0-beta.1',
+    version: '4.3.0',
+    prerelease: 'beta.1',
+    tagVersion: '4.3.0-beta.1',
+  });
+  assert.deepEqual(parseReleaseTag('v4.0.3-rc.2'), {
+    tag: 'v4.0.3-rc.2',
+    version: '4.0.3',
+    prerelease: 'rc.2',
+    tagVersion: '4.0.3-rc.2',
+  });
 
   assert.throws(() => parseReleaseTag('4.0.3'), /Invalid release tag/);
-  assert.throws(() => parseReleaseTag('v4.0.3-beta.1'), /Invalid release tag/);
+  assert.throws(() => parseReleaseTag('v4.0.3-foo'), /Invalid release tag/);
+  assert.throws(() => parseReleaseTag('v4.0.3-'), /Invalid release tag/);
   assert.throws(() => parseReleaseTag(''), /Invalid release tag/);
 });
 
@@ -167,6 +190,18 @@ test('verify-release CLI fails when mobile version is out of alignment with tag'
       () => execFileSync(process.execPath, [VERIFY_RELEASE_SCRIPT, '--tag', 'v4.2.4', '--root', tmpDir], { stdio: 'pipe' }),
       /FALLBACK_APP_VERSION/
     );
+
+    // Prerelease tag verifies against base numeric version 4.2.4 across manifests and mobile files
+    fs.writeFileSync(
+      path.join(servicesDir, 'updateChecker.ts'),
+      "const FALLBACK_APP_VERSION: string = '4.2.4';\n"
+    );
+    const betaOut = execFileSync(
+      process.execPath,
+      [VERIFY_RELEASE_SCRIPT, '--tag', 'v4.2.4-beta.1', '--root', tmpDir],
+      { encoding: 'utf-8' }
+    );
+    assert.match(betaOut, /prerelease beta\.1/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+---
+
+## [4.3.0-beta.1] - 2026-12-15
+
+### Added
+- **Prerelease Beta APK CI Pipeline (`scripts/verify-release.mjs`, `.github/workflows/release-extension.yml`, `TC-CICD-02`)**:
+  - Extended `parseReleaseTag` and `.github/workflows/release-extension.yml` to support prerelease tags (`vX.Y.Z-alpha[.N]`, `vX.Y.Z-beta[.N]`, `vX.Y.Z-rc[.N]`): prerelease tag pushes (`v4.3.0-beta.1`) verify against the base numeric `4.3.0` version across Extension & Mobile manifests (`versionCode 40300`), build and sign `noodle-v4.3.0-beta.1-android.apk`, skip `build-extension`/AMO/`publish-chrome-web-store`, and publish a GitHub Pre-release (`--prerelease`) so stable APK auto-update checks (`releases/latest`) are unaffected.
+- **Google Play Store Promotional Assets for Phone & Tablet (`apps/mobile/promo/google-play/`, `apps/mobile/scripts/capture-promo-screenshots.mjs`, `apps/mobile/scripts/generate-play-promos.mjs`, `apps/mobile/assets/images/google-play-feature-graphic.png`)**:
+  - Added automated Playwright capture & promo composition scripts generating 21 opaque 24-bit RGB PNG assets tailored to Google Play Store specifications:
+    - **Feature Graphic** (`1024x500` px): Dual Phone + Tablet hero showcase with warm pastel branding.
+    - **Phone Screenshots** (`1080x1920` px, 9:16 portrait, 8 slides): Cockpit, Color-Coded Courses, Assignments Hub, Month/Week Calendar, Panopto Recordings Hub, Course Workspace & Folder ZIPs, Official GPA & Grades, and Noodle Warm vs. Coffee Dark themes.
+    - **7-inch Tablet Screenshots** (`1920x1080` px, 16:9 landscape, 6 slides) & **10-inch Tablet Screenshots** (`2560x1440` px, 16:9 landscape, 6 slides): Adaptive landscape tablet workspace with collapsible sidebar, split calendar/task feed, Recordings Hub, 2-column Course Hub, Grades & GPA, and Coffee Dark theme.
+
 ### Added
 - **Extension ↔ Mobile Feature Parity Merge (`packages/moodle-client`, `apps/mobile`, `apps/extension`, `scripts/verify-release.mjs`, `TC-MOB-026`, `TC-EXT-PAR-01`)**:
   - **Shared Pure-TS Helpers (`@tautracker/moodle-client`)**: Moved `globalSearch.ts` into `packages/moodle-client/src/globalSearch.ts` (re-exported by Extension) and extracted `formatRecordingDuration`, `classifySsoLoginErrorCategory`/`classifySsoLoginError`, `getMultiHostCoursePrompts`, `normalizeVersion`, and `compareVersions` into `packages/moodle-client/src/uiHelpers.ts`, plus `'light'`/`'system'` theme resolution in `getEffectiveTheme` (`settingsSync.ts`).

@@ -14,7 +14,7 @@ export const VERSION_CHECK_TIMEOUT_MS = 7000;
 
 const UPDATE_CHECK_CACHE_PREF = 'mobile_update_check_cache_v1';
 const DISMISSED_UPDATE_PREF = 'dismissed_update_version';
-const FALLBACK_APP_VERSION = '4.2.4';
+const FALLBACK_APP_VERSION = '4.3.0';
 
 export type FetchLike = (
   input: string,

@@ -7,17 +7,21 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
 /**
- * Parses and validates a git release tag (e.g. "v4.0.3") into an extension manifest version string.
+ * Parses and validates a git release tag (e.g. "v4.0.3" or prerelease "v4.3.0-beta.1")
+ * into its base numeric manifest version and optional prerelease tag metadata.
  */
 export function parseReleaseTag(rawTag) {
   const tag = String(rawTag ?? '').trim();
-  const match = /^v(\d+\.\d+\.\d+(?:\.\d+)?)$/.exec(tag);
+  const match = /^v(\d+\.\d+\.\d+(?:\.\d+)?)(?:-((?:alpha|beta|rc)(?:\.\d+)?))?$/.exec(tag);
   if (!match) {
     throw new Error(
-      `Invalid release tag "${tag}". Expected format "vX.Y.Z" (or "vX.Y.Z.W") with numeric segments matching Chrome/Firefox manifest.json.`
+      `Invalid release tag "${tag}". Expected format "vX.Y.Z" (or "vX.Y.Z.W") with optional "-alpha[.N]/-beta[.N]/-rc[.N]" prerelease suffix.`
     );
   }
-  return { tag, version: match[1] };
+  const version = match[1];
+  const prerelease = match[2] ?? null;
+  const tagVersion = prerelease ? `${version}-${prerelease}` : version;
+  return { tag, version, prerelease, tagVersion };
 }
 
 /**
@@ -167,9 +171,11 @@ function main() {
   const rawTag = args.tag || process.env.GITHUB_REF_NAME;
   const rootDir = args.root ? path.resolve(args.root) : DEFAULT_ROOT_DIR;
 
-  const { tag, version } = parseReleaseTag(rawTag);
+  const { tag, version, prerelease, tagVersion } = parseReleaseTag(rawTag);
   verifyExtensionVersions(version, rootDir);
-  console.log(`[OK] Verified tag "${tag}" matches manifest.json and package.json (v${version}).`);
+  console.log(
+    `[OK] Verified tag "${tag}" matches manifest.json and package.json (v${version}${prerelease ? `, prerelease ${prerelease}` : ''}).`
+  );
 
   const mobileAlignment = checkMobileVersionAlignment(version, rootDir);
   if (mobileAlignment.present) {
@@ -189,29 +195,38 @@ function main() {
 
   const changelogPath = path.join(rootDir, 'CHANGELOG.md');
   const changelogText = fs.existsSync(changelogPath) ? fs.readFileSync(changelogPath, 'utf-8') : '';
-  const { markdown, source } = extractChangelogSection(changelogText, version);
+  const exactTagSection = prerelease ? extractChangelogSection(changelogText, tagVersion) : null;
+  const { markdown, source } =
+    exactTagSection && exactTagSection.source === 'version'
+      ? exactTagSection
+      : extractChangelogSection(changelogText, version);
 
   if (source === 'unreleased') {
     console.warn(
-      `::warning::Section "## [${version}]" was not found in CHANGELOG.md; falling back to "## [Unreleased]" for release notes.`
+      `::warning::Section "## [${tagVersion}]" was not found in CHANGELOG.md; falling back to "## [Unreleased]" for release notes.`
     );
   } else if (source === 'fallback') {
     console.warn(
-      `::warning::Neither "## [${version}]" nor "## [Unreleased]" had entries in CHANGELOG.md; using default release summary.`
+      `::warning::Neither "## [${tagVersion}]" nor "## [Unreleased]" had entries in CHANGELOG.md; using default release summary.`
     );
   } else {
-    console.log(`[OK] Extracted release notes from CHANGELOG.md section "## [${version}]".`);
+    console.log(`[OK] Extracted release notes from CHANGELOG.md section.`);
   }
 
   if (args.output) {
     const outputPath = path.resolve(args.output);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     fs.writeFileSync(outputPath, `${markdown}\n`, 'utf-8');
     console.log(`[OK] Wrote release notes to ${outputPath}`);
   }
 
   const githubOutputPath = process.env.GITHUB_OUTPUT;
   if (githubOutputPath) {
-    fs.appendFileSync(githubOutputPath, `tag=${tag}\nversion=${version}\nnotes_source=${source}\n`, 'utf-8');
+    fs.appendFileSync(
+      githubOutputPath,
+      `tag=${tag}\nversion=${version}\ntag_version=${tagVersion}\nprerelease=${prerelease ? 'true' : 'false'}\nnotes_source=${source}\n`,
+      'utf-8'
+    );
   }
 }
 
