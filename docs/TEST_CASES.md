@@ -1390,34 +1390,18 @@ graph LR
   2. Verify CSS grid transition and width reduction.
   3. Reload tab; assert collapsed state persists.
 
-#### TC-EXT-03: First-Time Interactive Onboarding Tour (v4 Cockpit Redesign)
+#### TC-EXT-03: First-Time Interactive Spotlight Tour (`#49`)
 * **Platform Target**: `Extension (Chrome & Firefox)`
 * **Modality**: `Browser Agent` & `Automated`
 * **Automated Playwright Command**: `pnpm --filter extension test:e2e e2e/dashboard.spec.ts -g "TC-EXT-03"`
-* **Description**: For a fresh installation without `hasSeenTour` (or when relaunched from the About tab), renders the v4 glassmorphic 10-step interactive walkthrough with SVG icon badges and zero unicode emojis in both Chrome and Firefox:
-  1. **Step 0 (Cockpit Overview)**: Centered modal introducing Noodle's decentralized local-first architecture, complete privacy, and student cockpit.
-  2. **Step 1 (Live API Sync & Progress Dock)**: Highlights `.header-sync-btn` on Dashboard, explaining instant direct Moodle REST fetching inside the collapsible sync dock and Google Tasks sync.
-  3. **Step 2 (To-Do Queue, Split Detail & Catch-Up)**: Docks to bottom viewport; highlights `.hero-action-strip` showcasing the inline split pane, grace-period clocks, Panopto Catch-Up Queue, and `.queue-delete-btn` dismiss button placeholder.
-  4. **Step 3 (Active Zoom Sessions & Gap Progress)**: Highlights `.multi-zoom-strip` (when active meetings exist) and `.course-row-card` (falling back to `.courses-rows-container` if no active meetings), covering Cards/List views and filtered gaps excluding hidden tasks and hidden Panopto hosts.
-  5. **Step 4 (Manage Courses & Staff Mapping)**: Stays on Dashboard without auto-opening `.manage-courses-modal`; highlights `.courses-list-header` and pulses `.manage-courses-trigger-btn`, explaining nicknames, colors, semester tracking, and Lecturer/TA staff mapping.
-  6. **Step 5 (Course Hub, ZIP Folders & Host Tracking)**: Opens the first tracked course (`CourseDetailView`, `.course-detail-view.tour-highlight`) or falls back to `.courses-rows-container`, explaining hierarchical sections, Download Folder as ZIP, local PC file opening, Zoom filtering, and Panopto "Track this host".
-  7. **Step 6 (Assignments Hub & Feed)**: Automatically switches to the `assignments` tab, highlighting `.filter-bar`. Explains global search, 4 status filters (To Do, Past, Completed, Hidden), grace-period indicators, and expandable materials drawers.
-  8. **Step 7 (Grades & GPA Tracker)**: Automatically switches to the `grades` tab, highlighting `.stat-card`. Explains cumulative weighted GPA tracking and per-course grade components synced from Moodle.
-  9. **Step 8 (Local Folder Sync, Google Tasks & Settings)**: Automatically switches to the `settings` tab, highlighting `.google-tasks-section` and `.local-fs-section`. Explains PC folder sync & adoption, 2-way Google Tasks sync, Panopto toggle, and 4 themes including Time-Adaptive mode.
-  10. **Step 9 (Ready to Roll & About)**: Automatically switches to the `about` tab, highlighting `.tab-about`. Explains how to relaunch the tour anytime, keyboard shortcuts, GitHub links, and version info. Exiting smoothly returns the user to the Dashboard (`setActiveTab('dashboard')`).
-* **Navigation & Interaction Controls**:
-  - 10-segment segmented progress bar with click-to-step navigation.
-  - Keyboard navigation (`ArrowRight` / `ArrowLeft` adapted to RTL/LTR, `Escape` to close).
-  - Multi-theme styling verified across Slate Dark, Warm Noodle, and Dark Espresso Coffee themes.
-* **Browser Agent Prompt / Action**:
-  1. Click `.sidebar-nav .sidebar-tour-btn` (directly below `.collapse-toggle-btn`) OR `.card-accent-tour` in the About tab (or clear `hasSeenTour` in local storage).
-  2. Verify Steps 0–9 render `.tour-icon-badge svg` and zero unicode emojis inside `.tour-card`.
-  3. Advance using `ArrowLeft` (in RTL Hebrew) or click "Next".
-  4. Assert Step 1 highlights `.header-sync-btn`.
-  5. Assert Step 2 highlights `.hero-action-strip` and Step 3 highlights active Zoom/course cards.
-  6. Assert Step 4 highlights `.courses-list-header` and pulses `.manage-courses-trigger-btn` WITHOUT opening `.manage-courses-modal`.
-  7. Assert Step 5 opens `.course-detail-view.tour-highlight` (or `.courses-rows-container` fallback) and Steps 6, 7, 8, 9 switch tabs (`assignments`, `grades`, `settings`, `about`) highlighting their respective sections.
-  8. Test exiting via `Escape` key or clicking finish CTA on Step 9; assert user is cleanly returned to Dashboard and `hasSeenTour: true` is persisted.
+* **Description**: For a fresh installation without `hasSeenTour` (or when relaunched from `.sidebar-tour-btn` / About `.card-accent-tour`), renders the non-blocking 7-step personalized Spotlight Tour (`.tour-spotlight-card`) with SVG icon badges and zero unicode emojis in both Chrome and Firefox:
+  1. **Step 1 (Upcoming To-Do Queue)**: Highlights `.queue-card.tour-highlight`.
+  2. **Step 2 (Catch-Up Recordings)**: Highlights `.catchup-queue-card.tour-highlight` (or `.nav-item-recordings.tour-highlight` when Panopto is disabled).
+  3. **Step 3 (Global Instant Search)**: Highlights `.header-search-trigger.tour-highlight`.
+  4. **Step 4 (Courses & Assignments Hub)**: Automatically switches to `assignments`, highlighting `.tab-assignments .filter-bar.tour-highlight` without opening `.manage-courses-modal`.
+  5. **Step 5 (Grades & GPA Tracker)**: Automatically switches to `grades`, highlighting `.tab-grades .stat-card.tour-highlight`.
+  6. **Step 6 (Header Sync)**: Highlights `.header-sync-btn.tour-highlight`.
+  7. **Step 7 (Local Folder Sync, Google Tasks & Settings)**: Automatically switches to `settings`, highlighting `.google-tasks-section.tour-highlight` and `.local-fs-section.tour-highlight`. Finishing returns the user cleanly to Dashboard.
 
 
 #### TC-EXT-04: Options Dashboard React Hook Invariant Parity
@@ -2087,8 +2071,8 @@ graph LR
 * **Test Runner**: `pnpm --filter extension exec playwright test e2e/dashboard.spec.ts`
 * **Target Components**: `apps/extension/src/options/App.tsx`, `apps/extension/src/options/App.css`, `apps/extension/src/shared/i18n.ts`, `apps/extension/e2e/dashboard.spec.ts`
 * **Description**:
-  1. Dashboard section 3 (`.semester-progress-card`) renders a 5-way segmented multiswitch (`.view-mode-toggle-group.semester-progress-switch`) with **Lectures**, **Recitations**, **Assignments**, **Total**, and **All**, defaulting to the single-bar **Total** view and persisting the selected mode in `localStorage` (`noodle_semester_progress_mode`).
-  2. Switching across **Lectures**, **Recitations**, **Assignments**, and **Total** updates the full-width progress bar (`.semester-progress-single`) with inline SVG icons and `done/total (pct%)` metrics matching `panoptoEnabled`, `watchedRecordings`, `hiddenRecordings`, `coursesPanoptoStaff`, and `hiddenAssignments`; selecting **All** expands `.semester-progress-grid` to display all four bars side by side.
+  1. Dashboard section 3 (`.semester-progress-card`) renders a 4-way segmented multiswitch (`.view-mode-toggle-group.semester-progress-switch`) with **Assignments**, **Recordings**, **Total**, and **All**, defaulting to the single-bar **Total** view and persisting the selected mode via synced settings (`semesterProgressMode`).
+  2. Switching across **Assignments**, **Recordings**, and **Total** updates the full-width progress bar (`.semester-progress-single`) with inline SVG icons and `done/total (pct%)` metrics matching `panoptoEnabled`, `watchedRecordings`, `hiddenRecordings`, `coursesPanoptoStaff`, and `hiddenAssignments`; selecting **All** expands `.semester-progress-grid` to display all three bars side by side.
 * **Verification**: Covered by `TC-DASH-PROG-01` in `apps/extension/e2e/dashboard.spec.ts` and `apps/mobile/__tests__/unit/screens.test.tsx`.
 
 #### TC-MOB-016: Mobile 6-Tab Portrait / 5-Tab Landscape Cockpit, Horizontal Swipe & UI Quick Wins (`E1`–`E7`, `E9`)

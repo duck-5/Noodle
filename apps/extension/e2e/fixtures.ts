@@ -46,8 +46,11 @@ export const test = base.extend<{
   },
   optionsPage: async ({ context, extensionId }, use) => {
     const page = await context.newPage();
-    await page.goto(`chrome-extension://${extensionId}/options.html`);
-    await page.waitForLoadState('domcontentloaded');
+    try {
+      await page.goto(`chrome-extension://${extensionId}/options.html`, { waitUntil: 'domcontentloaded' });
+    } catch {
+      await page.waitForLoadState('domcontentloaded');
+    }
     await use(page);
   },
 });

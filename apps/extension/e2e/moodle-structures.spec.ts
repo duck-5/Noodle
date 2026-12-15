@@ -313,8 +313,8 @@ test.describe('Moodle Missing Structures Overhaul — Browser E2E Suite', () => 
     await expect(navTree).not.toContainText('פרויקט גמר (ריק)');
     await expect(subtopicsRow).not.toContainText('שבוע 3 - נושא עתידי');
 
-    // Click on "All 🌐" to view all sections again
-    const allChip = navTree.locator('button', { hasText: /הכל 🌐|All 🌐/ });
+    // Click on "All" to view all sections again
+    const allChip = navTree.locator('button', { hasText: /הכל|All/ }).first();
     await allChip.click();
 
     // 5. Verify Section Summary Banner
@@ -352,8 +352,8 @@ test.describe('Moodle Missing Structures Overhaul — Browser E2E Suite', () => 
     // 8. Verify Quizzes & בחנים (mod_quiz) Badging & Time Limit
     const quizItem = detailView.locator('.section-assignment-item').filter({ hasText: 'בוחן 1 - בדיקת ידע עצמי' });
     await expect(quizItem).toBeVisible();
-    await expect(quizItem.locator('.quiz-tag')).toContainText('❓ בוחן');
-    await expect(quizItem.locator('.badge', { hasText: "⏱️ 30 דק'" })).toBeVisible();
+    await expect(quizItem.locator('.quiz-tag')).toContainText('בוחן');
+    await expect(quizItem.locator('.badge', { hasText: "30 דק'" })).toBeVisible();
 
     // Verify Two-Way Interactive "Mark as done" Button
     const markDoneBtn = quizItem.locator('button', { hasText: 'סמן כבוצע' });
@@ -362,7 +362,7 @@ test.describe('Moodle Missing Structures Overhaul — Browser E2E Suite', () => 
     // 9. Verify Bonus Badge & Feedback on Assignments
     const bonusItem = detailView.locator('.section-assignment-item').filter({ hasText: 'שאלת בונוס מתקדמת' });
     await expect(bonusItem).toBeVisible();
-    await expect(bonusItem.locator('.badge', { hasText: '✨ בונוס' })).toBeVisible();
+    await expect(bonusItem.locator('.badge', { hasText: 'בונוס' })).toBeVisible();
 
     const submittedItem = detailView.locator('.section-assignment-item').filter({ hasText: 'מטלה 1 - עצי חיפוש בינאריים' });
     await expect(submittedItem).toBeVisible();

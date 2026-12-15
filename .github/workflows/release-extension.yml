@@ -249,7 +249,7 @@ jobs:
       - name: Run Mobile TypeScript check & unit tests
         run: |
           pnpm --filter mobile run typecheck
-          pnpm --filter mobile test -- --runInBand
+          pnpm --filter mobile test --runInBand
 
       - name: Generate native Android project via Expo Prebuild
         working-directory: apps/mobile

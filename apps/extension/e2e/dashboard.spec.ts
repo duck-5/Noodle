@@ -184,8 +184,8 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
   });
 
   test('TC-DASH-REHAUL-02: Upcoming To-Do queue excludes completed tasks, opens split detail pane with course-colored border, and dismisses tasks to hidden list', async ({ optionsPage }) => {
-    // 1. Check queue card exists
-    const queueCard = optionsPage.locator('.queue-card');
+    // 1. Check Upcoming To-Do queue card exists
+    const queueCard = optionsPage.locator('.queue-card:not(.catchup-queue-card)').first();
     await expect(queueCard).toBeVisible();
 
     // 2. The completed assignment (מטלה 0 - חזרה על C++) must NOT be in the queue
@@ -320,10 +320,10 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await expect(coursesContainer).not.toHaveClass(/courses-cards-grid/);
   });
 
-  test('TC-EXT-03: 10-step Interactive Onboarding Tour walks all slides with SVG icons and highlights targets without auto-opening modal', async ({ optionsPage }) => {
+  test('TC-EXT-03: 7-step Interactive Spotlight Tour walks all slides with SVG icons and highlights targets without auto-opening modal', async ({ optionsPage }) => {
     const emojiRegex = /[\p{Extended_Pictographic}]/u;
 
-    // 1. Verify the Take Tour button sits directly below Collapse Sidebar in the sidebar nav and launches the tour
+    // 1. Verify the Take Tour button sits directly below Collapse Sidebar in the sidebar nav and launches the spotlight tour
     const collapseBtn = optionsPage.locator('.sidebar-nav .collapse-toggle-btn');
     const sidebarTourBtn = optionsPage.locator('.sidebar-nav .sidebar-tour-btn');
     await expect(collapseBtn).toBeVisible();
@@ -339,9 +339,9 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
 
     await sidebarTourBtn.click();
 
-    const tourCard = optionsPage.locator('.tour-card');
+    const tourCard = optionsPage.locator('.tour-spotlight-card');
     await expect(tourCard).toBeVisible();
-    await optionsPage.locator('.tour-card .tour-close-btn').click();
+    await optionsPage.locator('.tour-spotlight-card .tour-close-btn').click();
     await expect(tourCard).toBeHidden();
 
     // 2. Also verify relaunching from About tab's Interactive Tour card works
@@ -352,68 +352,53 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
 
     await expect(tourCard).toBeVisible();
 
-    const stepIndicator = tourCard.locator('.tour-step-indicator');
-    const nextBtn = tourCard.locator('.tour-footer .primary-btn');
+    const stepIndicator = tourCard.locator('.tour-spotlight-counter');
+    const nextBtn = tourCard.locator('.tour-spotlight-actions .primary-btn');
 
     const assertNoEmojiAndSvgBadge = async (expectedStep: number) => {
-      await expect(stepIndicator).toHaveText(`${expectedStep} / 10`);
-      await expect(tourCard.locator('.tour-icon-badge svg')).toBeVisible();
+      await expect(stepIndicator).toHaveText(`${expectedStep} / 7`);
+      await expect(tourCard.locator('.tour-spotlight-icon svg')).toBeVisible();
       const cardText = (await tourCard.textContent()) || '';
       expect(emojiRegex.test(cardText)).toBe(false);
     };
 
-    // Step 1 (index 0): Welcome
+    // Step 1 (index 0): Upcoming To-Do Queue
     await assertNoEmojiAndSvgBadge(1);
+    await expect(optionsPage.locator('.queue-card.tour-highlight').first()).toBeVisible();
     await nextBtn.click();
 
-    // Step 2 (index 1): Header Sync
+    // Step 2 (index 1): Catch-Up Recordings / Recordings Nav
     await assertNoEmojiAndSvgBadge(2);
-    await expect(optionsPage.locator('.header-sync-btn.tour-highlight')).toBeVisible();
+    await expect(optionsPage.locator('.catchup-queue-card.tour-highlight, .nav-item-recordings.tour-highlight').first()).toBeVisible();
     await nextBtn.click();
 
-    // Step 3 (index 2): Action Strip (To-Do Queue, Split Pane & Catch-Up)
+    // Step 3 (index 2): Global Search
     await assertNoEmojiAndSvgBadge(3);
-    await expect(optionsPage.locator('.hero-action-strip.tour-highlight')).toBeVisible();
+    await expect(optionsPage.locator('.header-search-trigger.tour-highlight')).toBeVisible();
     await nextBtn.click();
 
-    // Step 4 (index 3): Active Zoom & Dashboard Cards/Gaps
+    // Step 4 (index 3): Courses / Assignments Calendar
     await assertNoEmojiAndSvgBadge(4);
-    await expect(optionsPage.locator('.course-row-card.tour-highlight, .multi-zoom-strip.tour-highlight').first()).toBeVisible();
-    await nextBtn.click();
-
-    // Step 5 (index 4): Manage Courses & Staff Mapping (highlight button only, NO modal auto-open)
-    await assertNoEmojiAndSvgBadge(5);
-    await expect(optionsPage.locator('.courses-list-header.tour-highlight')).toBeVisible();
-    await expect(optionsPage.locator('.manage-courses-trigger-btn.pulse-btn')).toBeVisible();
+    await expect(optionsPage.locator('.tab-assignments .filter-bar.tour-highlight')).toBeVisible();
     await expect(optionsPage.locator('.manage-courses-modal')).toHaveCount(0);
     await nextBtn.click();
 
-    // Step 6 (index 5): Course Hub, ZIP Folders & Host Tracking
-    await assertNoEmojiAndSvgBadge(6);
-    await expect(optionsPage.locator('.course-detail-view.tour-highlight')).toBeVisible();
-    await nextBtn.click();
-
-    // Step 7 (index 6): Assignments Hub
-    await assertNoEmojiAndSvgBadge(7);
-    await expect(optionsPage.locator('.tab-assignments .filter-bar.tour-highlight')).toBeVisible();
-    await nextBtn.click();
-
-    // Step 8 (index 7): Grades & GPA Tracker
-    await assertNoEmojiAndSvgBadge(8);
+    // Step 5 (index 4): Grades & GPA Tracker
+    await assertNoEmojiAndSvgBadge(5);
     await expect(optionsPage.locator('.tab-grades .stat-card.tour-highlight')).toBeVisible();
     await nextBtn.click();
 
-    // Step 9 (index 8): Local Folder Sync, Google Tasks & Settings
-    await assertNoEmojiAndSvgBadge(9);
-    await expect(optionsPage.locator('.google-tasks-section.tour-highlight')).toBeVisible();
-    await expect(optionsPage.locator('.local-fs-section.tour-highlight')).toBeVisible();
+    // Step 6 (index 5): Header Sync
+    await assertNoEmojiAndSvgBadge(6);
+    await expect(optionsPage.locator('.header-sync-btn.tour-highlight')).toBeVisible();
     await nextBtn.click();
 
-    // Step 10 (index 9): Finish on About tab
-    await assertNoEmojiAndSvgBadge(10);
-    await expect(optionsPage.locator('.tab-about.tour-highlight')).toBeVisible();
+    // Step 7 (index 6): Local Folder Sync, Google Tasks & Settings
+    await assertNoEmojiAndSvgBadge(7);
+    await expect(optionsPage.locator('.google-tasks-section.tour-highlight')).toBeVisible();
+    await expect(optionsPage.locator('.local-fs-section.tour-highlight')).toBeVisible();
 
-    // Finish tour -> closes overlay and returns to Dashboard
+    // Finish tour -> closes spotlight and returns to Dashboard
     await nextBtn.click();
     await expect(tourCard).toBeHidden();
     await expect(optionsPage.locator('.tab-dashboard')).toBeVisible();
@@ -579,7 +564,7 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await optionsPage.locator('.panopto-hidden-recordings-drawer #recording-card-rec-lecture-1 .queue-delete-btn').click();
     await expect(optionsPage.locator('.assignments-feed > #recording-card-rec-lecture-1')).toBeVisible();
 
-    // Verify theme accent color on filter checkboxes and Settings range slider (Coffee theme -> #d4a373)
+    // Verify theme accent color on filter checkboxes and Settings range slider (Coffee theme -> #e09f5a)
     await optionsPage.evaluate(async () => {
       const data = await chrome.storage.sync.get('settings');
       const settings = (data.settings || {}) as Record<string, any>;
@@ -592,13 +577,13 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     const recCheckboxAccent = await optionsPage.locator('.tab-recordings .filter-checkboxes input[type="checkbox"]').first().evaluate(
       (el) => getComputedStyle(el).accentColor
     );
-    expect(recCheckboxAccent).toBe('rgb(212, 163, 115)');
+    expect(recCheckboxAccent).toBe('rgb(224, 159, 90)');
 
     await optionsPage.locator('.nav-item').filter({ hasText: /הגדרות|Settings/ }).click();
     const sliderAccent = await optionsPage.locator('.settings-range-slider').evaluate(
       (el) => getComputedStyle(el).accentColor
     );
-    expect(sliderAccent).toBe('rgb(212, 163, 115)');
+    expect(sliderAccent).toBe('rgb(224, 159, 90)');
   });
 
   test('TC-DASH-REHAUL-07: Assignment delete button, locked assignment auto-dismissal, and Panopto recording dismissal move items to hidden lists (including per-section hidden list on Course page)', async ({ optionsPage }) => {
@@ -747,14 +732,13 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await expect(panoptoCard.locator('.section-recordings-list .section-recording-item')).toContainText('הרצאה 01 - מבוא למבני נתונים');
   });
 
-  test('TC-DASH-PROG-01: Semester progress bar provides multiswitch across Lectures, Recitations, Assignments, Total, and All', async ({ optionsPage }) => {
+  test('TC-DASH-PROG-01: Semester progress bar provides multiswitch across Recordings, Assignments, Total, and All', async ({ optionsPage }) => {
     const progressCard = optionsPage.locator('.semester-progress-card');
     await expect(progressCard).toBeVisible();
 
     const modeSwitch = progressCard.locator('.semester-progress-switch');
     await expect(modeSwitch).toBeVisible();
-    const lecturesBtn = modeSwitch.locator('[data-progress-mode="lectures"]');
-    const recitationsBtn = modeSwitch.locator('[data-progress-mode="recitations"]');
+    const recordingsBtn = modeSwitch.locator('[data-progress-mode="recordings"]');
     const assignmentsBtn = modeSwitch.locator('[data-progress-mode="assignments"]');
     const totalBtn = modeSwitch.locator('[data-progress-mode="total"]');
     const allBtn = modeSwitch.locator('[data-progress-mode="all"]');
@@ -764,10 +748,10 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'total');
     await expect(progressCard.locator('.semester-progress-single')).toContainText('1/3 (33%)');
 
-    // Switching to Lectures without Panopto active shows 0/0 (0%)
-    await lecturesBtn.click();
-    await expect(lecturesBtn).toHaveClass(/active/);
-    await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'lectures');
+    // Switching to Recordings without Panopto active shows 0/0 (0%)
+    await recordingsBtn.click();
+    await expect(recordingsBtn).toHaveClass(/active/);
+    await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'recordings');
     await expect(progressCard.locator('.semester-progress-single')).toContainText('0/0 (0%)');
 
     // Enable Panopto with watched/hidden recordings + hidden assignment
@@ -835,13 +819,9 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await optionsPage.reload();
     await optionsPage.waitForLoadState('domcontentloaded');
 
-    // Persisted "lectures" mode stays active across reload
-    await expect(lecturesBtn).toHaveClass(/active/);
-    await expect(progressCard.locator('.semester-progress-single')).toContainText('1/2 (50%)');
-
-    await recitationsBtn.click();
-    await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'recitations');
-    await expect(progressCard.locator('.semester-progress-single')).toContainText('2/2 (100%)');
+    // Persisted "recordings" mode stays active across reload
+    await expect(recordingsBtn).toHaveClass(/active/);
+    await expect(progressCard.locator('.semester-progress-single')).toContainText('3/4 (75%)');
 
     await assignmentsBtn.click();
     await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'assignments');
@@ -851,16 +831,15 @@ test.describe('Category 3: Unified Assignments Dashboard UI', () => {
     await expect(progressCard.locator('.semester-progress-single')).toHaveAttribute('data-category', 'total');
     await expect(progressCard.locator('.semester-progress-single')).toContainText('4/6 (67%)');
 
-    // Switch to "All" mode -> displays all 4 bars together in .semester-progress-grid
+    // Switch to "All" mode -> displays all 3 bars together in .semester-progress-grid
     await allBtn.click();
     await expect(allBtn).toHaveClass(/active/);
     const grid = progressCard.locator('.semester-progress-grid');
     await expect(grid).toBeVisible();
-    await expect(grid.locator('[data-category="lectures"]')).toContainText('1/2 (50%)');
-    await expect(grid.locator('[data-category="recitations"]')).toContainText('2/2 (100%)');
     await expect(grid.locator('[data-category="assignments"]')).toContainText('1/2 (50%)');
+    await expect(grid.locator('[data-category="recordings"]')).toContainText('3/4 (75%)');
     await expect(grid.locator('[data-category="total"]')).toContainText('4/6 (67%)');
-    await expect(grid.locator('.semester-progress-item-label svg')).toHaveCount(4);
+    await expect(grid.locator('.semester-progress-item-label svg')).toHaveCount(3);
 
     // Reload preserves "all" view mode
     await optionsPage.reload();

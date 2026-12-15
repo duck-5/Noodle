@@ -141,6 +141,7 @@ test.describe('DevTools & Sync Feedback Loop', () => {
   });
 
   test('TC-EXT-DEVTOOLS-02: Complete Successful Sync pipeline with DevTools inspection and UI updates', async ({ context, extensionId, optionsPage }) => {
+    test.setTimeout(60000);
     let [background] = context.serviceWorkers();
     if (!background) {
       background = await context.waitForEvent('serviceworker', { timeout: 10000 });

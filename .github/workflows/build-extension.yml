@@ -38,7 +38,7 @@ jobs:
       - name: Run Mobile TypeScript & Unit Tests
         run: |
           pnpm --filter mobile run typecheck
-          pnpm --filter mobile test
+          pnpm --filter mobile test --runInBand
 
       - name: Verify Mobile Android Prebuild & Native Bridge Plugin
         working-directory: apps/mobile

@@ -27,7 +27,7 @@ test.describe('Category 1: Authentication & Onboarding UI', () => {
     // 5. Verify error toast appears stating invalid ID
     const toast = optionsPage.locator('.noodle-toast');
     await expect(toast).toBeVisible();
-    await expect(toast).toContainText(/מספר תעודת זהות לא תקין|Invalid Israeli ID/);
+    await expect(toast).toContainText(/מספר תעודת הזהות אינו תקין|מספר תעודת זהות לא תקין|Invalid Israeli ID/);
   });
 
   test('TC-AUTH-04: Should toggle "Remember Me" checkbox state', async ({ optionsPage }) => {

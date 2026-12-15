@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+### Fixed
+- **CI Mobile Jest `--runInBand` Invocation & Extension Playwright E2E Spec Alignment (`.github/workflows/release-extension.yml`, `.github/workflows/build-extension.yml`, `apps/extension/e2e/`, `TC-EXT-03`, `TC-DASH-PROG-01`, `TC-EXT-015`, `TC-REC-TAB-01`, `TC-UI-01`, `TC-UI-02`)**:
+  - Removed the extra `--` forwarder from `pnpm --filter mobile test --runInBand` in both CI workflows (which caused pnpm 11 to pass `--runInBand` to Jest as a test filename pattern and exit with code `1`).
+  - Re-aligned stale Playwright E2E specs (`dashboard.spec.ts`, `theming.spec.ts`, `moodle-structures.spec.ts`, `auth.spec.ts`, `fixtures.ts`, `sync-devtools.spec.ts`) with the current 7-step Spotlight Tour, merged `Assignments / Recordings / Total / All` Semester Progress bar, `#e09f5a` Coffee accent color, pill/card Language & Theme pickers, emoji-free Course Detail badges, and concurrent `options.html` navigation handling.
+
 ## [4.3.0-beta.1] - 2026-12-15
 
 ### Added
