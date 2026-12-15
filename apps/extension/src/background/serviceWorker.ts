@@ -13,6 +13,7 @@ import {
   getActivityUid,
   isActivityHidden,
   isActivityCompleted,
+  decodeHTMLEntities,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -422,10 +423,22 @@ browser.alarms.onAlarm.addListener(async (alarm: any) => {
 async function invalidateSsoSession(): Promise<void> {
   // Step 1: Invalidate server-side session. We must send the active cookies (credentials: 'include')
   // so the server knows which session to destroy.
+  const sesskey = await getStoredSesskey().catch(() => null);
+  const hasPanoptoPerm = await browser.permissions
+    .contains({ origins: ['https://*.panopto.eu/*'] })
+    .catch(() => false);
+  const ts = Date.now();
+  const moodleLogoutUrl = sesskey
+    ? `https://moodle.tau.ac.il/login/logout.php?sesskey=${encodeURIComponent(sesskey)}&_t=${ts}`
+    : `https://moodle.tau.ac.il/login/logout.php?_t=${ts}`;
   const logoutUrls = [
-    `https://nidp.tau.ac.il/nidp/app/logout?_t=${Date.now()}`,
-    `https://moodle.tau.ac.il/login/logout.php?_t=${Date.now()}`,
+    `https://nidp.tau.ac.il/nidp/app/logout?_t=${ts}`,
+    moodleLogoutUrl,
   ];
+  if (hasPanoptoPerm) {
+    await syncPanoptoCookieToDnr().catch(() => {});
+    logoutUrls.push(`https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Logout.aspx?_t=${ts}`);
+  }
 
   await Promise.allSettled(
     logoutUrls.map((url) =>
@@ -438,11 +451,14 @@ async function invalidateSsoSession(): Promise<void> {
     )
   );
 
-  // Step 2: Physically delete all NIDP and Moodle cookies so our local jar is completely clean.
-  // This removes both the active session (if the fetch failed) and the "dead" session cookie
-  // issued by the logout endpoint, preventing SAML poisoning on the next login.
+  // Step 2: Physically delete all NIDP, Moodle, and Panopto cookies + DNR auth header
+  // so our local jar is completely clean and no previous user's session leaks across account switches.
+  await clearPanoptoAuthCookies().catch(() => {});
   try {
-    const domains = ['nidp.tau.ac.il', 'moodle.tau.ac.il', 'tau.ac.il', 'panopto.eu'];
+    const domains = ['nidp.tau.ac.il', 'moodle.tau.ac.il', 'tau.ac.il'];
+    if (hasPanoptoPerm) {
+      domains.push('panopto.eu');
+    }
     for (const domain of domains) {
       const cookies = await browser.cookies.getAll({ domain });
       for (const cookie of cookies) {
@@ -451,7 +467,10 @@ async function invalidateSsoSession(): Promise<void> {
           cleanDomain = cleanDomain.substring(1);
         }
         const url = `http${cookie.secure ? 's' : ''}://${cleanDomain}${cookie.path}`;
-        await browser.cookies.remove({ url, name: cookie.name });
+        const removeDetails: any = { url, name: cookie.name };
+        if (cookie.storeId) removeDetails.storeId = cookie.storeId;
+        if ((cookie as any).partitionKey) removeDetails.partitionKey = (cookie as any).partitionKey;
+        await browser.cookies.remove(removeDetails).catch(() => {});
       }
     }
   } catch (e) {
@@ -1265,32 +1284,53 @@ async function checkAndNotify(newAssigns: any[], oldAssigns: any[], settings?: a
       continue;
     }
 
-    const courseDisplayName = activeSettings.coursesCustomNames?.[assign.courseId]?.trim() || assign.courseName;
+    const courseDisplayName = decodeHTMLEntities(
+      activeSettings.coursesCustomNames?.[assign.courseId]?.trim() || assign.courseName || ''
+    );
+    const assignName = decodeHTMLEntities(assign.name || '');
+    const isHe = activeSettings.language !== 'en';
+    const deadline = new Date(assign.deadline);
+    const hasValidDeadline = !Number.isNaN(deadline.getTime());
 
     // 1. Notify for new assignments (only if we already had a previous sync snapshot)
     if (oldAssigns.length > 0 && !oldIds.has(uid)) {
-      const deadlineText = `Due: ${new Date(assign.deadline).toLocaleString()}`;
+      const formattedDeadline = hasValidDeadline
+        ? deadline.toLocaleString(isHe ? 'he-IL' : 'en-US')
+        : '';
+      const deadlineText = formattedDeadline
+        ? isHe
+          ? `תאריך הגשה: ${formattedDeadline}`
+          : `Due: ${formattedDeadline}`
+        : '';
 
       browser.notifications.create(`new_assign_${uid}`, {
         type: 'basic',
         iconUrl: browser.runtime.getURL('icon-128.png'),
-        title: 'New Moodle Assignment',
-        message: `${assign.name}\n${courseDisplayName}\n${deadlineText}`,
+        title: isHe ? 'מטלה חדשה במודל' : 'New Moodle Assignment',
+        message: [assignName, courseDisplayName, deadlineText].filter(Boolean).join('\n'),
       });
     }
 
     // 2. Notify for upcoming deadlines
-    const deadline = new Date(assign.deadline);
+    if (!hasValidDeadline) continue;
     const hoursLeft = (deadline.getTime() - Date.now()) / (1000 * 60 * 60);
 
     const key24h = `notified_24h_${uid}`;
     const wasNotified24h = !!allLocal[key24h] || !!newNotifiedUpdates[key24h];
     if (hoursLeft <= 24 && hoursLeft > 1 && !wasNotified24h) {
+      const roundedHours = Math.max(1, Math.round(hoursLeft));
+      const dueInText = isHe
+        ? roundedHours === 1
+          ? 'נותרה שעה אחת'
+          : `נותרו ${roundedHours} שעות`
+        : roundedHours === 1
+          ? 'Due in 1 hour'
+          : `Due in ${roundedHours} hours`;
       browser.notifications.create(`upcoming_24h_${uid}`, {
         type: 'basic',
         iconUrl: browser.runtime.getURL('icon-128.png'),
-        title: 'Assignment Due Within 24 Hours',
-        message: `${assign.name}\n${courseDisplayName}\nDue in ${Math.max(1, Math.round(hoursLeft))} hours`,
+        title: isHe ? 'מטלה להגשה תוך 24 שעות' : 'Assignment Due Within 24 Hours',
+        message: `${assignName}\n${courseDisplayName}\n${dueInText}`,
       });
       newNotifiedUpdates[key24h] = true;
     }
@@ -1301,8 +1341,10 @@ async function checkAndNotify(newAssigns: any[], oldAssigns: any[], settings?: a
       browser.notifications.create(`upcoming_1h_${uid}`, {
         type: 'basic',
         iconUrl: browser.runtime.getURL('icon-128.png'),
-        title: 'Assignment Due In 1 Hour!',
-        message: `${assign.name}\n${courseDisplayName}\nDue soon!`,
+        title: isHe ? 'מטלה להגשה תוך שעה!' : 'Assignment Due In 1 Hour!',
+        message: isHe
+          ? `${assignName}\n${courseDisplayName}\nההגשה מסתיימת בקרוב!`
+          : `${assignName}\n${courseDisplayName}\nDue soon!`,
       });
       newNotifiedUpdates[key1h] = true;
     }
@@ -1316,15 +1358,6 @@ async function checkAndNotify(newAssigns: any[], oldAssigns: any[], settings?: a
 // --------------------------------------------------------------------------
 // Programmatic TAU SSO Login
 // --------------------------------------------------------------------------
-
-function decodeHTMLEntities(text: string) {
-  return text.replace(/&quot;/g, '"')
-    .replace(/&#x3d;/g, '=')
-    .replace(/&#x3D;/g, '=')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
 
 async function loginTauSso(username: string, idNumber: string, pass: string, skipInvalidate = false): Promise<string> {
   // 0. Force a clean session state unless skipInvalidate is set.

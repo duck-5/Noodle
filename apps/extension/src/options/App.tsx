@@ -10,6 +10,7 @@ import type {
   CourseFolderFile,
   CourseLink,
   CourseAnnouncement,
+  CourseGradeSummary,
   ZoomMeeting,
   PanoptoRecording,
   CourseStaffMember,
@@ -24,6 +25,10 @@ import {
   buildSafeCourseDisplayNameMap,
   MoodleClient,
   isValidIsraeliId,
+  decodeHTMLEntities,
+  formatRecordingDuration,
+  classifySsoLoginError,
+  getMultiHostCoursePrompts,
   isZoomUrl,
   isZoomJoinUrl,
   getZoomMeetingKey,
@@ -154,68 +159,6 @@ function formatPanoptoDateForDisplay(isoDate: string | null | undefined, lang: '
   if (!norm) return '';
   const [y, m, d] = norm.split('-');
   return lang === 'he' ? `${d}/${m}/${y}` : norm;
-}
-
-function formatRecordingDuration(seconds?: number): string | null {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
-    return null;
-  }
-  const totalSeconds = Math.round(seconds);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const secs = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${minutes}:${String(secs).padStart(2, '0')}`;
-}
-
-function classifySsoLoginError(
-  rawMessage: string | undefined | null,
-  t: (key: keyof typeof translations['en']) => string
-): string {
-  const msg = (rawMessage || '').trim();
-  const lower = msg.toLowerCase();
-
-  if (
-    lower.includes('timeout') ||
-    lower.includes('timed out') ||
-    lower.includes('network') ||
-    lower.includes('failed to fetch') ||
-    lower.includes('abort') ||
-    lower.includes('offline') ||
-    lower.includes('unreachable') ||
-    lower.includes('err_') ||
-    lower.includes('econn') ||
-    lower.includes('502') ||
-    lower.includes('503') ||
-    lower.includes('504')
-  ) {
-    return t('sso_error_network_timeout');
-  }
-
-  if (
-    lower.includes('invalid') ||
-    lower.includes('incorrect') ||
-    lower.includes('wrong') ||
-    lower.includes('credential') ||
-    lower.includes('password') ||
-    lower.includes('username') ||
-    lower.includes('unauthorized') ||
-    lower.includes('forbidden') ||
-    lower.includes('401') ||
-    lower.includes('403') ||
-    lower.includes('failed to generate token') ||
-    lower.includes('login failed') ||
-    lower.includes('authentication') ||
-    msg.includes('שגוי') ||
-    msg.includes('לא תקינים') ||
-    msg.includes('סיסמה')
-  ) {
-    return t('sso_error_invalid_credentials');
-  }
-
-  return msg ? `${t('sso_error_generic')} (${msg})` : t('sso_error_generic');
 }
 
 function isLabCourseMatch(
@@ -1496,6 +1439,11 @@ export default function App() {
     if (settings?.theme === 'time') {
       const interval = setInterval(applyTheme, 30000);
       return () => clearInterval(interval);
+    }
+    if (settings?.theme === 'system' && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener?.('change', applyTheme);
+      return () => mq.removeEventListener?.('change', applyTheme);
     }
   }, [settings?.theme, settings?.themeTimeDayStart, settings?.themeTimeDayEnd]);
 
@@ -4186,6 +4134,12 @@ export default function App() {
                       setAssignmentFilterCourseId(null);
                       setActiveTab('assignments');
                     }}
+                    onUpdateSemesterProgressMode={async (mode) => {
+                      if (!settings) return;
+                      const updated = { ...settings, semesterProgressMode: mode };
+                      setSettingsState(updated);
+                      await setSettings({ semesterProgressMode: mode });
+                    }}
                     onReconnectLocalFs={async () => {
                       const provider = createFileSystemProvider();
                       if (provider instanceof ChromiumFsaProvider) {
@@ -4281,20 +4235,24 @@ export default function App() {
                   />
                 ) : null}
 
-                {activeTab === 'grades' && (
+                {selectedCourseId === null && activeTab === 'grades' && (
                   <GradesTab
                     assignments={assignmentsList}
+                    gradeSummaries={(mergedSyncView || syncResult)?.gradeSummaries}
                     excludedCourseIds={excludedGpaCourseIds}
                     settings={settings}
                     getCourseColor={getCourseColor}
                     getCourseDisplayName={getCourseDisplayName}
+                    onSelectCourse={(cid) => {
+                      setSelectedCourseId(cid);
+                    }}
                     t={t}
                     lang={currentLang}
                     tourStep={tourStep}
                   />
                 )}
 
-                {activeTab === 'settings' && (
+                {selectedCourseId === null && activeTab === 'settings' && (
                   <SettingsTab
                     settings={settings}
                     onToggleGoogle={handleToggleGoogleTasks}
@@ -4329,7 +4287,7 @@ export default function App() {
                       setSettingsState(updated);
                       await setSettings(updated);
                     }}
-                    onUpdateTheme={async (theme: 'dark' | 'noodle' | 'coffee' | 'time') => {
+                    onUpdateTheme={async (theme: 'dark' | 'noodle' | 'coffee' | 'light' | 'time' | 'system') => {
                       if (!settings) return;
                       const updated = { ...settings, theme };
                       setSettingsState(updated);
@@ -4442,7 +4400,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'about' && (
+                {selectedCourseId === null && activeTab === 'about' && (
                   <AboutTab
                     t={t}
                     lang={currentLang}
@@ -5952,19 +5910,6 @@ function CoursesConfigTable({
 
 const DISMISSED_LECTURER_PROMPTS_KEY = 'noodle_dismissed_lecturer_prompts';
 
-interface MultiHostCoursePrompt {
-  courseId: number;
-  rawCourseName: string;
-  totalRecordings: number;
-  selectedCount: number;
-  hosts: Array<{
-    hostName: string;
-    recordingType: PanoptoRecordingType;
-    count: number;
-    isSelected: boolean;
-  }>;
-}
-
 function loadDismissedLecturerPromptIds(): Set<number> {
   try {
     const raw = localStorage.getItem(DISMISSED_LECTURER_PROMPTS_KEY);
@@ -5985,97 +5930,6 @@ function saveDismissedLecturerPromptIds(ids: Set<number>): void {
   } catch {
     // Ignore storage write failures
   }
-}
-
-function getMultiHostCoursePrompts(
-  recordings: PanoptoRecording[],
-  coursesPanoptoStaff: Record<number, CoursePanoptoStaffEntry[]> | undefined,
-  dismissedCourseIds: Set<number>,
-  activeEditingCourseIds?: Set<number>,
-  maxCourses?: number
-): MultiHostCoursePrompt[] {
-  const byCourse = new Map<
-    number,
-    {
-      rawCourseName: string;
-      totalRecordings: number;
-      configuredStaff: CoursePanoptoStaffEntry[];
-      hostMap: Map<string, { hostName: string; lectureCount: number; recitationCount: number; total: number }>;
-    }
-  >();
-
-  for (const rec of recordings) {
-    const hostRaw = (rec.host || '').trim();
-    if (!hostRaw) continue;
-    const norm = normalizePersonName(hostRaw);
-    if (!norm) continue;
-
-    if (dismissedCourseIds.has(rec.courseId)) continue;
-    const configuredStaff =
-      coursesPanoptoStaff?.[rec.courseId] ||
-      (coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(rec.courseId)] ||
-      [];
-    const isActivelyEditing = Boolean(activeEditingCourseIds?.has(rec.courseId));
-    if (Array.isArray(configuredStaff) && configuredStaff.length > 0 && !isActivelyEditing) continue;
-
-    let entry = byCourse.get(rec.courseId);
-    if (!entry) {
-      entry = {
-        rawCourseName: rec.courseName || `Course ${rec.courseId}`,
-        totalRecordings: 0,
-        configuredStaff: Array.isArray(configuredStaff) ? configuredStaff : [],
-        hostMap: new Map(),
-      };
-      byCourse.set(rec.courseId, entry);
-    }
-    entry.totalRecordings += 1;
-
-    let hostStats = entry.hostMap.get(norm);
-    if (!hostStats) {
-      hostStats = { hostName: hostRaw, lectureCount: 0, recitationCount: 0, total: 0 };
-      entry.hostMap.set(norm, hostStats);
-    }
-    hostStats.total += 1;
-    if (rec.type === 'Recitation') hostStats.recitationCount += 1;
-    else hostStats.lectureCount += 1;
-  }
-
-  const prompts: MultiHostCoursePrompt[] = [];
-  for (const [courseId, entry] of byCourse.entries()) {
-    if (entry.hostMap.size <= 1) continue;
-    const selectedNorms = new Set(
-      entry.configuredStaff
-        .flatMap((s) => [s.panoptoName, s.moodleName].filter(Boolean) as string[])
-        .map((n) => normalizePersonName(n))
-        .filter(Boolean)
-    );
-    const hosts = Array.from(entry.hostMap.values())
-      .sort((a, b) => {
-        const aRec = a.recitationCount > a.lectureCount ? 1 : 0;
-        const bRec = b.recitationCount > b.lectureCount ? 1 : 0;
-        if (aRec !== bRec) return aRec - bRec;
-        return b.total - a.total || a.hostName.localeCompare(b.hostName);
-      })
-      .map((h) => {
-        const norm = normalizePersonName(h.hostName);
-        return {
-          hostName: h.hostName,
-          recordingType: (h.recitationCount > h.lectureCount ? 'Recitation' : 'Lecture') as PanoptoRecordingType,
-          count: h.total,
-          isSelected: Boolean(norm && selectedNorms.has(norm)),
-        };
-      });
-    prompts.push({
-      courseId,
-      rawCourseName: entry.rawCourseName,
-      totalRecordings: entry.totalRecordings,
-      selectedCount: hosts.filter((h) => h.isSelected).length,
-      hosts,
-    });
-  }
-
-  prompts.sort((a, b) => b.totalRecordings - a.totalRecordings || a.courseId - b.courseId);
-  return typeof maxCourses === 'number' ? prompts.slice(0, maxCourses) : prompts;
 }
 
 // 1. DASHBOARD TAB
@@ -6125,6 +5979,7 @@ function DashboardTab({
   onJumpToGrades,
   onJumpToRecordings,
   onJumpToAssignments,
+  onUpdateSemesterProgressMode,
 }: {
   assignments: EnhancedAssignment[];
   meetings: ZoomMeeting[];
@@ -6167,6 +6022,7 @@ function DashboardTab({
   onJumpToGrades?: () => void;
   onJumpToRecordings?: () => void;
   onJumpToAssignments?: () => void;
+  onUpdateSemesterProgressMode?: (mode: 'assignments' | 'recordings' | 'total' | 'all') => void;
 } & TabProps) {
   const [expandedUpcomingId, setExpandedUpcomingId] = useState<number | null>(null);
   const [coursesViewMode, setCoursesViewMode] = useState<'list' | 'cards'>(() => {
@@ -6178,6 +6034,10 @@ function DashboardTab({
     }
   });
   const [semesterProgressMode, setSemesterProgressMode] = useState<'assignments' | 'recordings' | 'total' | 'all'>(() => {
+    const synced = settings?.semesterProgressMode;
+    if (synced === 'assignments' || synced === 'recordings' || synced === 'total' || synced === 'all') {
+      return synced;
+    }
     try {
       const saved = localStorage.getItem('noodle_semester_progress_mode');
       if (saved === 'lectures' || saved === 'recitations' || saved === 'recordings') {
@@ -6191,6 +6051,27 @@ function DashboardTab({
       return 'total';
     }
   });
+
+  useEffect(() => {
+    if (!settings) return;
+    const synced = settings.semesterProgressMode;
+    if (synced === 'assignments' || synced === 'recordings' || synced === 'total' || synced === 'all') {
+      setSemesterProgressMode(synced);
+    } else {
+      try {
+        const legacy = localStorage.getItem('noodle_semester_progress_mode');
+        if (legacy === 'lectures' || legacy === 'recitations' || legacy === 'recordings') {
+          setSemesterProgressMode('recordings');
+          onUpdateSemesterProgressMode?.('recordings');
+        } else if (legacy === 'assignments' || legacy === 'total' || legacy === 'all') {
+          setSemesterProgressMode(legacy);
+          onUpdateSemesterProgressMode?.(legacy);
+        }
+      } catch {
+        // Ignore storage read failures
+      }
+    }
+  }, [settings, settings?.semesterProgressMode]);
   const [dismissedLecturerCourseIds, setDismissedLecturerCourseIds] = useState<Set<number>>(() => loadDismissedLecturerPromptIds());
   const [editingLecturerCourseIds, setEditingLecturerCourseIds] = useState<Set<number>>(() => new Set());
 
@@ -6245,6 +6126,7 @@ function DashboardTab({
 
   const handleSetSemesterProgressMode = (mode: 'assignments' | 'recordings' | 'total' | 'all') => {
     setSemesterProgressMode(mode);
+    onUpdateSemesterProgressMode?.(mode);
     try {
       localStorage.setItem('noodle_semester_progress_mode', mode);
     } catch {
@@ -9553,17 +9435,21 @@ function RecordingsTab({
 // 4. GRADES TAB
 function GradesTab({
   assignments,
+  gradeSummaries,
   excludedCourseIds,
   settings,
   getCourseColor,
   getCourseDisplayName,
+  onSelectCourse,
   t,
   lang,
   tourStep,
 }: {
   assignments: Assignment[];
+  gradeSummaries?: Record<number, CourseGradeSummary>;
   excludedCourseIds?: Set<number>;
   settings?: ExtensionSettings | null;
+  onSelectCourse?: (courseId: number) => void;
   tourStep?: number;
 } & TabProps) {
   const { overallGpa, courseGroups, totalCalculatedItems } = useMemo(() => {
@@ -9575,6 +9461,8 @@ function GradesTab({
       excludedCourseIds,
     });
   }, [assignments, settings?.hiddenAssignments, settings?.completedAssignments, settings?.uncompletedAssignments, excludedCourseIds]);
+
+  const gradedCourseCount = Object.keys(courseGroups).length;
 
   return (
     <div className="tab-grades">
@@ -9599,10 +9487,22 @@ function GradesTab({
       </div>
 
       <div className="gpa-card-container">
-        <div className={`stat-card glass-panel border-left-secondary ${tourStep === 4 ? 'tour-highlight' : ''}`} style={{ maxWidth: '300px' }}>
+        <div className={`stat-card glass-panel border-left-secondary ${tourStep === 4 ? 'tour-highlight' : ''}`} style={{ maxWidth: '360px' }}>
           <span className="stat-title">{t('gpa_title')}</span>
           <span className="stat-val">{overallGpa}</span>
           <p className="subtitle">{t('unweighted_average')}</p>
+          <div className="gpa-metrics-row">
+            <span className="gpa-metric-pill">
+              {lang === 'en' && totalCalculatedItems === 1
+                ? '1 graded item'
+                : t('grades_count_pill').replace('{count}', String(totalCalculatedItems))}
+            </span>
+            <span className="gpa-metric-pill">
+              {lang === 'en' && gradedCourseCount === 1
+                ? '1 course'
+                : t('grades_courses_pill').replace('{count}', String(gradedCourseCount))}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -9613,36 +9513,72 @@ function GradesTab({
           {Object.entries(courseGroups).map(([courseIdStr, group]) => {
             const courseId = Number(courseIdStr);
             const color = getCourseColor(courseId);
+            const moodleSummary = gradeSummaries?.[courseId];
+            const cleanMoodleTotal = moodleSummary?.hasCourseTotal
+              ? decodeHTMLEntities(String(moodleSummary.courseTotalFormatted || ''))
+                  .replace(/<\/?[a-z][^>]*>/gi, '')
+                  .trim()
+              : '';
+            const showMoodleTotal =
+              Boolean(cleanMoodleTotal) && !/^[-–—]+$/.test(cleanMoodleTotal);
             return (
-              <div key={courseId} className="course-grades-group glass-panel" style={{ borderLeft: `4px solid ${color}` }}>
+              <div key={courseId} className="course-grades-group glass-panel" style={{ borderInlineStart: `4px solid ${color}` }}>
                 <div className="group-header">
-                  <h4 style={{ color }}>{getCourseDisplayName(courseId, group.courseName)}</h4>
+                  <div>
+                    <button
+                      type="button"
+                      className="grades-course-link"
+                      style={{ color }}
+                      onClick={() => onSelectCourse?.(courseId)}
+                    >
+                      {getCourseDisplayName(courseId, group.courseName)}
+                    </button>
+                    {showMoodleTotal && (
+                      <div className="moodle-total-ref">
+                        {t('grades_moodle_total')}: {cleanMoodleTotal}
+                      </div>
+                    )}
+                  </div>
                   <span className="course-avg-badge">{t('course_average_label')}: {group.average}</span>
                 </div>
 
                 <div className="grades-table">
-                  {group.list.map((a) => (
-                    <div key={a.id} className="grade-row" style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span className="grade-assign-name">
-                          {a.name}
-                          {a.isBonus && (
-                            <span className="badge" style={{ marginInlineStart: '0.4rem', background: 'rgba(234, 179, 8, 0.15)', color: '#eab308', borderColor: 'rgba(234, 179, 8, 0.3)', fontSize: '0.72rem', padding: '0.1rem 0.4rem' }}>
-                              {t('grades_bonus_label') || (lang === 'he' ? 'בונוס' : 'Bonus')}
-                            </span>
-                          )}
-                        </span>
-                        <span className="grade-value-span">
-                          {a.effectiveGrade} / {a.effectiveGradeMax}
-                        </span>
-                      </div>
-                      {a.feedback && (
-                        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', paddingInlineStart: '0.5rem', borderInlineStart: '2px solid #10b981' }}>
-                          {a.feedback}
+                  {group.list.map((a) => {
+                    const pct =
+                      a.effectiveGradeMax > 0 && a.effectiveGradeMax !== 100
+                        ? Math.round((a.effectiveGrade / a.effectiveGradeMax) * 100)
+                        : null;
+                    const cleanFeedback = a.feedback
+                      ? decodeHTMLEntities(decodeHTMLEntities(String(a.feedback)))
+                          .replace(/<(?:br\s*\/?|\/(?:p|div|li))>/gi, ' ')
+                          .replace(/<\/?[a-z][^>]*>/gi, ' ')
+                          .replace(/\s+/g, ' ')
+                          .trim()
+                      : '';
+                    return (
+                      <div key={a.id} className="grade-row" style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span className="grade-assign-name">
+                            {decodeHTMLEntities(a.name || '')}
+                            {a.isBonus && (
+                              <span className="badge" style={{ marginInlineStart: '0.4rem', background: 'rgba(234, 179, 8, 0.15)', color: '#eab308', borderColor: 'rgba(234, 179, 8, 0.3)', fontSize: '0.72rem', padding: '0.1rem 0.4rem' }}>
+                                {t('grades_bonus_label') || (lang === 'he' ? 'בונוס' : 'Bonus')}
+                              </span>
+                            )}
+                          </span>
+                          <span className="grade-value-span">
+                            {a.effectiveGrade} / {a.effectiveGradeMax}
+                            {pct !== null ? ` (${pct}%)` : ''}
+                          </span>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        {cleanFeedback && (
+                          <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', paddingInlineStart: '0.5rem', borderInlineStart: '2px solid #10b981' }}>
+                            {cleanFeedback}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -9709,7 +9645,7 @@ function SettingsTab({
   onToggleSyncWithoutDeadline?: (enabled: boolean) => void;
   onUpdateGoogleClientId?: (id: string) => void;
   onUpdateLanguage: (l: 'he' | 'en') => void;
-  onUpdateTheme: (theme: 'dark' | 'noodle' | 'coffee' | 'time') => void;
+  onUpdateTheme: (theme: 'dark' | 'noodle' | 'coffee' | 'light' | 'time' | 'system') => void;
   onUpdateTimeThemeHours?: (start: number, end: number) => void;
   onOpenManageCourses?: () => void;
   onUpdateThresholds: (green: number, yellow: number) => void;
@@ -9806,7 +9742,9 @@ function SettingsTab({
                   { id: 'noodle', label: t('theme_noodle_short'), bg: '#fdf6f0', accent: '#c27044', ink: '#3e2723' },
                   { id: 'coffee', label: t('theme_coffee_short'), bg: '#221914', accent: '#e09f5a', ink: '#fdf8f3' },
                   { id: 'dark', label: t('theme_dark_short'), bg: '#151828', accent: '#6366f1', ink: '#f8fafc' },
+                  { id: 'light', label: t('theme_light_short'), bg: '#f8fafc', accent: '#4f46e5', ink: '#0f172a' },
                   { id: 'time', label: t('theme_time_short'), bg: 'linear-gradient(135deg, #fdf6f0 50%, #221914 50%)', accent: '#f59e0b', ink: '#1e293b' },
+                  { id: 'system', label: t('theme_system_short'), bg: 'linear-gradient(135deg, #f8fafc 50%, #0f111a 50%)', accent: '#4f46e5', ink: '#cbd5e1' },
                 ] as const
               ).map((themeOpt) => {
                 const isSelected = currentThemeVal === themeOpt.id;

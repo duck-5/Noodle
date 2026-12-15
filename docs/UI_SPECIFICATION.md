@@ -76,8 +76,9 @@ Presented immediately after successful authentication or when manually triggered
   - Because it is docked in the bottom viewport corner with a compact width of 248px, it never overlaps the header, search bars, assignment filters, or dashboard cards.
   - Conforms natively to active theme styling:
     * **Noodle Theme**: Warm cream translucent glass (`rgba(253, 246, 240, 0.96)`), warm terracotta borders (`rgba(194, 112, 68, 0.22)`), and dark text.
-    * **Coffee Theme**: Deep espresso translucent glass (`rgba(29, 23, 19, 0.96)`), amber caramel borders (`rgba(217, 160, 102, 0.24)`), and caramel accents.
+    * **Coffee Theme**: Deep espresso translucent glass (`rgba(34, 25, 20, 0.94)` over `#15100c`), warm caramel crema primary (`#e09f5a`), emerald green secondary (`#22c55e`), and high-contrast `#1a120c` active button ink across both Extension and Mobile.
     * **Dark Theme**: Dark slate translucent glass (`rgba(24, 25, 36, 0.95)`), subtle white borders (`rgba(255, 255, 255, 0.1)`), and indigo accents.
+    * **Light & System Themes (`body.theme-light` / `Colors.light` & `system`)**: Clean crisp surface palette (`#f8fafc` canvas, `#ffffff` cards, `#0f172a` ink, `#4f46e5` primary, `#cbd5e1` borders) plus automatic OS `prefers-color-scheme` resolution (`system`) supported identically across Extension and Mobile.
   - The window presents discrete, step-by-step progress tracking:
     1. **User Information & Authentication** (`sync_task_init`)
     2. **Enrolled Courses & Academic Routing** (`sync_task_mapping`)

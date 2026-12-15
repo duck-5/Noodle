@@ -439,7 +439,9 @@ export async function performGoogleTasksSync(
       return nickname && nickname.trim() ? { ...a, courseName: nickname.trim() } : a;
     });
 
-    const listName = getPreference('google_tasks_list_name') || 'University';
+    const listName =
+      getPreference('google_tasks_list_name') ||
+      (getPreference('google_tasks_enabled') === 'true' ? 'University' : 'Noodle');
     const syncErrors: string[] = [];
     let listId = '';
     try {

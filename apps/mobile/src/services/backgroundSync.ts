@@ -5,13 +5,14 @@ import {
   SmartProgressCalculator,
   SyncProgressState,
   SyncResult,
+  SyncScope,
 } from '@tautracker/moodle-client';
 import {
-  applyLocalSettingsPatch,
   getLocalSettingsSnapshot,
   performSettingsSync,
 } from './settingsSyncService';
 import {
+  getAssignments,
   getCourseStaffMap,
   getPreference,
   getTrackedCourses,
@@ -32,6 +33,10 @@ import { MOCK_COURSE_ID } from './mockCourse';
 
 const BACKGROUND_SYNC_TASK = 'NOODLE_BACKGROUND_SYNC';
 const BG_SYNC_INTERVAL_PREF = 'bg_sync_registered_interval_sec';
+const DISCOVERED_PANOPTO_FOLDERS_PREF = 'discovered_panopto_folders_cache';
+const PANOPTO_DISCOVERED_MIGRATED_PREF = 'panopto_discovered_cache_migrated_v1';
+
+let activeForegroundSyncPromise: Promise<SyncResult> | null = null;
 
 function getBackgroundModules(): {
   BackgroundFetch: typeof import('expo-background-fetch') | null;
@@ -91,12 +96,96 @@ export function isTokenAuthError(err: unknown): boolean {
   );
 }
 
+export function getCachedDiscoveredPanoptoFolders(): Record<number, string> {
+  const raw = getPreference(DISCOVERED_PANOPTO_FOLDERS_PREF);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<number, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const cid = Number(k);
+      if (Number.isInteger(cid) && cid > 0 && typeof v === 'string' && v.trim().length > 0) {
+        out[cid] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function migrateLegacyDiscoveredPanoptoFolders(): boolean {
+  if (getPreference(PANOPTO_DISCOVERED_MIGRATED_PREF) === 'true') {
+    return false;
+  }
+
+  let migrated = false;
+  try {
+    const rawMap = getPreference('courses_panopto_map');
+    const rawTimestamps = getPreference('settings_timestamps');
+
+    let parsedMap: Record<string, unknown> | null = null;
+    if (rawMap) {
+      try {
+        const candidate = JSON.parse(rawMap);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedMap = candidate as Record<string, unknown>;
+        }
+      } catch {
+        parsedMap = null;
+      }
+    }
+
+    let timestamps: Record<string, unknown> | null = null;
+    if (rawTimestamps) {
+      try {
+        const candidate = JSON.parse(rawTimestamps);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          timestamps = candidate as Record<string, unknown>;
+        }
+      } catch {
+        timestamps = null;
+      }
+    }
+
+    const validEntries: Record<number, string> = {};
+    if (parsedMap) {
+      for (const [k, v] of Object.entries(parsedMap)) {
+        if (k.trim().length === 0) continue;
+        const cid = Number(k);
+        if (Number.isInteger(cid) && cid > 0 && typeof v === 'string' && v.trim().length > 0) {
+          validEntries[cid] = v.trim();
+        }
+      }
+    }
+
+    if (
+      Object.keys(validEntries).length > 0 &&
+      !(Number(timestamps?.coursesPanoptoMap) > 0)
+    ) {
+      const merged = {
+        ...getCachedDiscoveredPanoptoFolders(),
+        ...validEntries,
+      };
+      setPreference(DISCOVERED_PANOPTO_FOLDERS_PREF, JSON.stringify(merged));
+      setPreference('courses_panopto_map', '{}');
+      migrated = true;
+    }
+  } finally {
+    setPreference(PANOPTO_DISCOVERED_MIGRATED_PREF, 'true');
+  }
+
+  return migrated;
+}
+
 export function persistDiscoveredPanoptoFolders(
   discovered?: Record<number, string>
 ): Record<number, string> {
-  const currentMap = getLocalSettingsSnapshot().coursesPanoptoMap;
+  const manualOverrides = getLocalSettingsSnapshot().coursesPanoptoMap;
+  const cachedDiscovered = getCachedDiscoveredPanoptoFolders();
   if (!discovered || Object.keys(discovered).length === 0) {
-    return currentMap;
+    return { ...cachedDiscovered, ...manualOverrides };
   }
 
   const sanitizedDiscovered: Record<number, string> = {};
@@ -113,21 +202,30 @@ export function persistDiscoveredPanoptoFolders(
     }
   }
   if (Object.keys(sanitizedDiscovered).length === 0) {
-    return currentMap;
+    return { ...cachedDiscovered, ...manualOverrides };
   }
 
-  const mergedMap: Record<number, string> = {
+  // Persist auto-discovered folder UUIDs in a local-only cache separate from manual overrides
+  // so Tier 1B fallback remains active and cross-device settings sync is not polluted.
+  const nextDiscovered: Record<number, string> = {
+    ...cachedDiscovered,
     ...sanitizedDiscovered,
-    ...currentMap, // Preserve existing user manual overrides
   };
-  const hasNewMapping = Object.keys(sanitizedDiscovered).some((k) => {
+  let changed = false;
+  for (const [k, v] of Object.entries(sanitizedDiscovered)) {
     const cid = Number(k);
-    return !currentMap[cid];
-  });
-  if (hasNewMapping) {
-    applyLocalSettingsPatch({ coursesPanoptoMap: mergedMap }, false);
+    if (cachedDiscovered[cid] !== v) {
+      changed = true;
+      break;
+    }
   }
-  return mergedMap;
+  if (changed) {
+    setPreference(DISCOVERED_PANOPTO_FOLDERS_PREF, JSON.stringify(nextDiscovered));
+  }
+  return {
+    ...nextDiscovered,
+    ...manualOverrides, // Manual overrides always take precedence
+  };
 }
 
 function extractTokenValue(renewed: unknown): string | null {
@@ -143,7 +241,24 @@ function extractTokenValue(renewed: unknown): string | null {
 
 export async function triggerForegroundSync(
   onProgressState?: (state: SyncProgressState) => void,
-  onPartialResult?: (partial: Partial<SyncResult>) => void
+  onPartialResult?: (partial: Partial<SyncResult>) => void,
+  scope: SyncScope = 'all'
+): Promise<SyncResult> {
+  const run = runForegroundSyncInternal(onProgressState, onPartialResult, scope);
+  activeForegroundSyncPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (activeForegroundSyncPromise === run) {
+      activeForegroundSyncPromise = null;
+    }
+  }
+}
+
+async function runForegroundSyncInternal(
+  onProgressState?: (state: SyncProgressState) => void,
+  onPartialResult?: (partial: Partial<SyncResult>) => void,
+  scope: SyncScope = 'all'
 ): Promise<SyncResult> {
   let token = await getMoodleToken();
   if (!token) {
@@ -194,6 +309,7 @@ export async function triggerForegroundSync(
   let settings = getLocalSettingsSnapshot();
   const creds = await getStoredCredentials();
   const cachedCourseStaff = getCourseStaffMap();
+  const cachedAssignments = scope === 'assignments' ? getAssignments() : undefined;
 
   const handleRunSyncProgress = (msg: string, progress?: number | SyncProgressState) => {
     if (progress && typeof progress === 'object') {
@@ -222,9 +338,12 @@ export async function triggerForegroundSync(
   const executeRunSync = async (activeToken: string): Promise<SyncResult> => {
     const sesskey = await getStoredSesskey();
     const options: RunSyncOptions & { useNativeCookies?: boolean } = {
+      scope,
+      cachedAssignments,
       enablePanopto: settings.panoptoEnabled,
       panoptoSyncFromDate: settings.panoptoSyncFromDate,
       coursesPanoptoMap: settings.coursesPanoptoMap,
+      cachedDiscoveredPanoptoFolders: getCachedDiscoveredPanoptoFolders(),
       coursesPanoptoStaff: settings.coursesPanoptoStaff,
       cachedCourseStaff,
       enableScraping: false,
@@ -244,8 +363,9 @@ export async function triggerForegroundSync(
         saveSyncResultToDatabase(partial as SyncResult, {
           panoptoEnabled: settings.panoptoEnabled,
           activeCourseIds: trackedIds,
+          scope,
         });
-        if (partial.discoveredPanoptoFolders) {
+        if (scope !== 'assignments' && partial.discoveredPanoptoFolders) {
           persistDiscoveredPanoptoFolders(partial.discoveredPanoptoFolders);
         }
         onPartialResult?.(partial);
@@ -281,8 +401,12 @@ export async function triggerForegroundSync(
   saveSyncResultToDatabase(result, {
     panoptoEnabled: settings.panoptoEnabled,
     activeCourseIds: trackedIds,
+    syncedCourseIds: syncCourseIds,
+    scope,
   });
-  persistDiscoveredPanoptoFolders(result.discoveredPanoptoFolders);
+  if (scope !== 'assignments') {
+    persistDiscoveredPanoptoFolders(result.discoveredPanoptoFolders);
+  }
 
   progressCalc.complete('Sync completed.');
   emitMonotonic({
@@ -292,15 +416,17 @@ export async function triggerForegroundSync(
     message: 'Sync completed.',
   });
 
-  // Schedule notifications & push Google Tasks asynchronously so UI sync completes immediately
-  void scheduleDeadlineNotifications(result.assignments).catch((err) => {
-    console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
-  });
-
-  if (settings.googleTasksEnabled) {
-    void performGoogleTasksSync(result.assignments).catch((err) => {
-      console.warn('Non-fatal: Google Tasks sync failed:', err);
+  if (scope !== 'recordings') {
+    // Schedule notifications & push Google Tasks asynchronously so UI sync completes immediately
+    void scheduleDeadlineNotifications(result.assignments).catch((err) => {
+      console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
     });
+
+    if (settings.googleTasksEnabled) {
+      void performGoogleTasksSync(result.assignments).catch((err) => {
+        console.warn('Non-fatal: Google Tasks sync failed:', err);
+      });
+    }
   }
 
   return result;
@@ -325,6 +451,12 @@ if (
 
         const trackedIds = await getTrackedCourseIdsFromDb();
         if (trackedIds.length === 0) {
+          return BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1;
+        }
+
+        // Avoid interleaving SQLite writes if a foreground sync is already active
+        if (activeForegroundSyncPromise) {
+          await activeForegroundSyncPromise.catch(() => {});
           return BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1;
         }
 

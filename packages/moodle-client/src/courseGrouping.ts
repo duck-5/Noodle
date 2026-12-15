@@ -391,7 +391,18 @@ export function aggregateUnifiedCourseItems(
       .map((cid) => syncResult.gradeSummaries![cid])
       .filter((g): g is CourseGradeSummary => Boolean(g));
     if (memberSummaries.length > 0) {
-      const primary = memberSummaries.find((g) => g.hasCourseTotal) || memberSummaries[0];
+      const hasMeaningfulTotal = (g: CourseGradeSummary): boolean => {
+        if (!g.hasCourseTotal) return false;
+        if (g.courseTotalRaw !== null && g.courseTotalRaw !== undefined) return true;
+        const cleaned = String(g.courseTotalFormatted || '')
+          .replace(/<\/?[a-z][^>]*>/gi, '')
+          .trim();
+        return Boolean(cleaned) && !/^[-–—]+$/.test(cleaned);
+      };
+      const primary =
+        memberSummaries.find((g) => hasMeaningfulTotal(g)) ||
+        memberSummaries.find((g) => g.hasCourseTotal) ||
+        memberSummaries[0];
       const mergedItems = memberSummaries.flatMap((g) => g.items);
       gradeSummary = {
         ...primary,

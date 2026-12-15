@@ -87,19 +87,21 @@ describe('Mobile Foundation Slice (F1)', () => {
       expect(Colors.noodle.background).toBe('#faf5eb');
       expect(Colors.dark.text).toBe('#f8fafc');
       expect(Colors.coffee).toEqual({
-        text: '#fbf6f0',
-        background: '#14100d',
-        backgroundElement: '#1e1814',
-        backgroundSelected: '#2c231e',
-        textSecondary: '#d0c3b6',
-        primary: '#d4a373',
-        onPrimary: '#14100d',
-        secondary: '#10b981',
-        warning: '#f59e0b',
-        onWarning: '#1c1208',
-        danger: '#ef4444',
-        border: 'rgba(212, 163, 115, 0.18)',
-        placeholder: '#9a8a7c',
+        text: '#fdf8f3',
+        background: '#15100c',
+        backgroundElement: '#221914',
+        backgroundSelected: '#2e231c',
+        textSecondary: '#d7c5b4',
+        primary: '#e09f5a',
+        onPrimary: '#1a120c',
+        secondary: '#22c55e',
+        onSecondary: '#0b2615',
+        warning: '#fbbf24',
+        onWarning: '#1a120c',
+        danger: '#f87171',
+        onDanger: '#1f0b0b',
+        border: 'rgba(224, 159, 90, 0.24)',
+        placeholder: '#9e8a78',
       });
       expect(COURSE_COLOR_PALETTE).toHaveLength(14);
       COURSE_COLOR_PALETTE.forEach((hex) => {

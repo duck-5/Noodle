@@ -1,19 +1,21 @@
 import { Platform } from 'react-native';
 import type * as SQLiteTypes from 'expo-sqlite';
-import type {
-  Assignment,
-  CourseAnnouncement,
-  CourseFile,
-  CourseFolder,
-  CourseGradeSummary,
-  CourseLink,
-  CourseSection,
-  CourseStaffMember,
-  MoodleCourse,
-  PanoptoRecording,
-  SyncError,
-  SyncResult,
-  ZoomMeeting,
+import {
+  filterPanoptoRecordingsByStartDate,
+  type Assignment,
+  type CourseAnnouncement,
+  type CourseFile,
+  type CourseFolder,
+  type CourseGradeSummary,
+  type CourseLink,
+  type CourseSection,
+  type CourseStaffMember,
+  type MoodleCourse,
+  type PanoptoRecording,
+  type SyncError,
+  type SyncResult,
+  type SyncScope,
+  type ZoomMeeting,
 } from '@tautracker/moodle-client';
 
 export interface TrackedCourseRow {
@@ -1060,6 +1062,8 @@ export function saveTrackedCourses(
 export interface SaveSyncOptions {
   panoptoEnabled?: boolean;
   activeCourseIds?: number[];
+  syncedCourseIds?: number[];
+  scope?: SyncScope;
 }
 
 function dedupeMeetings(meetings: ZoomMeeting[]): ZoomMeeting[] {
@@ -1082,6 +1086,10 @@ export function saveSyncResultToDatabase(
   try {
     const nowStr = result.syncedAt || new Date().toISOString();
     const isFinalSync = Boolean(result.syncedAt);
+    const scope: SyncScope = options?.scope || 'all';
+    const touchAssignments = scope === 'all' || scope === 'assignments';
+    const touchRecordings = scope === 'all' || scope === 'recordings';
+    const touchFullCatalog = scope === 'all';
 
     const isPanoptoEnabled =
       options?.panoptoEnabled !== undefined
@@ -1096,6 +1104,12 @@ export function saveSyncResultToDatabase(
       /processing assignments|processing quizzes|mod_assign_get_assignments|mod_quiz_get_quizzes/i.test(
         `${e?.context || ''} ${e?.message || ''}`
       )
+    );
+    const hasMeetingError = errorsList.some((e) =>
+      /zoom|meeting/i.test(String(e?.context || ''))
+    );
+    const hasAnnouncementError = errorsList.some((e) =>
+      /announcement|forum/i.test(String(e?.context || ''))
     );
 
     const failedContentCourseIds = new Set<number>();
@@ -1153,6 +1167,13 @@ export function saveSyncResultToDatabase(
       }
     }
 
+    const scopedEmptyPruneCourseIds = new Set<number>(syncedCourseIds);
+    if (isFinalSync && Array.isArray(options?.syncedCourseIds)) {
+      for (const cid of options.syncedCourseIds) {
+        if (Number.isFinite(cid) && cid > 0) scopedEmptyPruneCourseIds.add(cid);
+      }
+    }
+
     // Meetings to write (deduped) and the course IDs whose meetings should be replaced even on partial save
     const uniqueMeetings = Array.isArray(result.meetings) ? dedupeMeetings(result.meetings) : [];
     const meetingCourseIds = new Set<number>();
@@ -1193,64 +1214,94 @@ export function saveSyncResultToDatabase(
       if (isFinalSync) {
         for (const cid of syncedCourseIds) {
           const contentFailed = failedContentCourseIds.has(cid);
-          if (Array.isArray(result.courses)) {
+          if (touchFullCatalog && Array.isArray(result.courses)) {
             memTables.courses = memTables.courses.filter((c) => c.id !== cid);
           }
+          if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
+            memTables.files = memTables.files.filter((f) => f.course_moodle_id !== cid);
+          }
+          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && !hasMeetingError) {
+            memTables.meetings = memTables.meetings.filter((m) => m.course_moodle_id !== cid);
+          }
+          if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
+            memTables.course_sections = memTables.course_sections.filter((s) => s.course_moodle_id !== cid);
+          }
+          if (touchFullCatalog && Array.isArray(result.folders) && !contentFailed) {
+            memTables.course_folders = memTables.course_folders.filter((f) => f.course_moodle_id !== cid);
+          }
+          if (touchFullCatalog && Array.isArray(result.links) && !contentFailed) {
+            memTables.course_links = memTables.course_links.filter((l) => l.course_moodle_id !== cid);
+          }
           if (
+            touchFullCatalog &&
+            Array.isArray(result.announcements) &&
+            !contentFailed &&
+            !hasAnnouncementError
+          ) {
+            memTables.course_announcements = memTables.course_announcements.filter((a) => a.course_id !== cid);
+          }
+          if (
+            (touchFullCatalog || touchRecordings) &&
+            result.courseStaff &&
+            Object.prototype.hasOwnProperty.call(result.courseStaff, cid)
+          ) {
+            memTables.course_staff = memTables.course_staff.filter((s) => s.course_id !== cid);
+          }
+          if (
+            touchAssignments &&
+            result.gradeSummaries &&
+            Object.prototype.hasOwnProperty.call(result.gradeSummaries, cid)
+          ) {
+            memTables.grade_summaries = memTables.grade_summaries.filter((g) => g.course_id !== cid);
+          }
+        }
+
+        for (const cid of scopedEmptyPruneCourseIds) {
+          if (
+            touchAssignments &&
             Array.isArray(result.assignments) &&
             (!hasAssignmentFetchError || result.assignments.some((a) => a.courseId === cid))
           ) {
             memTables.assignments = memTables.assignments.filter((a) => a.course_moodle_id !== cid);
           }
-          if (Array.isArray(result.files) && !contentFailed) {
-            memTables.files = memTables.files.filter((f) => f.course_moodle_id !== cid);
-          }
-          if (Array.isArray(result.meetings)) {
-            memTables.meetings = memTables.meetings.filter((m) => m.course_moodle_id !== cid);
-          }
-          if (Array.isArray(result.sections) && !contentFailed) {
-            memTables.course_sections = memTables.course_sections.filter((s) => s.course_moodle_id !== cid);
-          }
-          if (Array.isArray(result.folders) && !contentFailed) {
-            memTables.course_folders = memTables.course_folders.filter((f) => f.course_moodle_id !== cid);
-          }
-          if (Array.isArray(result.links) && !contentFailed) {
-            memTables.course_links = memTables.course_links.filter((l) => l.course_moodle_id !== cid);
-          }
-          if (Array.isArray(result.announcements)) {
-            memTables.course_announcements = memTables.course_announcements.filter((a) => a.course_id !== cid);
-          }
-          if (Array.isArray(result.recordings) && isPanoptoEnabled && !hasPanoptoError) {
+          if (
+            touchRecordings &&
+            Array.isArray(result.recordings) &&
+            (scope === 'recordings' || isPanoptoEnabled) &&
+            !hasPanoptoError
+          ) {
             memTables.recordings = memTables.recordings.filter((r) => r.course_id !== cid);
-          }
-          if (result.courseStaff) {
-            memTables.course_staff = memTables.course_staff.filter((s) => s.course_id !== cid);
-          }
-          if (result.gradeSummaries) {
-            memTables.grade_summaries = memTables.grade_summaries.filter((g) => g.course_id !== cid);
           }
         }
 
         // Prune rows belonging to untracked courses
         if (activeKeepIds.size > 0) {
-          memTables.courses = memTables.courses.filter((c) => activeKeepIds.has(c.id));
-          memTables.assignments = memTables.assignments.filter((a) => activeKeepIds.has(a.course_moodle_id));
-          memTables.files = memTables.files.filter((f) => activeKeepIds.has(f.course_moodle_id));
-          memTables.meetings = memTables.meetings.filter((m) => activeKeepIds.has(m.course_moodle_id));
-          memTables.course_sections = memTables.course_sections.filter((s) => activeKeepIds.has(s.course_moodle_id));
-          memTables.course_folders = memTables.course_folders.filter((f) => activeKeepIds.has(f.course_moodle_id));
-          memTables.course_links = memTables.course_links.filter((l) => activeKeepIds.has(l.course_moodle_id));
-          memTables.course_announcements = memTables.course_announcements.filter((a) => activeKeepIds.has(a.course_id));
-          memTables.recordings = memTables.recordings.filter((r) => activeKeepIds.has(r.course_id));
-          memTables.course_staff = memTables.course_staff.filter((s) => activeKeepIds.has(s.course_id));
-          memTables.grade_summaries = memTables.grade_summaries.filter((g) => activeKeepIds.has(g.course_id));
+          if (touchFullCatalog) {
+            memTables.courses = memTables.courses.filter((c) => activeKeepIds.has(c.id));
+            memTables.files = memTables.files.filter((f) => activeKeepIds.has(f.course_moodle_id));
+            memTables.meetings = memTables.meetings.filter((m) => activeKeepIds.has(m.course_moodle_id));
+            memTables.course_sections = memTables.course_sections.filter((s) => activeKeepIds.has(s.course_moodle_id));
+            memTables.course_folders = memTables.course_folders.filter((f) => activeKeepIds.has(f.course_moodle_id));
+            memTables.course_links = memTables.course_links.filter((l) => activeKeepIds.has(l.course_moodle_id));
+            memTables.course_announcements = memTables.course_announcements.filter((a) => activeKeepIds.has(a.course_id));
+          }
+          if (touchAssignments) {
+            memTables.assignments = memTables.assignments.filter((a) => activeKeepIds.has(a.course_moodle_id));
+            memTables.grade_summaries = memTables.grade_summaries.filter((g) => activeKeepIds.has(g.course_id));
+          }
+          if (touchRecordings) {
+            memTables.recordings = memTables.recordings.filter((r) => activeKeepIds.has(r.course_id));
+          }
+          if (touchFullCatalog || touchRecordings) {
+            memTables.course_staff = memTables.course_staff.filter((s) => activeKeepIds.has(s.course_id));
+          }
         }
-      } else if (meetingCourseIds.size > 0) {
+      } else if (touchFullCatalog && meetingCourseIds.size > 0) {
         // Partial save: still replace meetings per course so Zoom meetings never duplicate
         memTables.meetings = memTables.meetings.filter((m) => !meetingCourseIds.has(m.course_moodle_id));
       }
 
-      for (const c of result.courses || []) {
+      for (const c of (touchFullCatalog ? result.courses : undefined) || []) {
         const row = {
           id: c.id,
           course_id: c.courseId,
@@ -1273,7 +1324,7 @@ export function saveSyncResultToDatabase(
         else memTables.courses.push(row);
       }
 
-      for (const a of result.assignments || []) {
+      for (const a of (touchAssignments ? result.assignments : undefined) || []) {
         const uid = a.uid || `${a.activityType || 'assign'}:${a.id}`;
         const row = {
           id: nextMemId(),
@@ -1314,7 +1365,7 @@ export function saveSyncResultToDatabase(
         else memTables.assignments.push(row);
       }
 
-      for (const f of result.files || []) {
+      for (const f of (touchFullCatalog ? result.files : undefined) || []) {
         const row = {
           id: nextMemId(),
           module_id: f.id ?? null,
@@ -1342,7 +1393,7 @@ export function saveSyncResultToDatabase(
         else memTables.files.push(row);
       }
 
-      for (const m of uniqueMeetings) {
+      for (const m of touchFullCatalog ? uniqueMeetings : []) {
         memTables.meetings.push({
           id: nextMemId(),
           course_moodle_id: m.courseId,
@@ -1358,7 +1409,7 @@ export function saveSyncResultToDatabase(
         });
       }
 
-      for (const s of result.sections || []) {
+      for (const s of (touchFullCatalog ? result.sections : undefined) || []) {
         const row = {
           id: s.id,
           course_moodle_id: s.courseId,
@@ -1377,7 +1428,7 @@ export function saveSyncResultToDatabase(
         else memTables.course_sections.push(row);
       }
 
-      for (const fld of result.folders || []) {
+      for (const fld of (touchFullCatalog ? result.folders : undefined) || []) {
         const row = {
           id: fld.id,
           instance_id: fld.instanceId || null,
@@ -1397,7 +1448,7 @@ export function saveSyncResultToDatabase(
         else memTables.course_folders.push(row);
       }
 
-      for (const lnk of result.links || []) {
+      for (const lnk of (touchFullCatalog ? result.links : undefined) || []) {
         const row = {
           id: lnk.id,
           course_moodle_id: lnk.courseId,
@@ -1415,7 +1466,7 @@ export function saveSyncResultToDatabase(
         else memTables.course_links.push(row);
       }
 
-      for (const ann of result.announcements || []) {
+      for (const ann of (touchFullCatalog ? result.announcements : undefined) || []) {
         const row = {
           id: ann.id,
           course_id: ann.courseId,
@@ -1427,7 +1478,7 @@ export function saveSyncResultToDatabase(
         else memTables.course_announcements.push(row);
       }
 
-      for (const rec of result.recordings || []) {
+      for (const rec of (touchRecordings ? result.recordings : undefined) || []) {
         const row = {
           id: rec.id,
           title: rec.title,
@@ -1450,7 +1501,7 @@ export function saveSyncResultToDatabase(
         else memTables.recordings.push(row);
       }
 
-      if (result.courseStaff) {
+      if ((touchFullCatalog || touchRecordings) && result.courseStaff) {
         for (const [cidKey, members] of Object.entries(result.courseStaff)) {
           const courseId = Number(cidKey);
           const row = { course_id: courseId, members_json: JSON.stringify(members || []) };
@@ -1460,7 +1511,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (result.gradeSummaries) {
+      if (touchAssignments && result.gradeSummaries) {
         for (const [cidKey, summary] of Object.entries(result.gradeSummaries)) {
           const courseId = Number(cidKey);
           const row = {
@@ -1491,41 +1542,63 @@ export function saveSyncResultToDatabase(
       if (isFinalSync) {
         for (const cid of syncedCourseIds) {
           const contentFailed = failedContentCourseIds.has(cid);
-          if (Array.isArray(result.courses)) {
+          if (touchFullCatalog && Array.isArray(result.courses)) {
             db.runSync('DELETE FROM courses WHERE id = ?', [cid]);
           }
+          if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
+            db.runSync('DELETE FROM files WHERE course_moodle_id = ?', [cid]);
+          }
+          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && !hasMeetingError) {
+            db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
+          }
+          if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
+            db.runSync('DELETE FROM course_sections WHERE course_moodle_id = ?', [cid]);
+          }
+          if (touchFullCatalog && Array.isArray(result.folders) && !contentFailed) {
+            db.runSync('DELETE FROM course_folders WHERE course_moodle_id = ?', [cid]);
+          }
+          if (touchFullCatalog && Array.isArray(result.links) && !contentFailed) {
+            db.runSync('DELETE FROM course_links WHERE course_moodle_id = ?', [cid]);
+          }
           if (
+            touchFullCatalog &&
+            Array.isArray(result.announcements) &&
+            !contentFailed &&
+            !hasAnnouncementError
+          ) {
+            db.runSync('DELETE FROM course_announcements WHERE course_id = ?', [cid]);
+          }
+          if (
+            (touchFullCatalog || touchRecordings) &&
+            result.courseStaff &&
+            Object.prototype.hasOwnProperty.call(result.courseStaff, cid)
+          ) {
+            db.runSync('DELETE FROM course_staff WHERE course_id = ?', [cid]);
+          }
+          if (
+            touchAssignments &&
+            result.gradeSummaries &&
+            Object.prototype.hasOwnProperty.call(result.gradeSummaries, cid)
+          ) {
+            db.runSync('DELETE FROM grade_summaries WHERE course_id = ?', [cid]);
+          }
+        }
+
+        for (const cid of scopedEmptyPruneCourseIds) {
+          if (
+            touchAssignments &&
             Array.isArray(result.assignments) &&
             (!hasAssignmentFetchError || result.assignments.some((a) => a.courseId === cid))
           ) {
             db.runSync('DELETE FROM assignments WHERE course_moodle_id = ?', [cid]);
           }
-          if (Array.isArray(result.files) && !contentFailed) {
-            db.runSync('DELETE FROM files WHERE course_moodle_id = ?', [cid]);
-          }
-          if (Array.isArray(result.meetings)) {
-            db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
-          }
-          if (Array.isArray(result.sections) && !contentFailed) {
-            db.runSync('DELETE FROM course_sections WHERE course_moodle_id = ?', [cid]);
-          }
-          if (Array.isArray(result.folders) && !contentFailed) {
-            db.runSync('DELETE FROM course_folders WHERE course_moodle_id = ?', [cid]);
-          }
-          if (Array.isArray(result.links) && !contentFailed) {
-            db.runSync('DELETE FROM course_links WHERE course_moodle_id = ?', [cid]);
-          }
-          if (Array.isArray(result.announcements)) {
-            db.runSync('DELETE FROM course_announcements WHERE course_id = ?', [cid]);
-          }
-          if (Array.isArray(result.recordings) && isPanoptoEnabled && !hasPanoptoError) {
+          if (
+            touchRecordings &&
+            Array.isArray(result.recordings) &&
+            (scope === 'recordings' || isPanoptoEnabled) &&
+            !hasPanoptoError
+          ) {
             db.runSync('DELETE FROM recordings WHERE course_id = ?', [cid]);
-          }
-          if (result.courseStaff) {
-            db.runSync('DELETE FROM course_staff WHERE course_id = ?', [cid]);
-          }
-          if (result.gradeSummaries) {
-            db.runSync('DELETE FROM grade_summaries WHERE course_id = ?', [cid]);
           }
         }
 
@@ -1533,26 +1606,34 @@ export function saveSyncResultToDatabase(
         if (activeKeepIds.size > 0) {
           const keepArr = Array.from(activeKeepIds);
           const placeholders = keepArr.map(() => '?').join(', ');
-          db.runSync(`DELETE FROM courses WHERE id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM assignments WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM files WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM meetings WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM course_sections WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM course_folders WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM course_links WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM course_announcements WHERE course_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM recordings WHERE course_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM course_staff WHERE course_id NOT IN (${placeholders})`, keepArr);
-          db.runSync(`DELETE FROM grade_summaries WHERE course_id NOT IN (${placeholders})`, keepArr);
+          if (touchFullCatalog) {
+            db.runSync(`DELETE FROM courses WHERE id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM files WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM meetings WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM course_sections WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM course_folders WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM course_links WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM course_announcements WHERE course_id NOT IN (${placeholders})`, keepArr);
+          }
+          if (touchAssignments) {
+            db.runSync(`DELETE FROM assignments WHERE course_moodle_id NOT IN (${placeholders})`, keepArr);
+            db.runSync(`DELETE FROM grade_summaries WHERE course_id NOT IN (${placeholders})`, keepArr);
+          }
+          if (touchRecordings) {
+            db.runSync(`DELETE FROM recordings WHERE course_id NOT IN (${placeholders})`, keepArr);
+          }
+          if (touchFullCatalog || touchRecordings) {
+            db.runSync(`DELETE FROM course_staff WHERE course_id NOT IN (${placeholders})`, keepArr);
+          }
         }
-      } else if (meetingCourseIds.size > 0) {
+      } else if (touchFullCatalog && meetingCourseIds.size > 0) {
         // Partial save: replace meetings per course so Zoom meetings never duplicate
         for (const cid of meetingCourseIds) {
           db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
         }
       }
 
-      for (const c of result.courses || []) {
+      for (const c of (touchFullCatalog ? result.courses : undefined) || []) {
         db.runSync(
           `INSERT OR REPLACE INTO courses
           (id, course_id, shortname, fullname, idnumber, semester, year, visible, startdate, enddate, summary, courseimage, base_url, format, coursecategory)
@@ -1577,7 +1658,7 @@ export function saveSyncResultToDatabase(
         );
       }
 
-      for (const a of result.assignments || []) {
+      for (const a of (touchAssignments ? result.assignments : undefined) || []) {
         const uid = a.uid || `${a.activityType || 'assign'}:${a.id}`;
         db.runSync(
           `INSERT OR REPLACE INTO assignments
@@ -1619,7 +1700,7 @@ export function saveSyncResultToDatabase(
         );
       }
 
-      for (const f of result.files || []) {
+      for (const f of (touchFullCatalog ? result.files : undefined) || []) {
         db.runSync(
           `INSERT OR REPLACE INTO files
           (module_id, course_moodle_id, source_course_id, course_name, section_id, section_number, section_name, folder_id, folder_name, relative_path, module_name, file_name, file_url, download_url, file_size, mime_type, time_modified, is_new, last_synced)
@@ -1648,7 +1729,7 @@ export function saveSyncResultToDatabase(
         );
       }
 
-      for (const m of uniqueMeetings) {
+      for (const m of touchFullCatalog ? uniqueMeetings : []) {
         db.runSync(
           `INSERT OR REPLACE INTO meetings
           (course_moodle_id, course_name, title, meeting_url, section_id, section_name, last_synced, start_time, meeting_number, password)
@@ -1668,7 +1749,7 @@ export function saveSyncResultToDatabase(
         );
       }
 
-      if (Array.isArray(result.sections)) {
+      if (touchFullCatalog && Array.isArray(result.sections)) {
         for (const s of result.sections) {
           db.runSync(
             `INSERT OR REPLACE INTO course_sections
@@ -1691,7 +1772,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (Array.isArray(result.folders)) {
+      if (touchFullCatalog && Array.isArray(result.folders)) {
         for (const fld of result.folders) {
           db.runSync(
             `INSERT OR REPLACE INTO course_folders
@@ -1715,7 +1796,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (Array.isArray(result.links)) {
+      if (touchFullCatalog && Array.isArray(result.links)) {
         for (const lnk of result.links) {
           db.runSync(
             `INSERT OR REPLACE INTO course_links
@@ -1737,7 +1818,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (Array.isArray(result.announcements)) {
+      if (touchFullCatalog && Array.isArray(result.announcements)) {
         for (const ann of result.announcements) {
           db.runSync(
             `INSERT OR REPLACE INTO course_announcements
@@ -1748,7 +1829,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (Array.isArray(result.recordings)) {
+      if (touchRecordings && Array.isArray(result.recordings)) {
         for (const rec of result.recordings) {
           db.runSync(
             `INSERT OR REPLACE INTO recordings
@@ -1775,7 +1856,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (result.courseStaff) {
+      if ((touchFullCatalog || touchRecordings) && result.courseStaff) {
         for (const [cidKey, members] of Object.entries(result.courseStaff)) {
           db.runSync(
             'INSERT OR REPLACE INTO course_staff (course_id, members_json) VALUES (?, ?)',
@@ -1784,7 +1865,7 @@ export function saveSyncResultToDatabase(
         }
       }
 
-      if (result.gradeSummaries) {
+      if (touchAssignments && result.gradeSummaries) {
         for (const [cidKey, summary] of Object.entries(result.gradeSummaries)) {
           db.runSync(
             `INSERT OR REPLACE INTO grade_summaries
@@ -2246,6 +2327,36 @@ function getSyncedCourses(): MoodleCourse[] {
   } catch (e) {
     console.error('getSyncedCourses error:', e);
     return [];
+  }
+}
+
+export function pruneRecordingsByStartDate(startDateYmd: string | null | undefined): number {
+  const trimmed = (startDateYmd || '').trim();
+  if (!trimmed) return 0;
+  try {
+    const existing = getRecordings();
+    if (existing.length === 0) return 0;
+    const kept = filterPanoptoRecordingsByStartDate(existing, trimmed);
+    if (kept.length >= existing.length) return 0;
+    const keptIds = new Set(kept.map((r) => r.id));
+    const removedIds = existing.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
+    if (removedIds.length === 0) return 0;
+
+    if (isMemoryFallbackActive()) {
+      memTables.recordings = memTables.recordings.filter((r) => keptIds.has(r.id));
+      return removedIds.length;
+    }
+
+    const db = getDb();
+    runInTransaction(() => {
+      for (const id of removedIds) {
+        db.runSync('DELETE FROM recordings WHERE id = ?', [id]);
+      }
+    });
+    return removedIds.length;
+  } catch (e) {
+    console.error('pruneRecordingsByStartDate error:', e);
+    return 0;
   }
 }
 

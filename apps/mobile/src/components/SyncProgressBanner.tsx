@@ -222,7 +222,7 @@ export function SyncProgressBanner() {
     effectiveThemeName === 'noodle'
       ? 'rgba(253, 246, 240, 0.97)'
       : effectiveThemeName === 'coffee'
-        ? 'rgba(29, 23, 19, 0.97)'
+        ? 'rgba(34, 25, 20, 0.97)'
         : effectiveThemeName === 'dark'
           ? 'rgba(24, 25, 36, 0.96)'
           : 'rgba(255, 255, 255, 0.97)';
@@ -231,7 +231,7 @@ export function SyncProgressBanner() {
     : effectiveThemeName === 'noodle'
       ? 'rgba(194, 112, 68, 0.28)'
       : effectiveThemeName === 'coffee'
-        ? 'rgba(217, 160, 102, 0.28)'
+        ? 'rgba(224, 159, 90, 0.28)'
         : effectiveThemeName === 'dark'
           ? 'rgba(255, 255, 255, 0.14)'
           : theme.border;

@@ -20,6 +20,7 @@ import {
   doesRecordingMatchStaffEntries,
   expandTrackedCourseIds,
   filterPanoptoRecordingsByStartDate,
+  formatRecordingDuration,
   formatSafeCourseDisplayName,
   isActivityCompleted,
   isActivityHidden,
@@ -27,6 +28,7 @@ import {
   reclassifyPanoptoRecordings,
 } from '@tautracker/moodle-client';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
+import { MultiHostPickerStrip } from '@/components/MultiHostPickerStrip';
 import { RtlHorizontalScrollView } from '@/components/RtlHorizontalScrollView';
 import {
   ScheduleCalendarView,
@@ -66,20 +68,6 @@ function withHexAlpha(color: string, alphaHex: string, fallback: string): string
     return `${color}${alphaHex}`;
   }
   return fallback;
-}
-
-function formatDuration(seconds: number | undefined, lang: 'he' | 'en'): string {
-  if (!seconds || seconds <= 0) return '';
-  const totalMin = Math.round(seconds / 60);
-  if (totalMin < 60) {
-    return lang === 'he' ? `${totalMin} דק'` : `${totalMin}m`;
-  }
-  const h = Math.floor(totalMin / 60);
-  const m = totalMin % 60;
-  if (lang === 'he') {
-    return m > 0 ? `${h}ש' ${m}דק'` : `${h}ש'`;
-  }
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
 export default function RecordingsScreen() {
@@ -457,7 +445,7 @@ export default function RecordingsScreen() {
     setIsEnablingPanopto(true);
     try {
       await updateSetting('panoptoEnabled', true);
-      await triggerSync({ manual: true });
+      await triggerSync({ manual: true, scope: 'recordings' });
     } finally {
       setIsEnablingPanopto(false);
     }
@@ -506,7 +494,7 @@ export default function RecordingsScreen() {
       Boolean(rec.host) &&
       doesRecordingMatchStaffEntries({ host: rec.host }, staffEntries);
 
-    const durationLabel = formatDuration(rec.durationSeconds, language);
+    const durationLabel = formatRecordingDuration(rec.durationSeconds) || '';
     const typeColor = isRecitation ? '#8b5cf6' : '#3b82f6';
 
     return (
@@ -725,36 +713,29 @@ export default function RecordingsScreen() {
 
         {/* Action Footer */}
         <View style={[styles.actionsRow, { flexDirection: rowDir }]}>
-          {rec.host ? (
+          {rec.host && !isHostTracked ? (
             <Pressable
               onPress={() =>
                 void toggleTrackedHost(rec.courseId, rec.host!, rec.type)
               }
+              accessibilityLabel={t('track_this_host_tooltip')}
               style={[
                 styles.actionBtn,
                 {
-                  backgroundColor: isHostTracked
-                    ? withHexAlpha(theme.primary, '18', theme.backgroundSelected)
-                    : theme.background,
-                  borderColor: isHostTracked ? theme.primary : theme.border,
+                  backgroundColor: theme.background,
+                  borderColor: theme.border,
                   flexDirection: rowDir,
                 },
               ]}
             >
-              {isHostTracked ? (
-                <EyeIcon size={13} color={theme.primary} />
-              ) : (
-                <EyeOffIcon size={13} color={theme.textSecondary} />
-              )}
+              <EyeOffIcon size={13} color={theme.textSecondary} />
               <Text
                 style={[
                   styles.actionBtnText,
-                  {
-                    color: isHostTracked ? theme.primary : theme.textSecondary,
-                  },
+                  { color: theme.textSecondary },
                 ]}
               >
-                {isHostTracked ? t('tracking_host') : t('track_this_host')}
+                {t('unfollowed_host_badge')}
               </Text>
             </Pressable>
           ) : null}
@@ -918,6 +899,18 @@ export default function RecordingsScreen() {
 
   const feedContent = (
     <View style={styles.feedCol}>
+      <MultiHostPickerStrip
+        recordings={
+          selectedCourseId === 'all'
+            ? sortedRecordings
+            : sortedRecordings.filter((r) => r.courseId === selectedCourseId)
+        }
+        coursesPanoptoStaff={coursesPanoptoStaff}
+        trackedPanoptoHosts={trackedPanoptoHosts}
+        getCourseDisplayName={resolveCourseName}
+        getCourseColor={resolveCourseColor}
+        onToggleHost={toggleTrackedHost}
+      />
       {filteredRecordings.length === 0 ? (
         <View
           style={[
@@ -1059,7 +1052,7 @@ export default function RecordingsScreen() {
         refreshControl={
           <RefreshControl
             refreshing={isSyncing}
-            onRefresh={() => void triggerSync({ manual: true })}
+            onRefresh={() => void triggerSync({ manual: true, scope: 'recordings' })}
             tintColor={theme.primary}
             colors={[theme.primary]}
           />
@@ -1108,11 +1101,12 @@ export default function RecordingsScreen() {
               </Pressable>
 
               <Pressable
+                testID="recordings-scoped-refresh-btn"
                 onPress={() =>
-                  isSyncing ? openSyncWindow() : void triggerSync({ manual: true })
+                  isSyncing ? openSyncWindow() : void triggerSync({ manual: true, scope: 'recordings' })
                 }
                 accessibilityRole="button"
-                accessibilityLabel={t('sync_now')}
+                accessibilityLabel={t('scoped_sync_recordings')}
                 style={({ pressed }) => [
                   styles.headerIconBtn,
                   {

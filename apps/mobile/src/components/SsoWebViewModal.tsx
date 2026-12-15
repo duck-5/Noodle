@@ -496,8 +496,8 @@ export function SsoWebViewModal({
                 }}
                 style={[styles.doneBtn, { backgroundColor: theme.secondary, flexDirection: rowDir }]}
               >
-                <CheckIcon size={14} color="#ffffff" />
-                <Text style={styles.doneBtnText}>
+                <CheckIcon size={14} color={theme.onSecondary} />
+                <Text style={[styles.doneBtnText, { color: theme.onSecondary }]}>
                   {language === 'he' ? 'סיום' : 'Done'}
                 </Text>
               </TouchableOpacity>
@@ -552,8 +552,8 @@ export function SsoWebViewModal({
               onPress={handleRetry}
               style={[styles.retryBtn, { backgroundColor: theme.danger, flexDirection: rowDir }]}
             >
-              <RefreshIcon size={13} color="#ffffff" />
-              <Text style={styles.retryBtnText}>
+              <RefreshIcon size={13} color={theme.onDanger} />
+              <Text style={[styles.retryBtnText, { color: theme.onDanger }]}>
                 {language === 'he' ? 'נסה שוב' : 'Retry'}
               </Text>
             </TouchableOpacity>

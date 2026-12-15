@@ -126,6 +126,11 @@ export default function Popup() {
       const interval = setInterval(applyTheme, 30000);
       return () => clearInterval(interval);
     }
+    if (settings?.theme === 'system' && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener?.('change', applyTheme);
+      return () => mq.removeEventListener?.('change', applyTheme);
+    }
   }, [settings?.theme, settings?.themeTimeDayStart, settings?.themeTimeDayEnd]);
 
   const handleOpenDashboard = () => {

@@ -56,22 +56,53 @@ export function verifyExtensionVersions(expectedVersion, rootDir = DEFAULT_ROOT_
 export function checkMobileVersionAlignment(expectedVersion, rootDir = DEFAULT_ROOT_DIR) {
   const appJsonPath = path.join(rootDir, 'apps', 'mobile', 'app.json');
   const mobilePkgPath = path.join(rootDir, 'apps', 'mobile', 'package.json');
-  if (!fs.existsSync(appJsonPath) || !fs.existsSync(mobilePkgPath)) {
-    return { present: false, aligned: true, appJsonVersion: null, mobilePackageVersion: null };
+  const hasAppJson = fs.existsSync(appJsonPath);
+  const hasMobilePkg = fs.existsSync(mobilePkgPath);
+  if (!hasAppJson && !hasMobilePkg) {
+    return {
+      present: false,
+      aligned: true,
+      appJsonVersion: null,
+      mobilePackageVersion: null,
+      fallbackVersion: null,
+    };
   }
 
-  const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf-8'));
-  const mobilePkg = JSON.parse(fs.readFileSync(mobilePkgPath, 'utf-8'));
+  const appJson = hasAppJson ? JSON.parse(fs.readFileSync(appJsonPath, 'utf-8')) : null;
+  const mobilePkg = hasMobilePkg ? JSON.parse(fs.readFileSync(mobilePkgPath, 'utf-8')) : null;
   const appJsonVersion = appJson?.expo?.version ?? null;
   const mobilePackageVersion = mobilePkg?.version ?? null;
+
+  let fallbackVersion = null;
+  let fallbackParseFailed = false;
+  const updateCheckerPath = path.join(rootDir, 'apps', 'mobile', 'src', 'services', 'updateChecker.ts');
+  if (fs.existsSync(updateCheckerPath)) {
+    const updateCheckerText = fs.readFileSync(updateCheckerPath, 'utf-8');
+    if (updateCheckerText.includes('FALLBACK_APP_VERSION')) {
+      const match = /const\s+FALLBACK_APP_VERSION(?:\s*:\s*[^=]+)?\s*=\s*['"]([^'"]+)['"]/.exec(
+        updateCheckerText
+      );
+      if (match) {
+        fallbackVersion = match[1];
+      } else {
+        fallbackParseFailed = true;
+        fallbackVersion = '<unparseable>';
+      }
+    }
+  }
+
   const aligned =
-    appJsonVersion === expectedVersion && mobilePackageVersion === expectedVersion;
+    appJsonVersion === expectedVersion &&
+    mobilePackageVersion === expectedVersion &&
+    !fallbackParseFailed &&
+    (fallbackVersion === null || fallbackVersion === expectedVersion);
 
   return {
     present: true,
     aligned,
     appJsonVersion,
     mobilePackageVersion,
+    fallbackVersion,
   };
 }
 
@@ -143,10 +174,15 @@ function main() {
   const mobileAlignment = checkMobileVersionAlignment(version, rootDir);
   if (mobileAlignment.present) {
     if (mobileAlignment.aligned) {
-      console.log(`[OK] Verified mobile app.json and package.json match v${version}.`);
+      console.log(`[OK] Verified mobile app.json, package.json, and FALLBACK_APP_VERSION match v${version}.`);
     } else {
-      console.warn(
-        `::notice::apps/mobile versions (app.json="${mobileAlignment.appJsonVersion}", package.json="${mobileAlignment.mobilePackageVersion}") differ from tag v${version}; CI will stamp NOODLE_RELEASE_VERSION=${version} on the Android APK.`
+      throw new Error(
+        `Mobile version verification failed (expected "${version}"):\n` +
+          ` - apps/mobile/app.json: ${mobileAlignment.appJsonVersion}\n` +
+          ` - apps/mobile/package.json: ${mobileAlignment.mobilePackageVersion}` +
+          (mobileAlignment.fallbackVersion !== null
+            ? `\n - apps/mobile/src/services/updateChecker.ts (FALLBACK_APP_VERSION): ${mobileAlignment.fallbackVersion}`
+            : '')
       );
     }
   }

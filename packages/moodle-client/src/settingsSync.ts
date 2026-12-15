@@ -16,17 +16,22 @@ export interface SharedSettings {
 }
 
 /**
- * Resolves the active UI theme, supporting static themes ('dark', 'noodle', 'coffee')
- * and dynamic theme-by-time scheduling ('time').
+ * Resolves the active UI theme, supporting static themes ('dark', 'noodle', 'coffee', 'light'),
+ * OS-matched scheduling ('system'), and dynamic theme-by-time scheduling ('time').
  */
 export function getEffectiveTheme(
   theme?: string | null,
   dayStart = 7,
   dayEnd = 17,
-  currentHour = new Date().getHours()
-): 'dark' | 'noodle' | 'coffee' {
+  currentHour = new Date().getHours(),
+  systemScheme?: 'light' | 'dark' | null
+): 'dark' | 'noodle' | 'coffee' | 'light' {
   if (!theme || theme === 'noodle') return 'noodle';
-  if (theme === 'dark' || theme === 'coffee') return theme;
+  if (theme === 'dark' || theme === 'coffee' || theme === 'light') return theme;
+  if (theme === 'system') {
+    if (systemScheme === 'dark') return 'dark';
+    return 'light';
+  }
   if (theme === 'time') {
     if (dayStart <= dayEnd) {
       return currentHour >= dayStart && currentHour < dayEnd ? 'noodle' : 'coffee';

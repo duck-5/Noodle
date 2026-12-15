@@ -1,14 +1,15 @@
 import browser from 'webextension-polyfill';
 import type { StoreVersionCheckResult } from './versionChecker.js';
-import type {
-  SyncResult,
-  CourseSection,
-  CourseFolder,
-  CourseLink,
-  CourseAnnouncement,
-  CourseGradeSummary,
-  CourseStaffMember,
-  CoursePanoptoStaffEntry,
+import {
+  getEffectiveTheme as resolveSharedEffectiveTheme,
+  type SyncResult,
+  type CourseSection,
+  type CourseFolder,
+  type CourseLink,
+  type CourseAnnouncement,
+  type CourseGradeSummary,
+  type CourseStaffMember,
+  type CoursePanoptoStaffEntry,
 } from '@tautracker/moodle-client';
 
 export interface ExtensionSettings {
@@ -21,9 +22,10 @@ export interface ExtensionSettings {
   language: 'he' | 'en';
   assignmentGreenDaysThreshold?: number;
   assignmentYellowDaysThreshold?: number;
-  theme?: 'dark' | 'noodle' | 'coffee' | 'time';
+  theme?: 'dark' | 'noodle' | 'coffee' | 'light' | 'time' | 'system';
   themeTimeDayStart?: number;
   themeTimeDayEnd?: number;
+  semesterProgressMode?: 'assignments' | 'recordings' | 'total' | 'all';
   interestedMeetings?: string[]; // Legacy array of meeting numbers
   hiddenZoomMeetings?: string[]; // Array of zoom meeting identifiers that the user explicitly hid
   showAllMeetings?: boolean;     // Toggle to show all meetings vs only interested ones
@@ -75,19 +77,22 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   syncIntervalMinutes: 60,
 };
 
-export function getEffectiveTheme(settings: ExtensionSettings | null): 'dark' | 'noodle' | 'coffee' {
-  if (!settings?.theme) return 'noodle';
-  if (settings.theme === 'time') {
-    const hour = new Date().getHours();
-    const start = settings.themeTimeDayStart ?? 7;
-    const end = settings.themeTimeDayEnd ?? 17;
-    if (start <= end) {
-      return hour >= start && hour < end ? 'noodle' : 'coffee';
-    } else {
-      return hour >= start || hour < end ? 'noodle' : 'coffee';
-    }
-  }
-  return settings.theme;
+export function getEffectiveTheme(
+  settings: ExtensionSettings | null
+): 'dark' | 'noodle' | 'coffee' | 'light' {
+  const systemScheme: 'light' | 'dark' | null =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light'
+      : null;
+  return resolveSharedEffectiveTheme(
+    settings?.theme,
+    settings?.themeTimeDayStart ?? 7,
+    settings?.themeTimeDayEnd ?? 17,
+    undefined,
+    systemScheme
+  );
 }
 
 export async function getStoredToken(): Promise<string | null> {

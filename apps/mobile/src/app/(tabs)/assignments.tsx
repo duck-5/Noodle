@@ -449,7 +449,7 @@ export default function AssignmentsScreen() {
 
   const handleRefreshSync = () => {
     setNowMs(Date.now());
-    void triggerSync({ manual: true });
+    void triggerSync({ manual: true, scope: 'assignments' });
   };
 
   const handleToggleHiddenItem = async (item: EnrichedAssignment) => {
@@ -1358,11 +1358,12 @@ export default function AssignmentsScreen() {
 
             <View style={[styles.headerActions, { flexDirection: rowDir }]}>
               <Pressable
+                testID="assignments-scoped-refresh-btn"
                 onPress={() =>
                   isSyncing ? openSyncWindow() : handleRefreshSync()
                 }
                 accessibilityRole="button"
-                accessibilityLabel={t('sync_now')}
+                accessibilityLabel={t('scoped_sync_assignments')}
                 style={({ pressed }) => [
                   styles.headerIconBtn,
                   {

@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   checkMobileVersionAlignment,
   extractChangelogSection,
   parseReleaseTag,
   verifyExtensionVersions,
 } from './verify-release.mjs';
+
+const VERIFY_RELEASE_SCRIPT = fileURLToPath(new URL('./verify-release.mjs', import.meta.url));
 
 test('parseReleaseTag accepts vX.Y.Z and vX.Y.Z.W and rejects invalid tags', () => {
   assert.deepEqual(parseReleaseTag('v4.0.3'), { tag: 'v4.0.3', version: '4.0.3' });
@@ -87,21 +91,82 @@ test('checkMobileVersionAlignment reports alignment when apps/mobile exists and 
       aligned: true,
       appJsonVersion: null,
       mobilePackageVersion: null,
+      fallbackVersion: null,
     });
 
     const mobileDir = path.join(tmpDir, 'apps', 'mobile');
-    fs.mkdirSync(mobileDir, { recursive: true });
+    const servicesDir = path.join(mobileDir, 'src', 'services');
+    fs.mkdirSync(servicesDir, { recursive: true });
     fs.writeFileSync(path.join(mobileDir, 'app.json'), JSON.stringify({ expo: { version: '4.1.0' } }));
     fs.writeFileSync(path.join(mobileDir, 'package.json'), JSON.stringify({ version: '4.1.0' }));
+    fs.writeFileSync(
+      path.join(servicesDir, 'updateChecker.ts'),
+      "const FALLBACK_APP_VERSION = '4.1.0';\n"
+    );
 
     assert.deepEqual(checkMobileVersionAlignment('4.1.0', tmpDir), {
       present: true,
       aligned: true,
       appJsonVersion: '4.1.0',
       mobilePackageVersion: '4.1.0',
+      fallbackVersion: '4.1.0',
     });
 
     assert.equal(checkMobileVersionAlignment('4.2.0', tmpDir).aligned, false);
+
+    // Mismatched FALLBACK_APP_VERSION alone breaks alignment
+    fs.writeFileSync(
+      path.join(servicesDir, 'updateChecker.ts'),
+      "const FALLBACK_APP_VERSION = '4.0.9';\n"
+    );
+    const mismatch = checkMobileVersionAlignment('4.1.0', tmpDir);
+    assert.equal(mismatch.aligned, false);
+    assert.equal(mismatch.fallbackVersion, '4.0.9');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('verify-release CLI fails when mobile version is out of alignment with tag', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'noodle-cli-ver-test-'));
+  try {
+    const extDir = path.join(tmpDir, 'apps', 'extension');
+    fs.mkdirSync(path.join(extDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(extDir, 'src', 'manifest.json'), JSON.stringify({ version: '4.2.4' }));
+    fs.writeFileSync(path.join(extDir, 'package.json'), JSON.stringify({ version: '4.2.4' }));
+
+    const mobileDir = path.join(tmpDir, 'apps', 'mobile');
+    fs.mkdirSync(mobileDir, { recursive: true });
+    fs.writeFileSync(path.join(mobileDir, 'app.json'), JSON.stringify({ expo: { version: '4.2.3' } }));
+    fs.writeFileSync(path.join(mobileDir, 'package.json'), JSON.stringify({ version: '4.2.4' }));
+
+    assert.throws(
+      () => execFileSync(process.execPath, [VERIFY_RELEASE_SCRIPT, '--tag', 'v4.2.4', '--root', tmpDir], { stdio: 'pipe' }),
+      /Mobile version verification failed/
+    );
+
+    // Align app.json + package.json + typed FALLBACK_APP_VERSION -> CLI succeeds
+    const servicesDir = path.join(mobileDir, 'src', 'services');
+    fs.mkdirSync(servicesDir, { recursive: true });
+    fs.writeFileSync(path.join(mobileDir, 'app.json'), JSON.stringify({ expo: { version: '4.2.4' } }));
+    fs.writeFileSync(
+      path.join(servicesDir, 'updateChecker.ts'),
+      "const FALLBACK_APP_VERSION: string = '4.2.4';\n"
+    );
+    const out = execFileSync(process.execPath, [VERIFY_RELEASE_SCRIPT, '--tag', 'v4.2.4', '--root', tmpDir], {
+      encoding: 'utf-8',
+    });
+    assert.match(out, /Verified mobile app\.json, package\.json, and FALLBACK_APP_VERSION match v4\.2\.4/);
+
+    // Drift in FALLBACK_APP_VERSION alone fails the CLI
+    fs.writeFileSync(
+      path.join(servicesDir, 'updateChecker.ts'),
+      "const FALLBACK_APP_VERSION: string = '4.2.0';\n"
+    );
+    assert.throws(
+      () => execFileSync(process.execPath, [VERIFY_RELEASE_SCRIPT, '--tag', 'v4.2.4', '--root', tmpDir], { stdio: 'pipe' }),
+      /FALLBACK_APP_VERSION/
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

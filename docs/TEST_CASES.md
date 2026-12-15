@@ -291,6 +291,9 @@ graph LR
 | **TC-MOB-022** | Mobile Native `ACTION_CREATE_DOCUMENT` File Explorer Download & Zero-Fallback Cancel (`C3`, `E8`) | Mobile Only | Automated & Browser Agent | Mobile Files & Native |
 | **TC-MOB-023** | Mobile 14-Color Pastel Course Palette & Interactive `ColorPalettePickerModal` (`C4`) | Mobile Only | Automated & Browser Agent | Mobile UI & Theming |
 | **TC-MOB-024** | Mobile OkHttp `moodlemobile://` Silent Token Renewal & Session-Expired Reconnect Banner (`C5`) | Mobile Only | Automated & Browser Agent | Mobile Auth & Native |
+| **TC-MOB-025** | Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`D6`, `#62`) | Mobile Only | Automated | Mobile Native & Updates |
+| **TC-MOB-026** | Mobile Parity Pack (Overhauled Coffee, Scoped Sync, Global Search, Multi-Host Picker, Onboarding & Splash) | Mobile Only | Automated | Mobile Parity & State |
+| **TC-EXT-PAR-01** | Extension Parity Pack (Light/System Themes, Enhanced Grades Tab, Cross-Device Progress Mode & Localized Alerts) | Extension (Chrome & Firefox) | Automated | Extension Themes & Grades |
 
 
 ---
@@ -2268,3 +2271,24 @@ graph LR
   1. On `v*` tag pushes (and standalone via `workflow_dispatch`), `build-android` validates `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` upfront with `keytool -list`, runs mobile `typecheck` & unit tests, runs `expo prebuild --platform android --no-install --clean`, and assembles a signed release APK (`armeabi-v7a,arm64-v8a`) with `NOODLE_REQUIRE_RELEASE_SIGNING=true`.
   2. Post-build verification writes `unzip -l`, `apksigner verify`, and `aapt2 dump badging` outputs to temporary files (preventing `SIGPIPE` false negatives under `set -o pipefail`) and asserts embedded `assets/index.android.bundle`, APK Signature Scheme v2+ (`apksigner verify --min-sdk-version 24 --print-certs`) with a non-debug certificate, and `aapt2 dump badging` match for `com.noodle.tau`, `versionCode`, `versionName`, `armeabi-v7a`, and `arm64-v8a`, wiping the temporary keystore in `if: always()`.
   3. On `v*` tag pushes, `release` combines browser extension archives and `noodle-v<version>-android.apk`, generates a unified `SHA256SUMS.txt`, asserts all required release files are non-empty, and publishes all assets atomically via `gh release create --repo "$GH_REPO"` (with idempotent `gh release edit` + `gh release upload --clobber` fallback on job re-runs).
+
+#### TC-MOB-026: Mobile Parity Pack (Overhauled Coffee Theme, Scoped Sync, Global Search, Multi-Host Picker & Onboarding)
+* **Platform Target**: `Mobile Only`
+* **Modality**: `Automated`
+* **Target Components**: `apps/mobile/src/constants/theme.ts`, `apps/mobile/src/services/database.ts`, `apps/mobile/src/services/backgroundSync.ts`, `apps/mobile/src/components/GlobalSearchModal.tsx`, `apps/mobile/src/components/MultiHostPickerStrip.tsx`, `apps/mobile/src/components/TourOverlay.tsx`, `apps/mobile/src/app/(tabs)/index.tsx`, `apps/mobile/src/app/(tabs)/settings.tsx`, `apps/mobile/src/app/onboarding.tsx`, `apps/mobile/__tests__/unit/parityFeatures.test.ts`
+* **Expected Behavior**:
+  1. `Colors.coffee` matches Extension tokens (`#15100c`, `#221914`, `#e09f5a`, `#22c55e`, `#fbbf24`, `#f87171`, `onPrimary: '#1a120c'`); `DEFAULT_MOBILE_SETTINGS.googleTasksListName === 'Noodle'`.
+  2. `saveSyncResultToDatabase` and `triggerForegroundSync` accept `scope: 'all' | 'assignments' | 'recordings'`, updating only scoped tables and skipping Google Tasks/notifications on `'recordings'`-only syncs; narrowing `panoptoSyncFromDate` filters locally without syncing, while widening triggers `'recordings'` sync.
+  3. Recordings views render `M:SS` / `H:MM:SS` duration badges (`formatRecordingDuration`), hide the `"Tracking host"` pill on followed recordings (showing `"Unfollowed"` only), and surface the inline multi-select `MultiHostPickerStrip`.
+  4. `GlobalSearchModal` queries shared `searchNoodleItems` with colored course chips per result; Onboarding auto-preselects latest semester courses cleanly with inline lab pills, `classifySsoLoginError`, and Panopto start-date strip; `TourOverlay` renders 7 steps including Global Search with live personalized next deadline & unwatched recording counts.
+* **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test` (`__tests__/unit/parityFeatures.test.ts`, `foundation.test.ts`, `services.test.ts`, `screens.test.tsx`).
+
+#### TC-EXT-PAR-01: Extension Parity Pack (Light/System Themes, Enhanced Grades Tab, Cross-Device Progress Mode & Localized Alerts)
+* **Platform Target**: `Extension (Chrome & Firefox)`
+* **Modality**: `Automated`
+* **Target Components**: `apps/extension/src/index.css`, `apps/extension/src/shared/storage.ts`, `apps/extension/src/options/App.tsx`, `apps/extension/src/popup/Popup.tsx`, `apps/extension/src/background/serviceWorker.ts`
+* **Expected Behavior**:
+  1. `ExtensionSettings.theme` supports `'light'` and `'system'`, applying `body.theme-light` or reactive `matchMedia('(prefers-color-scheme: dark)')` theme resolution across Options and Toolbar Popup.
+  2. `GradesTab` displays graded item & course count pills, Moodle Gradebook Total badges (`syncResult.gradeSummaries`), percentage sub-labels for non-100 scales, HTML-stripped feedback, and clickable course titles navigating to `CourseDetailView`.
+  3. `semesterProgressMode` persists cleanly inside synced `ExtensionSettings`; `invalidateSsoSession` sends `sesskey` and Panopto `Logout.aspx?_t=...` with `cache: 'no-store'`; `checkAndNotify` localizes assignment/deadline notifications in Hebrew and English.
+* **Verification**: `pnpm --filter extension exec tsc -b`, `pnpm --filter extension run build:chrome`, `pnpm --filter extension run build:firefox`, `pnpm run test:parity`, `pnpm --filter extension test`.

@@ -1,3 +1,7 @@
+import { compareVersions, normalizeVersion } from '@tautracker/moodle-client';
+
+export { compareVersions, normalizeVersion };
+
 export type StoreTarget = 'chrome' | 'firefox';
 
 export const CHROME_EXTENSION_ID = 'nelflkccefbdpnaphjabcgkpakhdoope';
@@ -29,40 +33,6 @@ export interface StoreVersionCheckResult {
   checkedAt: number;
   checkedForVersion: string;
   source?: string;
-}
-
-/**
- * Extracts a normalized dotted numeric version string (e.g., "4.0.2") from inputs like "v4.0.2".
- */
-export function normalizeVersion(raw: string | null | undefined): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const trimmed = raw.trim().replace(/^v/i, '');
-  const match = trimmed.match(/^(\d+(?:\.\d+)*)$/);
-  return match ? match[1] : null;
-}
-
-/**
- * Compares two dotted numeric version strings segment by segment.
- * Returns > 0 when a > b, < 0 when a < b, and 0 when numerically equal.
- */
-export function compareVersions(a: string, b: string): number {
-  const normA = normalizeVersion(a);
-  const normB = normalizeVersion(b);
-  if (!normA && !normB) return 0;
-  if (!normA) return -1;
-  if (!normB) return 1;
-
-  const partsA = normA.split('.').map((n) => parseInt(n, 10));
-  const partsB = normB.split('.').map((n) => parseInt(n, 10));
-  const len = Math.max(partsA.length, partsB.length);
-
-  for (let i = 0; i < len; i++) {
-    const numA = partsA[i] ?? 0;
-    const numB = partsB[i] ?? 0;
-    if (numA > numB) return 1;
-    if (numA < numB) return -1;
-  }
-  return 0;
 }
 
 export function getStoreTarget(isFirefox: boolean): { store: StoreTarget; storeUrl: string } {

@@ -316,3 +316,17 @@
   transform: translateY(-1px);
   text-shadow: 0 0 8px rgba(99, 102, 241, 0.4);
 }
+
+body.theme-light .sync-icon-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+body.theme-light .popup-done-btn,
+body.theme-light .popup-live-dot-badge {
+  color: #047857;
+}
+
+body.theme-light .footer-link-btn:hover {
+  color: #4338ca;
+  text-shadow: none;
+}

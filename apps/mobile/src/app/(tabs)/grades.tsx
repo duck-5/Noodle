@@ -13,6 +13,7 @@ import {
   Assignment,
   calculateGradesSummary,
   formatSafeCourseDisplayName,
+  isAdministrativeCourse,
 } from '@tautracker/moodle-client';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
 import {
@@ -54,18 +55,37 @@ export default function GradesScreen() {
 
   const isTwoColumnGrid = width >= 680 && !isShortLandscape;
 
+  const excludedCourseIds = useMemo(() => {
+    const ids = new Set<number>();
+    const umbrella = groupedCourses?.administrativeUmbrella;
+    if (umbrella) {
+      ids.add(umbrella.id);
+      for (const sub of umbrella.subCourses || []) {
+        ids.add(sub.courseId);
+      }
+    }
+    for (const c of syncResult.courses || []) {
+      if (isAdministrativeCourse(c)) {
+        ids.add(c.id);
+      }
+    }
+    return ids;
+  }, [groupedCourses?.administrativeUmbrella, syncResult.courses]);
+
   const summary = useMemo(() => {
     return calculateGradesSummary({
       assignments: syncResult.assignments || [],
       hiddenIdentifiers: hiddenAssignments,
       completedIdentifiers: completedAssignments,
       uncompletedIdentifiers: uncompletedAssignments,
+      excludedCourseIds,
     });
   }, [
     syncResult.assignments,
     hiddenAssignments,
     completedAssignments,
     uncompletedAssignments,
+    excludedCourseIds,
   ]);
 
   const resolveCourseMeta = useCallback(
@@ -265,9 +285,7 @@ export default function GradesScreen() {
               ]}
             >
               <Text style={[styles.metricPillText, { color: theme.text }]}>
-                {isRtl
-                  ? `${summary.totalCalculatedItems} מטלות עם ציון`
-                  : `${summary.totalCalculatedItems} graded items`}
+                {t('grades_count_pill', { count: summary.totalCalculatedItems })}
               </Text>
             </View>
             <View
@@ -277,9 +295,7 @@ export default function GradesScreen() {
               ]}
             >
               <Text style={[styles.metricPillText, { color: theme.text }]}>
-                {isRtl
-                  ? `${gradedCourseCount} קורסים`
-                  : `${gradedCourseCount} courses`}
+                {t('grades_courses_pill', { count: gradedCourseCount })}
               </Text>
             </View>
           </View>
@@ -308,9 +324,7 @@ export default function GradesScreen() {
               {t('no_grades')}
             </Text>
             <Text style={[styles.emptyHint, { color: theme.textSecondary }]}>
-              {isRtl
-                ? 'ציונים יופיעו כאן אוטומטית ברגע שמטלות או בחנים ייבדקו ויפורסמו במודל.'
-                : 'Graded assignments and quizzes will appear here automatically once published in Moodle.'}
+              {t('grades_empty_hint')}
             </Text>
             <Pressable
               onPress={() => {
@@ -395,19 +409,23 @@ export default function GradesScreen() {
                           <ChevronRightIcon size={15} color={theme.textSecondary} />
                         )}
                       </View>
-                      {moodleGradeSummary?.hasCourseTotal &&
-                      moodleGradeSummary.courseTotalFormatted ? (
-                        <Text
-                          style={[
-                            styles.moodleTotalRef,
-                            { color: theme.textSecondary, textAlign },
-                          ]}
-                        >
-                          {isRtl
-                            ? `ציון מסכם במודל: ${moodleGradeSummary.courseTotalFormatted}`
-                            : `Moodle Gradebook Total: ${moodleGradeSummary.courseTotalFormatted}`}
-                        </Text>
-                      ) : null}
+                      {(() => {
+                        if (!moodleGradeSummary?.hasCourseTotal) return null;
+                        const cleanedTotal = stripHtmlToPlainText(
+                          String(moodleGradeSummary.courseTotalFormatted || '')
+                        ).trim();
+                        if (!cleanedTotal || /^[-–—]+$/.test(cleanedTotal)) return null;
+                        return (
+                          <Text
+                            style={[
+                              styles.moodleTotalRef,
+                              { color: theme.textSecondary, textAlign },
+                            ]}
+                          >
+                            {t('grades_moodle_total', { total: cleanedTotal })}
+                          </Text>
+                        );
+                      })()}
                     </View>
 
                     <View style={[styles.avgBadge, { backgroundColor: color }]}>

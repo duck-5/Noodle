@@ -1,5 +1,8 @@
 import { Linking, Platform } from 'react-native';
+import { compareVersions, normalizeVersion } from '@tautracker/moodle-client';
 import { getPreference, removePreference, setPreference } from './database';
+
+export { compareVersions, normalizeVersion };
 
 export const GITHUB_LATEST_RELEASE_API =
   'https://api.github.com/repos/duck-5/Noodle/releases/latest';
@@ -45,40 +48,6 @@ const isJestEnv =
 
 export function shouldAutoCheckForApkUpdates(): boolean {
   return Platform.OS === 'android' && !isJestEnv;
-}
-
-/**
- * Extracts a normalized dotted numeric version string (e.g. "4.1.0") from inputs like "v4.1.0".
- */
-export function normalizeVersion(raw: string | null | undefined): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const trimmed = raw.trim().replace(/^v/i, '');
-  const match = trimmed.match(/^(\d+(?:\.\d+)*)$/);
-  return match ? match[1] : null;
-}
-
-/**
- * Compares two dotted numeric version strings segment by segment.
- * Returns > 0 when a > b, < 0 when a < b, and 0 when numerically equal.
- */
-export function compareVersions(a: string, b: string): number {
-  const normA = normalizeVersion(a);
-  const normB = normalizeVersion(b);
-  if (!normA && !normB) return 0;
-  if (!normA) return -1;
-  if (!normB) return 1;
-
-  const partsA = normA.split('.').map((n) => parseInt(n, 10));
-  const partsB = normB.split('.').map((n) => parseInt(n, 10));
-  const len = Math.max(partsA.length, partsB.length);
-
-  for (let i = 0; i < len; i++) {
-    const numA = partsA[i] ?? 0;
-    const numB = partsB[i] ?? 0;
-    if (numA > numB) return 1;
-    if (numA < numB) return -1;
-  }
-  return 0;
 }
 
 export function getInstalledAppVersion(): string {

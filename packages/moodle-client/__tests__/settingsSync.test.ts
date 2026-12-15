@@ -180,6 +180,10 @@ describe('Category 9: Cross-Device Settings Sync (Moodle Calendar)', () => {
       expect(getEffectiveTheme('dark')).toBe('dark');
       expect(getEffectiveTheme('coffee')).toBe('coffee');
       expect(getEffectiveTheme('noodle')).toBe('noodle');
+      expect(getEffectiveTheme('light')).toBe('light');
+      expect(getEffectiveTheme('system', 7, 17, 12, 'dark')).toBe('dark');
+      expect(getEffectiveTheme('system', 7, 17, 12, 'light')).toBe('light');
+      expect(getEffectiveTheme('system')).toBe('light');
       expect(getEffectiveTheme(null)).toBe('noodle');
     });
 

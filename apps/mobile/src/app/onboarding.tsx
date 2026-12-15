@@ -19,13 +19,16 @@ import * as DocumentPicker from 'expo-document-picker';
 import {
   TauSemester,
   UnifiedCourse,
-  cleanCourseDisplayName,
+  classifySsoLoginError,
+  computePanoptoDateDaysAgo,
+  formatSafeCourseDisplayName,
 } from '@tautracker/moodle-client';
 import { COURSE_COLOR_PALETTE, getReadableTextColor } from '@/constants/theme';
 import { useAppState } from '@/hooks/use-app-state';
 import { usePreferences } from '@/hooks/use-preferences';
 import { isValidIsraeliId } from '@/services/auth';
 import {
+  applyLocalSettingsPatch,
   getLocalSettingsSnapshot,
   importConfigBackupJson,
 } from '@/services/settingsSyncService';
@@ -170,6 +173,25 @@ async function readPickedJsonText(asset: DocumentPicker.DocumentPickerAsset): Pr
   return await resp.text();
 }
 
+function resolveOnboardingPanoptoPreset(
+  dateStr: string | null
+): '1w' | '2w' | 'all' | 'custom' {
+  if (!dateStr) return 'all';
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return 'custom';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const targetUtc = Date.UTC(year, month - 1, day);
+  if (!Number.isFinite(targetUtc)) return 'custom';
+  const diffDays = Math.round((todayUtc - targetUtc) / 86_400_000);
+  if (diffDays >= 5 && diffDays <= 9) return '1w';
+  if (diffDays >= 11 && diffDays <= 17) return '2w';
+  return 'custom';
+}
+
 export default function OnboardingScreen() {
   const router = useRouter();
   const { theme, language, isRtl, setLanguage, t } = usePreferences();
@@ -213,10 +235,11 @@ export default function OnboardingScreen() {
     color: string;
   } | null>(null);
   const [hideLabCourseIds, setHideLabCourseIds] = useState<number[]>([]);
-  const [labPromptCourse, setLabPromptCourse] = useState<{
-    courseId: number;
-    title: string;
-  } | null>(null);
+  const [panoptoPreset, setPanoptoPreset] = useState<'1w' | '2w' | 'all' | 'custom'>('2w');
+  const [importedPanoptoDate, setImportedPanoptoDate] = useState<string | null>(null);
+  const [panoptoPickerOpen, setPanoptoPickerOpen] = useState(false);
+  const [panoptoPresetUserTouched, setPanoptoPresetUserTouched] = useState(false);
+  const [panoptoImportedFromBackup, setPanoptoImportedFromBackup] = useState(false);
   const [coursesLoading, setCoursesLoading] = useState(false);
   const [coursesError, setCoursesError] = useState<string | null>(null);
   const [importFeedback, setImportFeedback] = useState<{
@@ -226,6 +249,15 @@ export default function OnboardingScreen() {
   const [completing, setCompleting] = useState(false);
 
   const fetchedOnStep2Ref = useRef(false);
+  const autoPreselectedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isAuthenticated && hasCompletedOnboarding) {
@@ -267,6 +299,40 @@ export default function OnboardingScreen() {
   );
   const adminUmbrella = groupedCourses.administrativeUmbrella;
 
+  // Auto-preselect latest-semester academic courses once on Step 2 entry
+  useEffect(() => {
+    if (step !== 2 || autoPreselectedRef.current) return;
+    if (semesterGroups.length === 0) return;
+    autoPreselectedRef.current = true;
+    if (selectedIds.length > 0 || trackedCourseIds.length > 0) return;
+
+    const latestGroup = semesterGroups[0];
+    const nextIds: number[] = [];
+    const nextColors: Record<number, string> = { ...colors };
+    latestGroup.courses.forEach((u, idx) => {
+      if (!nextIds.includes(u.id)) {
+        nextIds.push(u.id);
+      }
+      const assignedColor =
+        nextColors[u.id] ||
+        COURSE_COLOR_PALETTE[idx % COURSE_COLOR_PALETTE.length] ||
+        theme.primary;
+      nextColors[u.id] = assignedColor;
+      for (const s of u.subCourses) {
+        if (!nextIds.includes(s.courseId)) {
+          nextIds.push(s.courseId);
+        }
+        if (!nextColors[s.courseId]) {
+          nextColors[s.courseId] = assignedColor;
+        }
+      }
+    });
+    if (nextIds.length > 0) {
+      setSelectedIds(nextIds);
+      setColors(nextColors);
+    }
+  }, [step, semesterGroups, selectedIds.length, trackedCourseIds.length, colors, theme.primary]);
+
   const rowDir = isRtl ? 'row-reverse' : 'row';
   const textAlign = isRtl ? 'right' : 'left';
 
@@ -299,12 +365,7 @@ export default function OnboardingScreen() {
     try {
       await loginWithSso(username, idNumber, password, rememberMe);
     } catch (err: any) {
-      setLoginError(
-        err?.message ||
-          (language === 'he'
-            ? 'ההתחברות נכשלה. בדוק את הפרטים ונסה שוב.'
-            : 'Login failed. Please check your credentials and try again.')
-      );
+      setLoginError(classifySsoLoginError(err?.message, t));
     } finally {
       setLoginLoading(false);
     }
@@ -352,8 +413,8 @@ export default function OnboardingScreen() {
 
   const handleToggleCourse = (
     courseId: number,
-    courseTitle: string,
-    courseShortname?: string
+    _courseTitle?: string,
+    _courseShortname?: string
   ) => {
     const isSelected = selectedIds.includes(courseId);
     if (isSelected) {
@@ -362,20 +423,19 @@ export default function OnboardingScreen() {
       return;
     }
 
-    setSelectedIds((prev) => {
-      const next = [...prev, courseId];
-      if (!colors[courseId]) {
-        const assignedColor =
-          COURSE_COLOR_PALETTE[prev.length % COURSE_COLOR_PALETTE.length] ||
-          theme.primary;
-        setColors((cPrev) => ({ ...cPrev, [courseId]: assignedColor }));
-      }
-      return next;
-    });
-
-    if (isLabCourseName(courseTitle, courseShortname)) {
-      setLabPromptCourse({ courseId, title: courseTitle });
+    if (!colors[courseId]) {
+      const assignedColor =
+        COURSE_COLOR_PALETTE[selectedIds.length % COURSE_COLOR_PALETTE.length] ||
+        theme.primary;
+      setColors((cPrev) => (cPrev[courseId] ? cPrev : { ...cPrev, [courseId]: assignedColor }));
     }
+    setSelectedIds((prev) => (prev.includes(courseId) ? prev : [...prev, courseId]));
+  };
+
+  const toggleHideLabCourse = (courseId: number) => {
+    setHideLabCourseIds((prev) =>
+      prev.includes(courseId) ? prev.filter((id) => id !== courseId) : [...prev, courseId]
+    );
   };
 
   const handleToggleUmbrellaAll = () => {
@@ -412,6 +472,10 @@ export default function OnboardingScreen() {
       setSelectedIds(result.matchedCourseIds);
       setColors(snapshot.coursesColorMap);
       setNicknames(snapshot.coursesCustomNames);
+      setPanoptoImportedFromBackup(true);
+      setPanoptoPresetUserTouched(false);
+      setPanoptoPreset(resolveOnboardingPanoptoPreset(snapshot.panoptoSyncFromDate));
+      setImportedPanoptoDate(snapshot.panoptoSyncFromDate);
       await refreshFromLocal();
 
       setImportFeedback({
@@ -431,20 +495,36 @@ export default function OnboardingScreen() {
     setCompleting(true);
     setCoursesError(null);
     try {
+      // Preserve imported panoptoSyncFromDate unless user explicitly chose a preset
+      if (!panoptoImportedFromBackup || panoptoPresetUserTouched) {
+        const startDate =
+          panoptoPreset === '1w'
+            ? computePanoptoDateDaysAgo(7)
+            : panoptoPreset === '2w'
+              ? computePanoptoDateDaysAgo(14)
+              : null;
+        applyLocalSettingsPatch({ panoptoSyncFromDate: startDate }, true);
+      }
       await completeOnboarding(
         selectedIds,
         nicknames,
         colors,
         hideLabCourseIds.length > 0 ? hideLabCourseIds : undefined
       );
-      router.replace('/(tabs)' as Href);
+      if (mountedRef.current) {
+        router.replace('/(tabs)' as Href);
+      }
     } catch (err: any) {
-      setCoursesError(
-        err?.message ||
-          (language === 'he' ? 'השלמת ההגדרה נכשלה' : 'Failed to complete setup')
-      );
+      if (mountedRef.current) {
+        setCoursesError(
+          err?.message ||
+            (language === 'he' ? 'השלמת ההגדרה נכשלה' : 'Failed to complete setup')
+        );
+      }
     } finally {
-      setCompleting(false);
+      if (mountedRef.current) {
+        setCompleting(false);
+      }
     }
   };
 
@@ -1165,6 +1245,32 @@ export default function OnboardingScreen() {
                                 </TouchableOpacity>
                               </View>
 
+                              {isMainSelected && isLabMain && (
+                                <TouchableOpacity
+                                  onPress={() => toggleHideLabCourse(u.id)}
+                                  style={[
+                                    styles.labInlinePill,
+                                    {
+                                      backgroundColor: hideLabCourseIds.includes(u.id)
+                                        ? `${theme.warning}22`
+                                        : theme.backgroundElement,
+                                      borderColor: hideLabCourseIds.includes(u.id)
+                                        ? theme.warning
+                                        : theme.border,
+                                      flexDirection: rowDir,
+                                    },
+                                  ]}
+                                >
+                                  <FlaskIcon size={13} color={theme.warning} />
+                                  <Text style={[styles.labInlineText, { color: theme.text, textAlign }]}>
+                                    {t('lab_inline_hide_label')}
+                                  </Text>
+                                  {hideLabCourseIds.includes(u.id) ? (
+                                    <CheckIcon size={13} color={theme.warning} />
+                                  ) : null}
+                                </TouchableOpacity>
+                              )}
+
                               {isMainSelected && (
                                 <TextInput
                                   value={nicknames[u.id] ?? ''}
@@ -1209,7 +1315,7 @@ export default function OnboardingScreen() {
                                       sub.shortname
                                     );
                                     const subTitle =
-                                      cleanCourseDisplayName(sub.fullname) || sub.fullname;
+                                      formatSafeCourseDisplayName(sub.fullname) || sub.fullname;
 
                                     return (
                                       <View
@@ -1365,6 +1471,32 @@ export default function OnboardingScreen() {
                                             />
                                           </TouchableOpacity>
                                         </View>
+
+                                        {isSubSelected && isSubLab && (
+                                          <TouchableOpacity
+                                            onPress={() => toggleHideLabCourse(sub.courseId)}
+                                            style={[
+                                              styles.labInlinePill,
+                                              {
+                                                backgroundColor: hideLabCourseIds.includes(sub.courseId)
+                                                  ? `${theme.warning}22`
+                                                  : theme.background,
+                                                borderColor: hideLabCourseIds.includes(sub.courseId)
+                                                  ? theme.warning
+                                                  : theme.border,
+                                                flexDirection: rowDir,
+                                              },
+                                            ]}
+                                          >
+                                            <FlaskIcon size={13} color={theme.warning} />
+                                            <Text style={[styles.labInlineText, { color: theme.text, textAlign }]}>
+                                              {t('lab_inline_hide_label')}
+                                            </Text>
+                                            {hideLabCourseIds.includes(sub.courseId) ? (
+                                              <CheckIcon size={13} color={theme.warning} />
+                                            ) : null}
+                                          </TouchableOpacity>
+                                        )}
 
                                         {isSubSelected && (
                                           <TextInput
@@ -1536,6 +1668,90 @@ export default function OnboardingScreen() {
                 </View>
               )}
 
+              {/* On-Demand Panopto Start-Date Strip (14d default) */}
+              <View
+                testID="onboarding-panopto-strip"
+                style={[
+                  styles.panoptoStripCard,
+                  { backgroundColor: theme.background, borderColor: theme.border },
+                ]}
+              >
+                <View style={[styles.panoptoStripHeader, { flexDirection: rowDir }]}>
+                  <Text style={[styles.panoptoStripText, { color: theme.textSecondary, textAlign }]}>
+                    {`${t('panopto_onboarding_strip_label')}: ${
+                      panoptoPreset === 'custom' && importedPanoptoDate
+                        ? importedPanoptoDate
+                        : panoptoPreset === '1w'
+                          ? t('panopto_start_1w')
+                          : panoptoPreset === '2w'
+                            ? t('panopto_start_2w')
+                            : t('panopto_start_all')
+                    }`}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => setPanoptoPickerOpen((prev) => !prev)}
+                    style={[
+                      styles.umbrellaBtn,
+                      {
+                        backgroundColor: theme.backgroundSelected,
+                        borderColor: theme.border,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.umbrellaBtnText, { color: theme.primary }]}>
+                      {t('panopto_onboarding_change')}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                {panoptoPickerOpen && (
+                  <View style={styles.panoptoStripBody}>
+                    <View style={[styles.panoptoPillsRow, { flexDirection: rowDir }]}>
+                      {(
+                        [
+                          { id: '1w', label: t('panopto_start_1w') },
+                          { id: '2w', label: t('panopto_start_2w') },
+                          { id: 'all', label: t('panopto_start_all') },
+                        ] as const
+                      ).map((opt) => {
+                        const active = panoptoPreset === opt.id;
+                        return (
+                          <TouchableOpacity
+                            key={opt.id}
+                            onPress={() => {
+                              setPanoptoPreset(opt.id);
+                              setPanoptoPresetUserTouched(true);
+                              setImportedPanoptoDate(null);
+                            }}
+                            style={[
+                              styles.panoptoPresetChip,
+                              {
+                                backgroundColor: active ? theme.primary : theme.backgroundElement,
+                                borderColor: active ? theme.primary : theme.border,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.panoptoPresetChipText,
+                                { color: active ? theme.onPrimary : theme.text },
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    {panoptoPreset === 'all' && (
+                      <Text style={[styles.panoptoStripWarn, { color: theme.warning, textAlign }]}>
+                        {t('panopto_start_all_warning')}
+                      </Text>
+                    )}
+                  </View>
+                )}
+              </View>
+
               {/* Footer Actions */}
               <View style={styles.step2Actions}>
                 <NoodleGradientButton
@@ -1580,67 +1796,6 @@ export default function OnboardingScreen() {
         onClose={() => setSsoModalVisible(false)}
         onTokenCaptured={(tok) => handleTokenLogin(tok)}
       />
-
-      {/* Lab Course Detection Modal */}
-      <Modal
-        visible={Boolean(labPromptCourse)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setLabPromptCourse(null)}
-      >
-        <View style={styles.labModalBackdrop}>
-          <View
-            style={[
-              styles.labModalCard,
-              {
-                backgroundColor: theme.backgroundElement,
-                borderColor: theme.warning,
-              },
-            ]}
-          >
-            <View style={[styles.labModalHeader, { flexDirection: rowDir }]}>
-              <FlaskIcon size={20} color={theme.warning} />
-              <Text style={[styles.labModalTitle, { color: theme.text, textAlign }]}>
-                {t('lab_detected_title')}
-              </Text>
-            </View>
-            {labPromptCourse && (
-              <Text style={[styles.labModalCourse, { color: theme.primary, textAlign }]}>
-                {labPromptCourse.title}
-              </Text>
-            )}
-            <Text style={[styles.labModalDesc, { color: theme.textSecondary, textAlign }]}>
-              {t('lab_detected_desc')}
-            </Text>
-            <View style={[styles.labModalActions, { flexDirection: rowDir }]}>
-              <TouchableOpacity
-                onPress={() => setLabPromptCourse(null)}
-                style={[styles.labBtn, { backgroundColor: theme.backgroundSelected }]}
-              >
-                <Text style={[styles.labBtnText, { color: theme.text }]}>
-                  {t('lab_detected_keep_btn')}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => {
-                  if (labPromptCourse) {
-                    const cid = labPromptCourse.courseId;
-                    setHideLabCourseIds((prev) =>
-                      prev.includes(cid) ? prev : [...prev, cid]
-                    );
-                  }
-                  setLabPromptCourse(null);
-                }}
-                style={[styles.labBtn, { backgroundColor: theme.warning }]}
-              >
-                <Text style={[styles.labBtnText, { color: theme.onWarning }]}>
-                  {t('lab_detected_hide_btn')}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
 
       <ColorPalettePickerModal
         visible={Boolean(paletteTarget)}
@@ -2036,50 +2191,57 @@ const styles = StyleSheet.create({
     marginTop: 6,
     gap: 10,
   },
-  labModalBackdrop: {
+  labInlinePill: {
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 9,
+    borderWidth: 1,
+    marginTop: 6,
+  },
+  labInlineText: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
+    fontSize: 12,
+    fontWeight: '600',
   },
-  labModalCard: {
-    width: '100%',
-    maxWidth: 420,
-    borderRadius: 16,
-    borderWidth: 1.5,
-    padding: 18,
+  panoptoStripCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
     gap: 10,
+    marginTop: 6,
   },
-  labModalHeader: {
+  panoptoStripHeader: {
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
-  labModalTitle: {
-    fontSize: 16,
-    fontWeight: '800',
+  panoptoStripText: {
     flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
   },
-  labModalCourse: {
-    fontSize: 14,
+  panoptoStripBody: {
+    gap: 8,
+  },
+  panoptoPillsRow: {
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  panoptoPresetChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  panoptoPresetChipText: {
+    fontSize: 12,
     fontWeight: '700',
   },
-  labModalDesc: {
-    fontSize: 13,
-    lineHeight: 19,
-  },
-  labModalActions: {
-    marginTop: 6,
-    gap: 10,
-    justifyContent: 'flex-end',
-  },
-  labBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 9,
-  },
-  labBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
+  panoptoStripWarn: {
+    fontSize: 11.5,
+    fontWeight: '600',
   },
 });

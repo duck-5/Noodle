@@ -418,7 +418,7 @@ describe('safe module imports & helpers in Jest', () => {
     expect(typeof shareMoodleFile).toBe('function');
 
     expect(stripHtmlToPlainText('<p>Hello<br/><b>World</b> &amp; Co.</p>')).toBe('Hello\nWorld & Co.');
-    expect(Colors.coffee.onPrimary).toBe('#14100d');
+    expect(Colors.coffee.onPrimary).toBe('#1a120c');
     expect(getReadableTextColor('#ffffff')).toBe('#14100d');
     expect(getReadableTextColor('#1e1b4b')).toBe('#ffffff');
 
@@ -569,7 +569,10 @@ describe('C1: discoveredPanoptoFolders persistence preserving manual overrides',
     );
 
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { persistDiscoveredPanoptoFolders } = require('@/services/backgroundSync');
+    const {
+      persistDiscoveredPanoptoFolders,
+      getCachedDiscoveredPanoptoFolders,
+    } = require('@/services/backgroundSync');
     const mergedDirect = persistDiscoveredPanoptoFolders({
       101: 'auto-override-attempt',
       202: 'discovered-uuid-202',
@@ -579,8 +582,12 @@ describe('C1: discoveredPanoptoFolders persistence preserving manual overrides',
       101: 'manual-folder-uuid',
       202: 'discovered-uuid-202',
     });
+    // Manual overrides stay isolated from auto-discovered Tier 1B cache
     expect(getLocalSettingsSnapshot().coursesPanoptoMap).toEqual({
       101: 'manual-folder-uuid',
+    });
+    expect(getCachedDiscoveredPanoptoFolders()).toEqual({
+      101: 'auto-override-attempt',
       202: 'discovered-uuid-202',
     });
 
@@ -631,6 +638,9 @@ describe('C1: discoveredPanoptoFolders persistence preserving manual overrides',
 
     expect(getLocalSettingsSnapshot().coursesPanoptoMap).toEqual({
       101: 'manual-folder-uuid',
+    });
+    expect(getCachedDiscoveredPanoptoFolders()).toEqual({
+      101: 'auto-final-101',
       202: 'discovered-uuid-202',
       250: 'discovered-uuid-250',
       303: 'discovered-uuid-303',
@@ -1071,7 +1081,11 @@ describe('M2 Iteration 2: SsoWebViewModal origin/visibleRef guards, SyncProgress
         false
       );
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { persistDiscoveredPanoptoFolders, isTokenAuthError } = require('@/services/backgroundSync');
+      const {
+        persistDiscoveredPanoptoFolders,
+        getCachedDiscoveredPanoptoFolders,
+        isTokenAuthError,
+      } = require('@/services/backgroundSync');
       const merged = persistDiscoveredPanoptoFolders({
         '': 'bad-empty',
         '   ': 'bad-ws',
@@ -1087,8 +1101,8 @@ describe('M2 Iteration 2: SsoWebViewModal origin/visibleRef guards, SyncProgress
       });
       expect(settingsMod.getLocalSettingsSnapshot().coursesPanoptoMap).toEqual({
         101: 'manual-101',
-        202: 'valid-folder-202',
       });
+      expect(getCachedDiscoveredPanoptoFolders()[202]).toBe('valid-folder-202');
 
       expect(isTokenAuthError('Invalid token')).toBe(true);
       expect(isTokenAuthError('invalidtoken')).toBe(true);

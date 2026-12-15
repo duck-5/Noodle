@@ -32,6 +32,7 @@ import {
   doesRecordingMatchStaffEntries,
   extractPanoptoFolderId,
   formatFileSize,
+  formatRecordingDuration,
   formatSafeCourseDisplayName,
   getZoomMeetingKey,
   hasGracePeriod,
@@ -1771,10 +1772,7 @@ export default function CourseDetailScreen() {
       const isHostTracked =
         Boolean(rec.host) &&
         doesRecordingMatchStaffEntries({ host: rec.host }, courseStaffEntries);
-      const durationMin =
-        rec.durationSeconds && rec.durationSeconds > 0
-          ? Math.round(rec.durationSeconds / 60)
-          : null;
+      const durationLabel = formatRecordingDuration(rec.durationSeconds);
 
       return (
         <View
@@ -1826,9 +1824,9 @@ export default function CourseDetailScreen() {
                   {rec.publishedDate}
                 </Text>
               ) : null}
-              {durationMin ? (
+              {durationLabel ? (
                 <Text style={[styles.mediaDateText, { color: theme.textSecondary }]}>
-                  {t('time_limit_minutes', { minutes: durationMin })}
+                  {durationLabel}
                 </Text>
               ) : null}
             </View>
@@ -1848,28 +1846,30 @@ export default function CourseDetailScreen() {
               <Text style={[styles.mediaSubText, { color: theme.textSecondary }]}>
                 {t('host_label')}: {rec.host}
               </Text>
-              <Pressable
-                onPress={() => toggleTrackedHost(logicalCourseId, rec.host!, rec.type).catch(() => {})}
-                style={({ pressed }) => [
-                  styles.hostTrackChip,
-                  {
-                    backgroundColor: isHostTracked ? `${theme.secondary}22` : theme.backgroundElement,
-                    borderColor: isHostTracked ? theme.secondary : theme.border,
-                    flexDirection: rowDir,
-                    opacity: pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                {isHostTracked ? <CheckIcon size={11} color={theme.secondary} /> : null}
-                <Text
-                  style={[
-                    styles.hostTrackChipText,
-                    { color: isHostTracked ? theme.secondary : theme.textSecondary },
+              {!isHostTracked ? (
+                <Pressable
+                  onPress={() => toggleTrackedHost(logicalCourseId, rec.host!, rec.type).catch(() => {})}
+                  accessibilityLabel={t('track_this_host_tooltip')}
+                  style={({ pressed }) => [
+                    styles.hostTrackChip,
+                    {
+                      backgroundColor: theme.backgroundElement,
+                      borderColor: theme.border,
+                      flexDirection: rowDir,
+                      opacity: pressed ? 0.7 : 1,
+                    },
                   ]}
                 >
-                  {isHostTracked ? t('tracking_host') : t('track_this_host')}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.hostTrackChipText,
+                      { color: theme.textSecondary },
+                    ]}
+                  >
+                    {t('unfollowed_host_badge')}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
 
@@ -1909,8 +1909,8 @@ export default function CourseDetailScreen() {
                 },
               ]}
             >
-              <ExternalLinkIcon size={12} color="#ffffff" />
-              <Text style={[styles.smallActionBtnText, { color: '#ffffff' }]}>
+              <ExternalLinkIcon size={12} color={theme.onPrimary} />
+              <Text style={[styles.smallActionBtnText, { color: theme.onPrimary }]}>
                 {t('watch_recording')}
               </Text>
             </Pressable>
@@ -2164,7 +2164,7 @@ export default function CourseDetailScreen() {
                         <Text
                           style={[
                             styles.roleTogglePillText,
-                            { color: entry.role === 'Lecture' ? '#ffffff' : theme.textSecondary },
+                            { color: entry.role === 'Lecture' ? theme.onPrimary : theme.textSecondary },
                           ]}
                         >
                           {isRtl ? 'הרצאה' : 'Lecture'}
@@ -2186,7 +2186,7 @@ export default function CourseDetailScreen() {
                             styles.roleTogglePillText,
                             {
                               color:
-                                entry.role === 'Recitation' ? '#ffffff' : theme.textSecondary,
+                                entry.role === 'Recitation' ? theme.onSecondary : theme.textSecondary,
                             },
                           ]}
                         >
@@ -2265,7 +2265,10 @@ export default function CourseDetailScreen() {
                       },
                     ]}
                   >
-                    <PlusIcon size={14} color="#ffffff" />
+                    <PlusIcon
+                      size={14}
+                      color={newHostName.trim() ? theme.onPrimary : theme.textSecondary}
+                    />
                   </Pressable>
                 </View>
               </View>
@@ -2543,7 +2546,7 @@ export default function CourseDetailScreen() {
                     {
                       color:
                         activeTopSectionId === null && activeOrphanSectionKey === null
-                          ? '#ffffff'
+                          ? getReadableTextColor(courseColor)
                           : theme.text,
                     },
                   ]}
@@ -2574,7 +2577,7 @@ export default function CourseDetailScreen() {
                     <Text
                       style={[
                         styles.navChipText,
-                        { color: isActive ? '#ffffff' : theme.text },
+                        { color: isActive ? getReadableTextColor(courseColor) : theme.text },
                       ]}
                     >
                       {sec.name}
@@ -2604,7 +2607,7 @@ export default function CourseDetailScreen() {
                     <Text
                       style={[
                         styles.navChipText,
-                        { color: isActive ? '#ffffff' : theme.text },
+                        { color: isActive ? getReadableTextColor(courseColor) : theme.text },
                       ]}
                     >
                       {b.displayTitle}
@@ -2655,7 +2658,12 @@ export default function CourseDetailScreen() {
                     <Text
                       style={[
                         styles.subNavChipText,
-                        { color: activeSubSectionId === null ? '#ffffff' : theme.text },
+                        {
+                          color:
+                            activeSubSectionId === null
+                              ? getReadableTextColor(courseColor)
+                              : theme.text,
+                        },
                       ]}
                     >
                       {isRtl ? 'כל תתי-הנושאים' : 'All Subtopics'}
@@ -2679,7 +2687,7 @@ export default function CourseDetailScreen() {
                         <Text
                           style={[
                             styles.subNavChipText,
-                            { color: isActive ? '#ffffff' : theme.text },
+                            { color: isActive ? getReadableTextColor(courseColor) : theme.text },
                           ]}
                         >
                           {sub.name}
@@ -3206,7 +3214,7 @@ export default function CourseDetailScreen() {
                       numberOfLines={1}
                       style={[
                         styles.segmentText,
-                        { color: active ? '#ffffff' : theme.textSecondary },
+                        { color: active ? getReadableTextColor(courseColor) : theme.textSecondary },
                       ]}
                     >
                       {seg.label}

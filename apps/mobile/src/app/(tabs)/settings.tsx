@@ -5,6 +5,7 @@ import {
   Image,
   KeyboardAvoidingView,
   Linking,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -28,6 +29,7 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
   ClockIcon,
+  CloseIcon,
   CoffeeIcon,
   CourseIcon,
   DownloadIcon,
@@ -79,7 +81,7 @@ import {
 
 const SYNC_INTERVAL_OPTIONS = [15, 30, 60, 120] as const;
 
-type PanoptoStartPreset = '1w' | '2w' | 'all';
+type PanoptoStartPreset = 'today' | '1w' | '2w' | '30d' | 'all';
 
 function resolvePanoptoStartPreset(dateStr: string | null): PanoptoStartPreset | 'custom' {
   if (!dateStr) return 'all';
@@ -89,8 +91,11 @@ function resolvePanoptoStartPreset(dateStr: string | null): PanoptoStartPreset |
   const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
   const targetUtc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   const diffDays = Math.round((todayUtc - targetUtc) / (24 * 60 * 60 * 1000));
-  if (diffDays >= 0 && diffDays <= 10) return '1w';
-  if (diffDays >= 11 && diffDays <= 21) return '2w';
+  if (diffDays < 0) return 'custom';
+  if (diffDays === 0) return 'today';
+  if (diffDays >= 6 && diffDays <= 8) return '1w';
+  if (diffDays >= 13 && diffDays <= 15) return '2w';
+  if (diffDays >= 29 && diffDays <= 31) return '30d';
   return 'custom';
 }
 
@@ -223,6 +228,7 @@ export default function SettingsScreen() {
   const { isLandscapeTablet } = useResponsiveLayout();
   const {
     themeMode,
+    effectiveThemeName,
     theme,
     language,
     isRtl,
@@ -256,6 +262,8 @@ export default function SettingsScreen() {
   // Modal state
   const [manageCoursesVisible, setManageCoursesVisible] = useState<boolean>(false);
   const [panoptoSsoVisible, setPanoptoSsoVisible] = useState<boolean>(false);
+  const [feedbackModalVisible, setFeedbackModalVisible] = useState<boolean>(false);
+  const [diagnosticsCopiedNotice, setDiagnosticsCopiedNotice] = useState<boolean>(false);
   const [panoptoEnablePromptOpen, setPanoptoEnablePromptOpen] = useState<boolean>(false);
   const [panoptoEnablePreset, setPanoptoEnablePreset] = useState<PanoptoStartPreset>('2w');
 
@@ -384,45 +392,88 @@ export default function SettingsScreen() {
 
   const handlePanoptoStartPresetChange = useCallback(
     async (preset: PanoptoStartPreset) => {
+      const prevDate = settings.panoptoSyncFromDate ?? null;
       const nextVal =
-        preset === '1w'
-          ? computePanoptoDateDaysAgo(7)
-          : preset === '2w'
-            ? computePanoptoDateDaysAgo(14)
-            : null;
+        preset === 'today'
+          ? computePanoptoDateDaysAgo(0)
+          : preset === '1w'
+            ? computePanoptoDateDaysAgo(7)
+            : preset === '2w'
+              ? computePanoptoDateDaysAgo(14)
+              : preset === '30d'
+                ? computePanoptoDateDaysAgo(30)
+                : null;
       await updateSetting('panoptoSyncFromDate', nextVal);
-      if (settings.panoptoEnabled) {
-        triggerSync({ manual: false }).catch(() => {});
+      if (!settings.panoptoEnabled) return;
+
+      // Restricting cutoff filters locally without network sync; widening triggers scoped recordings sync
+      const becameMoreRestrictive =
+        nextVal !== null && (prevDate === null || nextVal > prevDate);
+      const changed = prevDate !== nextVal;
+      if (changed && !becameMoreRestrictive) {
+        triggerSync({ manual: false, scope: 'recordings' }).catch(() => {});
       }
     },
-    [settings.panoptoEnabled, triggerSync, updateSetting]
+    [settings.panoptoEnabled, settings.panoptoSyncFromDate, triggerSync, updateSetting]
   );
 
   const handlePanoptoToggle = useCallback(
     (nextVal: boolean) => {
       if (nextVal && !settings.panoptoEnabled) {
-        setPanoptoEnablePreset('2w');
+        setPanoptoEnablePreset(activePanoptoPreset !== 'custom' ? activePanoptoPreset : '2w');
         setPanoptoEnablePromptOpen(true);
         return;
       }
       setPanoptoEnablePromptOpen(false);
       updateSetting('panoptoEnabled', false).catch(() => {});
     },
-    [settings.panoptoEnabled, updateSetting]
+    [activePanoptoPreset, settings.panoptoEnabled, updateSetting]
   );
 
   const handleConfirmEnablePanopto = useCallback(async () => {
     const nextVal =
-      panoptoEnablePreset === '1w'
-        ? computePanoptoDateDaysAgo(7)
-        : panoptoEnablePreset === '2w'
-          ? computePanoptoDateDaysAgo(14)
-          : null;
+      panoptoEnablePreset === 'today'
+        ? computePanoptoDateDaysAgo(0)
+        : panoptoEnablePreset === '1w'
+          ? computePanoptoDateDaysAgo(7)
+          : panoptoEnablePreset === '2w'
+            ? computePanoptoDateDaysAgo(14)
+            : panoptoEnablePreset === '30d'
+              ? computePanoptoDateDaysAgo(30)
+              : null;
     setPanoptoEnablePromptOpen(false);
     await updateSetting('panoptoSyncFromDate', nextVal);
     await updateSetting('panoptoEnabled', true);
-    triggerSync({ manual: false }).catch(() => {});
+    triggerSync({ manual: false, scope: 'recordings' }).catch(() => {});
   }, [panoptoEnablePreset, triggerSync, updateSetting]);
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    const diagnostics = [
+      `Noodle Mobile v${getInstalledAppVersion()}`,
+      `Platform: ${Platform.OS} (${Platform.Version})`,
+      `Theme: ${settings.theme} | Language: ${settings.language}`,
+      `Tracked courses: ${settings.trackedCourseIds.length}`,
+      `Assignments: ${syncResult.assignments?.length || 0} | Recordings: ${syncResult.recordings?.length || 0}`,
+      `Panopto enabled: ${settings.panoptoEnabled} (from: ${settings.panoptoSyncFromDate ?? 'all'})`,
+      `Sync interval: ${settings.syncIntervalMinutes}m`,
+    ].join('\n');
+
+    if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(diagnostics);
+        setDiagnosticsCopiedNotice(true);
+        setTimeout(() => setDiagnosticsCopiedNotice(false), 2500);
+        return;
+      } catch {
+        // Fallback to Share below
+      }
+    }
+    // Dismiss modal first on native so iOS UIActivityViewController never collides with an active RN Modal
+    setFeedbackModalVisible(false);
+    setTimeout(() => {
+      Share.share({ message: diagnostics }).catch(() => {});
+    }, Platform.OS === 'ios' ? 250 : 50);
+  }, [settings, syncResult.assignments, syncResult.recordings]);
 
   const handleSaveClientId = useCallback((val: string) => {
     setCustomClientId(val);
@@ -809,13 +860,20 @@ export default function SettingsScreen() {
         <View
           style={[
             styles.card,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            {
+              backgroundColor: theme.backgroundElement,
+              borderColor: theme.border,
+              borderLeftWidth: isRtl ? 1 : 4,
+              borderRightWidth: isRtl ? 4 : 1,
+              borderLeftColor: isRtl ? theme.border : theme.primary,
+              borderRightColor: isRtl ? theme.primary : theme.border,
+            },
           ]}
         >
           <View style={[styles.cardTitleRow, { flexDirection: rowDir }]}>
             <PaletteIcon size={18} color={theme.primary} />
             <Text style={[styles.cardTitle, { color: theme.text, textAlign }]}>
-              {isRtl ? 'מראה ושפה' : 'Appearance & Language'}
+              {t('settings_appearance_title')}
             </Text>
           </View>
 
@@ -956,6 +1014,41 @@ export default function SettingsScreen() {
                 handleYellowDaysChange(v).catch(() => {});
               }
             )}
+            <View testID="thresholds-live-preview" style={[styles.thresholdPreviewRow, { flexDirection: rowDir }]}>
+              <View style={[styles.thresholdPreviewBadge, { backgroundColor: `${theme.secondary}22`, borderColor: `${theme.secondary}55` }]}>
+                <Text
+                  style={[
+                    styles.thresholdPreviewText,
+                    { color: effectiveThemeName === 'light' ? '#047857' : theme.secondary },
+                  ]}
+                >
+                  {t('thresholds_preview_green', { days: settings.dueDateGreenDays })}
+                </Text>
+              </View>
+              <View style={[styles.thresholdPreviewBadge, { backgroundColor: `${theme.warning}22`, borderColor: `${theme.warning}55` }]}>
+                <Text
+                  style={[
+                    styles.thresholdPreviewText,
+                    { color: effectiveThemeName === 'light' ? '#b45309' : theme.warning },
+                  ]}
+                >
+                  {t('thresholds_preview_yellow', {
+                    yellow: settings.dueDateYellowDays,
+                    green: settings.dueDateGreenDays,
+                  })}
+                </Text>
+              </View>
+              <View style={[styles.thresholdPreviewBadge, { backgroundColor: `${theme.danger}22`, borderColor: `${theme.danger}55` }]}>
+                <Text
+                  style={[
+                    styles.thresholdPreviewText,
+                    { color: effectiveThemeName === 'light' ? '#b91c1c' : theme.danger },
+                  ]}
+                >
+                  {t('thresholds_preview_red', { days: settings.dueDateYellowDays })}
+                </Text>
+              </View>
+            </View>
           </View>
         </View>
 
@@ -963,13 +1056,20 @@ export default function SettingsScreen() {
         <View
           style={[
             styles.card,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            {
+              backgroundColor: theme.backgroundElement,
+              borderColor: theme.border,
+              borderLeftWidth: isRtl ? 1 : 4,
+              borderRightWidth: isRtl ? 4 : 1,
+              borderLeftColor: isRtl ? theme.border : theme.secondary,
+              borderRightColor: isRtl ? theme.secondary : theme.border,
+            },
           ]}
         >
           <View style={[styles.cardTitleRow, { flexDirection: rowDir }]}>
-            <CourseIcon size={18} color={theme.primary} />
+            <CourseIcon size={18} color={theme.secondary} />
             <Text style={[styles.cardTitle, { color: theme.text, textAlign }]}>
-              {isRtl ? 'קורסים וסנכרון' : 'Courses & Sync'}
+              {t('settings_courses_sync_title')}
             </Text>
           </View>
 
@@ -1103,8 +1203,10 @@ export default function SettingsScreen() {
               <View style={[styles.pillGroup, { flexDirection: rowDir }]}>
                 {(
                   [
+                    { id: 'today', label: t('panopto_start_today') },
                     { id: '1w', label: t('panopto_start_1w') },
                     { id: '2w', label: t('panopto_start_2w') },
+                    { id: '30d', label: t('panopto_start_30d') },
                     { id: 'all', label: t('panopto_start_all') },
                   ] as const
                 ).map((opt) => {
@@ -1218,8 +1320,10 @@ export default function SettingsScreen() {
               <View style={[styles.pillGroup, { flexDirection: rowDir }]}>
                 {(
                   [
+                    { id: 'today', testID: 'panopto-start-today', label: t('panopto_start_today') },
                     { id: '1w', testID: 'panopto-start-1w', label: t('panopto_start_1w') },
                     { id: '2w', testID: 'panopto-start-2w', label: t('panopto_start_2w') },
+                    { id: '30d', testID: 'panopto-start-30d', label: t('panopto_start_30d') },
                     { id: 'all', testID: 'panopto-start-all', label: t('panopto_start_all') },
                   ] as const
                 ).map((opt) => {
@@ -1380,19 +1484,19 @@ export default function SettingsScreen() {
             }}
             onBlur={() => {
               if (listNameDraft !== null) {
-                const committed = listNameDraft.trim() || 'University';
+                const committed = listNameDraft.trim() || 'Noodle';
                 updateSetting('googleTasksListName', committed).catch(() => {});
                 setListNameDraft(null);
               }
             }}
             onSubmitEditing={() => {
               if (listNameDraft !== null) {
-                const committed = listNameDraft.trim() || 'University';
+                const committed = listNameDraft.trim() || 'Noodle';
                 updateSetting('googleTasksListName', committed).catch(() => {});
                 setListNameDraft(null);
               }
             }}
-            placeholder="University"
+            placeholder="Noodle"
             placeholderTextColor={theme.placeholder}
             style={[
               styles.textInput,
@@ -1692,13 +1796,20 @@ export default function SettingsScreen() {
         <View
           style={[
             styles.card,
-            { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            {
+              backgroundColor: theme.backgroundElement,
+              borderColor: theme.border,
+              borderLeftWidth: isRtl ? 1 : 4,
+              borderRightWidth: isRtl ? 4 : 1,
+              borderLeftColor: isRtl ? theme.border : theme.warning,
+              borderRightColor: isRtl ? theme.warning : theme.border,
+            },
           ]}
         >
           <View style={[styles.cardTitleRow, { flexDirection: rowDir }]}>
-            <FlaskIcon size={18} color={theme.primary} />
+            <FlaskIcon size={18} color={theme.warning} />
             <Text style={[styles.cardTitle, { color: theme.text, textAlign }]}>
-              {isRtl ? 'מצב הדגמה וסיור מודרך' : 'Demo & Guided Tour'}
+              {t('settings_demo_tour_title')}
             </Text>
           </View>
 
@@ -1880,9 +1991,30 @@ export default function SettingsScreen() {
                 <ShareIcon size={14} color="#10b981" />
               </View>
               <Text style={[styles.aboutLinkText, { color: theme.text }]}>
-                {isRtl ? 'דוא״ל לתמיכה' : 'Email Support'}
+                {t('settings_email_support')}
               </Text>
               <ExternalLinkIcon size={12} color={theme.textSecondary} />
+            </Pressable>
+
+            <Pressable
+              testID="settings-send-feedback-btn"
+              onPress={() => setFeedbackModalVisible(true)}
+              style={({ pressed }) => [
+                styles.aboutLinkBtn,
+                {
+                  backgroundColor: theme.background,
+                  borderColor: theme.border,
+                  flexDirection: rowDir,
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}
+            >
+              <View style={[styles.aboutLinkIconWrap, { backgroundColor: `${theme.primary}22` }]}>
+                <InfoIcon size={14} color={theme.primary} />
+              </View>
+              <Text style={[styles.aboutLinkText, { color: theme.text }]}>
+                {t('send_feedback_btn')}
+              </Text>
             </Pressable>
 
             {Platform.OS !== 'web' && (
@@ -2076,6 +2208,84 @@ export default function SettingsScreen() {
         visible={manageCoursesVisible}
         onClose={() => setManageCoursesVisible(false)}
       />
+
+      <Modal
+        visible={feedbackModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFeedbackModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setFeedbackModalVisible(false)} />
+          <View
+            testID="feedback-modal"
+            style={[
+              styles.feedbackModalCard,
+              { backgroundColor: theme.backgroundElement, borderColor: theme.border },
+            ]}
+          >
+            <View style={[styles.feedbackHeaderRow, { flexDirection: rowDir }]}>
+              <Text style={[styles.cardTitle, { color: theme.text, flex: 1, textAlign }]}>
+                {t('send_feedback_title')}
+              </Text>
+              <Pressable
+                onPress={() => setFeedbackModalVisible(false)}
+                style={[styles.feedbackCloseBtn, { backgroundColor: theme.backgroundSelected }]}
+              >
+                <CloseIcon size={15} color={theme.text} />
+              </Pressable>
+            </View>
+            <Text style={[styles.cardDesc, { color: theme.textSecondary, textAlign }]}>
+              {t('send_feedback_desc')}
+            </Text>
+            <View style={{ gap: 8 }}>
+              <Pressable
+                onPress={() => handleCopyDiagnostics().catch(() => {})}
+                style={({ pressed }) => [
+                  styles.secondaryActionBtn,
+                  {
+                    backgroundColor: theme.background,
+                    borderColor: theme.border,
+                    flexDirection: rowDir,
+                    opacity: pressed ? 0.75 : 1,
+                  },
+                ]}
+              >
+                <ShareIcon size={15} color={theme.primary} />
+                <Text style={[styles.secondaryActionText, { color: theme.text }]}>
+                  {Platform.OS === 'web'
+                    ? diagnosticsCopiedNotice
+                      ? t('diagnostics_copied')
+                      : t('copy_diagnostics_btn')
+                    : t('share_diagnostics_btn')}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() =>
+                  Linking.openURL('mailto:noodle.d3v@gmail.com?subject=Noodle%20Mobile%20Feedback').catch(
+                    () => {
+                      Alert.alert(t('send_feedback_title'), 'noodle.d3v@gmail.com');
+                    }
+                  )
+                }
+                style={({ pressed }) => [
+                  styles.primaryActionBtn,
+                  {
+                    backgroundColor: theme.primary,
+                    flexDirection: rowDir,
+                    opacity: pressed ? 0.75 : 1,
+                  },
+                ]}
+              >
+                <ExternalLinkIcon size={15} color={theme.onPrimary} />
+                <Text style={[styles.primaryActionText, { color: theme.onPrimary }]}>
+                  {t('email_feedback_btn')}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <SsoWebViewModal
         visible={panoptoSsoVisible}
@@ -2488,5 +2698,47 @@ const styles = StyleSheet.create({
   dangerBtnText: {
     fontSize: 14,
     fontWeight: '700',
+  },
+  thresholdPreviewRow: {
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 6,
+  },
+  thresholdPreviewBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  thresholdPreviewText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  feedbackModalCard: {
+    width: '100%',
+    maxWidth: 440,
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 18,
+    gap: 12,
+  },
+  feedbackHeaderRow: {
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  feedbackCloseBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

@@ -17,9 +17,11 @@ export const Colors = {
     primary: '#4f46e5',
     onPrimary: '#ffffff',
     secondary: '#10b981',
+    onSecondary: '#052e16',
     warning: '#f59e0b',
     onWarning: '#1c1208',
     danger: '#ef4444',
+    onDanger: '#ffffff',
     border: '#cbd5e1',
     placeholder: '#94a3b8',
   },
@@ -32,9 +34,11 @@ export const Colors = {
     primary: '#6366f1',
     onPrimary: '#ffffff',
     secondary: '#10b981',
+    onSecondary: '#052e16',
     warning: '#f59e0b',
     onWarning: '#1c1208',
     danger: '#ef4444',
+    onDanger: '#ffffff',
     border: 'rgba(255, 255, 255, 0.08)',
     placeholder: '#64748b',
   },
@@ -47,26 +51,30 @@ export const Colors = {
     primary: '#c27044',
     onPrimary: '#ffffff',
     secondary: '#48785e',
+    onSecondary: '#ffffff',
     warning: '#b36b1d',
     onWarning: '#1c1208',
     danger: '#b33c30',
+    onDanger: '#ffffff',
     border: 'rgba(194, 112, 68, 0.18)',
     placeholder: '#8d93ab',
   },
   coffee: {
-    text: '#fbf6f0',
-    background: '#14100d',
-    backgroundElement: '#1e1814',
-    backgroundSelected: '#2c231e',
-    textSecondary: '#d0c3b6',
-    primary: '#d4a373',
-    onPrimary: '#14100d',
-    secondary: '#10b981',
-    warning: '#f59e0b',
-    onWarning: '#1c1208',
-    danger: '#ef4444',
-    border: 'rgba(212, 163, 115, 0.18)',
-    placeholder: '#9a8a7c',
+    text: '#fdf8f3',
+    background: '#15100c',
+    backgroundElement: '#221914',
+    backgroundSelected: '#2e231c',
+    textSecondary: '#d7c5b4',
+    primary: '#e09f5a',
+    onPrimary: '#1a120c',
+    secondary: '#22c55e',
+    onSecondary: '#0b2615',
+    warning: '#fbbf24',
+    onWarning: '#1a120c',
+    danger: '#f87171',
+    onDanger: '#1f0b0b',
+    border: 'rgba(224, 159, 90, 0.24)',
+    placeholder: '#9e8a78',
   },
 } as const;
 
@@ -98,16 +106,7 @@ export function getEffectiveThemeName(
   dayEnd: number = 17,
   systemScheme?: 'light' | 'dark' | null
 ): ActiveThemeName {
-  if (mode === 'noodle' || mode === 'coffee' || mode === 'dark' || mode === 'light') {
-    return mode;
-  }
-  if (mode === 'system') {
-    return systemScheme === 'dark' ? 'dark' : 'light';
-  }
-  if (mode === 'time') {
-    return getEffectiveTheme('time', dayStart, dayEnd);
-  }
-  return 'noodle';
+  return getEffectiveTheme(mode, dayStart, dayEnd, undefined, systemScheme);
 }
 
 export function getThemeColors(

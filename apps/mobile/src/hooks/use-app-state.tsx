@@ -17,6 +17,7 @@ import {
   PanoptoRecordingType,
   SyncProgressState,
   SyncResult,
+  SyncScope,
   buildSafeCourseDisplayNameMap,
   expandTrackedCourseIds,
   formatSafeCourseDisplayName,
@@ -46,6 +47,7 @@ import {
 } from '@/services/auth';
 import {
   isTokenAuthError,
+  migrateLegacyDiscoveredPanoptoFolders,
   registerBackgroundSyncTask,
   triggerForegroundSync,
   unregisterBackgroundSyncTask,
@@ -57,6 +59,7 @@ import {
   getPreference,
   getTrackedCourses,
   loadSyncResultFromDatabase,
+  pruneRecordingsByStartDate,
   removePreference,
   saveSyncResultToDatabase,
   saveTrackedCourses,
@@ -162,7 +165,7 @@ export interface AppStateContextValue {
     colors?: Record<number, string>,
     hideLabAssignmentsForCourseIds?: number[]
   ) => Promise<void>;
-  triggerSync: (options?: { manual?: boolean }) => Promise<SyncResult | null>;
+  triggerSync: (options?: { manual?: boolean; scope?: SyncScope }) => Promise<SyncResult | null>;
   toggleAssignmentDone: (uid: string) => Promise<void>;
   toggleAssignmentHidden: (uid: string, forceUnhide?: boolean) => Promise<void>;
   bulkSetCourseAssignmentsHidden: (
@@ -393,6 +396,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const [syncWindowVisible, setSyncWindowVisible] = useState<boolean>(false);
   const [syncWindowCollapsed, setSyncWindowCollapsed] = useState<boolean>(false);
   const [tourStep, setTourStepState] = useState<number>(-1);
+  const [tourAutoStartTick, setTourAutoStartTick] = useState<number>(0);
   const [settings, setSettingsState] = useState<MobileAppSettings>(DEFAULT_MOBILE_SETTINGS);
   const [userFullname, setUserFullname] = useState<string>('');
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
@@ -401,6 +405,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const syncResultRef = useRef<SyncResult>(EMPTY_SYNC_RESULT);
   const enrolledCoursesRef = useRef<MoodleCourse[]>([]);
   const activeSyncPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
+  const activeSyncScopeRef = useRef<SyncScope | null>(null);
+  const activeSyncPanoptoEnabledRef = useRef<boolean>(false);
+  const pendingSyncScopeRef = useRef<SyncScope | null>(null);
+  const pendingFollowUpPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
+  const tourAutoStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionGenerationRef = useRef<number>(0);
   const lastProgressEmitRef = useRef<{ ts: number; stage: string; percent: number }>({
     ts: 0,
@@ -653,20 +662,75 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     [updateEnrolledCoursesState]
   );
 
-  const triggerSync = useCallback(async (_options?: { manual?: boolean }): Promise<SyncResult | null> => {
+  const triggerSync = useCallback(async (options?: { manual?: boolean; scope?: SyncScope }): Promise<SyncResult | null> => {
+    const requestedScope: SyncScope = options?.scope || 'all';
+
     if (activeSyncPromiseRef.current) {
-      return activeSyncPromiseRef.current;
+      const activeScope = activeSyncScopeRef.current || 'all';
+      const activePanoptoEnabled = activeSyncPanoptoEnabledRef.current;
+      const nowPanoptoEnabled = settingsRef.current.panoptoEnabled;
+      const panoptoJustEnabled = nowPanoptoEnabled && !activePanoptoEnabled;
+      const recordingsActuallyRan =
+        activeScope === 'recordings' || (activeScope === 'all' && activePanoptoEnabled);
+      const recordingsCovered = !panoptoJustEnabled && recordingsActuallyRan;
+      const assignmentsCovered = activeScope === 'all' || activeScope === 'assignments';
+      const allCovered = activeScope === 'all' && !panoptoJustEnabled;
+
+      const isCovered =
+        requestedScope === 'recordings'
+          ? recordingsCovered
+          : requestedScope === 'assignments'
+            ? assignmentsCovered
+            : allCovered;
+
+      if (isCovered) {
+        return activeSyncPromiseRef.current;
+      }
+
+      // Queue follow-up sync covering the unfulfilled scope once the in-flight sync finishes
+      const prevPending = pendingSyncScopeRef.current;
+      if (!prevPending) {
+        pendingSyncScopeRef.current = requestedScope;
+      } else if (prevPending !== requestedScope) {
+        pendingSyncScopeRef.current = 'all';
+      }
+
+      if (pendingFollowUpPromiseRef.current) {
+        return pendingFollowUpPromiseRef.current;
+      }
+
+      const genAtQueue = sessionGenerationRef.current;
+      const activeSync = activeSyncPromiseRef.current;
+      let followUpPromise: Promise<SyncResult | null> | null = null;
+      followUpPromise = (async () => {
+        await activeSync.catch(() => null);
+        if (pendingFollowUpPromiseRef.current === followUpPromise) {
+          pendingFollowUpPromiseRef.current = null;
+        }
+        if (sessionGenerationRef.current !== genAtQueue) return null;
+        const queuedScope = pendingSyncScopeRef.current;
+        if (queuedScope) {
+          pendingSyncScopeRef.current = null;
+          return triggerSync({ manual: options?.manual, scope: queuedScope });
+        }
+        return syncResultRef.current;
+      })();
+      pendingFollowUpPromiseRef.current = followUpPromise;
+      return followUpPromise;
     }
 
+    const scope: SyncScope = requestedScope;
     const gen = sessionGenerationRef.current;
     lastProgressEmitRef.current = { ts: 0, stage: '', percent: -1 };
+    activeSyncScopeRef.current = scope;
+    activeSyncPanoptoEnabledRef.current = settingsRef.current.panoptoEnabled;
 
     const runPromise = (async () => {
       setIsSyncing(true);
       setSyncError(null);
       setSyncProgress({
         percent: 1,
-        stage: 'init',
+        stage: scope === 'recordings' ? 'panopto' : 'init',
         message: 'Starting sync...',
         coursesCompleted: 0,
         totalCourses: 0,
@@ -692,13 +756,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             if (sessionGenerationRef.current !== gen) return;
             const merged = mergePartialSyncResult(syncResultRef.current, partial);
             updateSyncResultState(merged);
-            if (
-              partial.discoveredPanoptoFolders &&
-              Object.keys(partial.discoveredPanoptoFolders).length > 0
-            ) {
-              updateSettingsState(getLocalSettingsSnapshot());
-            }
-          }
+          },
+          scope
         );
 
         if (sessionGenerationRef.current !== gen) {
@@ -737,6 +796,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           setSyncWindowVisible(false);
           setSyncWindowCollapsed(false);
           activeSyncPromiseRef.current = null;
+          activeSyncScopeRef.current = null;
         }
       }
     })();
@@ -751,6 +811,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
     const bootstrap = async () => {
       try {
+        if (typeof migrateLegacyDiscoveredPanoptoFolders === 'function') {
+          migrateLegacyDiscoveredPanoptoFolders();
+        }
         const localSettings = getLocalSettingsSnapshot();
         if (!cancelled) updateSettingsState(localSettings);
 
@@ -1083,6 +1146,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       colors?: Record<number, string>,
       hideLabAssignmentsForCourseIds?: number[]
     ): Promise<void> => {
+      const genAtOnboarding = sessionGenerationRef.current;
       await saveCoursesConfiguration(selectedIds, nicknames, colors);
       applyDefaultPanoptoStartDateForNewUser();
       updateSettingsState(getLocalSettingsSnapshot());
@@ -1098,6 +1162,21 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         for (const cid of hideLabAssignmentsForCourseIds) {
           await bulkSetCourseAssignmentsHidden(cid, true, { exactCourseOnly: true });
         }
+      }
+      // Mark tour eligible for auto-start only for genuinely newly onboarded users,
+      // AFTER first sync and lab-hiding have completed so step previews reflect final state,
+      // and yield briefly so router.replace('/(tabs)') settles before opening the tour modal.
+      if (sessionGenerationRef.current === genAtOnboarding && getPreference('tour_completed') !== 'true') {
+        setPreference('tour_pending_auto_start', 'true');
+        if (tourAutoStartTimerRef.current) {
+          clearTimeout(tourAutoStartTimerRef.current);
+        }
+        tourAutoStartTimerRef.current = setTimeout(() => {
+          tourAutoStartTimerRef.current = null;
+          if (sessionGenerationRef.current === genAtOnboarding) {
+            setTourAutoStartTick((c) => c + 1);
+          }
+        }, 350);
       }
     },
     [bulkSetCourseAssignmentsHidden, saveCoursesConfiguration, triggerSync, updateSettingsState]
@@ -1395,8 +1474,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (key === 'notificationsEnabled') {
         scheduleDeadlineNotifications(syncResultRef.current.assignments).catch(() => {});
       }
+      if (key === 'panoptoSyncFromDate' && typeof value === 'string' && value.trim()) {
+        const removed = pruneRecordingsByStartDate(value);
+        if (removed > 0) {
+          const refreshed = normalizeSyncResultShape(loadSyncResultFromDatabase());
+          updateSyncResultState(refreshed);
+        }
+      }
     },
-    [refreshPreferences, updateSettingsState]
+    [refreshPreferences, updateSettingsState, updateSyncResultState]
   );
 
   const addMockCourse = useCallback(async (): Promise<void> => {
@@ -1554,6 +1640,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     // Invalidate any in-flight sync so it discards stale results upon resolving
     sessionGenerationRef.current += 1;
     activeSyncPromiseRef.current = null;
+    activeSyncScopeRef.current = null;
+    pendingSyncScopeRef.current = null;
+    pendingFollowUpPromiseRef.current = null;
+    if (tourAutoStartTimerRef.current) {
+      clearTimeout(tourAutoStartTimerRef.current);
+      tourAutoStartTimerRef.current = null;
+    }
     resetSettingsSyncThrottle();
     await unregisterBackgroundSyncTask().catch(() => {});
 
@@ -1585,6 +1678,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       'onboarding_completed',
       'settings_timestamps',
       'remember_me',
+      'tour_completed',
+      'tour_pending_auto_start',
+      'discovered_panopto_folders_cache',
     ];
     for (const key of userPrefsToClear) {
       try {
@@ -1611,7 +1707,54 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const startTour = useCallback(() => setTourStepState(0), []);
   const setTourStep = useCallback((step: number) => setTourStepState(step), []);
-  const stopTour = useCallback(() => setTourStepState(-1), []);
+  const stopTour = useCallback(() => {
+    setTourStepState(-1);
+    removePreference('tour_pending_auto_start');
+    setPreference('tour_completed', 'true');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (tourAutoStartTimerRef.current) {
+        clearTimeout(tourAutoStartTimerRef.current);
+        tourAutoStartTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Auto-start tour once for newly onboarded users after real synced items arrive
+  useEffect(() => {
+    if (!isInitialized || !isAuthenticated || !hasCompletedOnboarding || isSyncing) {
+      return;
+    }
+    if (tourStep >= 0) return;
+    if (getPreference('tour_pending_auto_start') !== 'true') return;
+    if (getPreference('tour_completed') === 'true') {
+      removePreference('tour_pending_auto_start');
+      return;
+    }
+
+    const hasItems =
+      (syncResult.assignments?.length || 0) > 0 ||
+      (syncResult.recordings?.length || 0) > 0 ||
+      (syncResult.files?.length || 0) > 0;
+    if (!hasItems || !lastSyncedAt) return;
+
+    removePreference('tour_pending_auto_start');
+    setPreference('tour_completed', 'true');
+    setTourStepState(0);
+  }, [
+    isInitialized,
+    isAuthenticated,
+    hasCompletedOnboarding,
+    isSyncing,
+    tourStep,
+    tourAutoStartTick,
+    syncResult.assignments,
+    syncResult.recordings,
+    syncResult.files,
+    lastSyncedAt,
+  ]);
 
   const syncProgressValue = useMemo<SyncProgressContextValue>(
     () => ({

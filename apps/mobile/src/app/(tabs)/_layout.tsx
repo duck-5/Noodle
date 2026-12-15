@@ -39,6 +39,7 @@ import { useAppState } from '@/hooks/use-app-state';
 import { usePreferences } from '@/hooks/use-preferences';
 import { useResponsiveLayout } from '@/hooks/use-responsive-layout';
 import { getPreference, setPreference } from '@/services/database';
+import { GlobalSearchModal } from '@/components/GlobalSearchModal';
 import {
   AssignmentsIcon,
   ChevronLeftIcon,
@@ -48,6 +49,7 @@ import {
   GradesIcon,
   LogoutIcon,
   RecordingsIcon,
+  SearchIcon,
   SettingsIcon,
   TourIcon,
 } from '@/components/icons/NoodleIcons';
@@ -191,6 +193,7 @@ function SwipeableTabsView({
   const { isLandscapeTablet } = useResponsiveLayout();
   const { theme, isRtl, t } = usePreferences();
   const { disconnectAccount, startTour, tourActive } = useAppState();
+  const [globalSearchVisible, setGlobalSearchVisible] = useState(false);
 
   const navItems = useMemo(
     () =>
@@ -712,6 +715,33 @@ function SwipeableTabsView({
             </TouchableOpacity>
 
             <TouchableOpacity
+              testID="sidebar-search-btn"
+              onPress={() => setGlobalSearchVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel={t('global_search_title')}
+              style={[
+                styles.footerBtn,
+                {
+                  flexDirection: rowDir,
+                  justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
+                },
+              ]}
+            >
+              <SearchIcon size={18} color={theme.primary} />
+              {!sidebarCollapsed && (
+                <Text
+                  style={[
+                    styles.footerBtnText,
+                    { color: theme.text, textAlign: isRtl ? 'right' : 'left' },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {t('global_search_title')}
+                </Text>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
               testID="sidebar-tour-btn"
               onPress={handleTakeTour}
               accessibilityRole="button"
@@ -857,6 +887,12 @@ function SwipeableTabsView({
               );
             })}
           </View>
+        )}
+        {(isLandscapeTablet || globalSearchVisible) && (
+          <GlobalSearchModal
+            visible={globalSearchVisible}
+            onClose={() => setGlobalSearchVisible(false)}
+          />
         )}
       </View>
     </View>

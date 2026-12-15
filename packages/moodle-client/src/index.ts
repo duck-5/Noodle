@@ -14,3 +14,5 @@ export * from './activityState.js';
 export * from './localFsPlanner.js';
 export * from './syncProgress.js';
 export * from './gradesCalculation.js';
+export * from './globalSearch.js';
+export * from './uiHelpers.js';

@@ -84,7 +84,7 @@ export const DEFAULT_MOBILE_SETTINGS: MobileAppSettings = {
   dueDateYellowDays: 3,
   syncIntervalMinutes: 60,
   googleTasksEnabled: false,
-  googleTasksListName: 'University',
+  googleTasksListName: 'Noodle',
   syncWithoutDeadline: false,
   notificationsEnabled: true,
   panoptoEnabled: true,
@@ -386,7 +386,11 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
     dueDateYellowDays: parseNumberPref(readPref('due_date_yellow_days'), DEFAULT_MOBILE_SETTINGS.dueDateYellowDays, 1, 60),
     syncIntervalMinutes: parseNumberPref(readPref('sync_interval_minutes'), DEFAULT_MOBILE_SETTINGS.syncIntervalMinutes, 1, 1440),
     googleTasksEnabled: parseBoolPref(readPref('google_tasks_enabled'), DEFAULT_MOBILE_SETTINGS.googleTasksEnabled),
-    googleTasksListName: readPref('google_tasks_list_name') || DEFAULT_MOBILE_SETTINGS.googleTasksListName,
+    googleTasksListName:
+      readPref('google_tasks_list_name') ||
+      (readPref('google_tasks_enabled') === 'true'
+        ? 'University'
+        : DEFAULT_MOBILE_SETTINGS.googleTasksListName),
     syncWithoutDeadline: parseBoolPref(readPref('sync_without_deadline'), DEFAULT_MOBILE_SETTINGS.syncWithoutDeadline),
     notificationsEnabled: parseBoolPref(readPref('notifications_enabled'), DEFAULT_MOBILE_SETTINGS.notificationsEnabled),
     panoptoEnabled: parseBoolPref(readPref('panopto_enabled'), DEFAULT_MOBILE_SETTINGS.panoptoEnabled),

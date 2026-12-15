@@ -20,6 +20,7 @@ import {
   aggregateUnifiedCourseItems,
   collapseRecurringMeetings,
   filterPanoptoRecordingsByStartDate,
+  formatRecordingDuration,
   formatSafeCourseDisplayName,
   getActivityUid,
   getZoomMeetingKey,
@@ -46,6 +47,8 @@ import {
   normalizeSemesterProgressMode,
 } from '@/services/settingsSyncService';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
+import { GlobalSearchModal } from '@/components/GlobalSearchModal';
+import { MultiHostPickerStrip } from '@/components/MultiHostPickerStrip';
 import {
   TrackedCoursesSection,
   UnifiedCourseSummary,
@@ -72,6 +75,7 @@ import {
   QuizIcon,
   RecordingsIcon,
   RefreshIcon,
+  SearchIcon,
   StarIcon,
   TrashIcon,
   VideoIcon,
@@ -226,6 +230,7 @@ export default function DashboardScreen() {
   const syncProgressCtx = useSyncProgressHook();
   const openSyncWindow = syncProgressCtx?.openSyncWindow;
   const syncProgress = syncProgressCtx?.syncProgress ?? null;
+  const syncError = syncProgressCtx?.syncError ?? null;
   const {
     userFullname,
     lastSyncedAt,
@@ -245,15 +250,18 @@ export default function DashboardScreen() {
     watchedRecordings,
     hiddenRecordings,
     coursesPanoptoStaff,
+    trackedPanoptoHosts,
     settings,
     triggerSync,
     toggleAssignmentHidden,
     toggleRecordingWatched,
     toggleRecordingHidden,
+    toggleTrackedHost,
     updateSetting,
   } = AppStateModule.useAppState();
 
   const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null);
+  const [globalSearchVisible, setGlobalSearchVisible] = useState(false);
   const [progressMenuOpen, setProgressMenuOpen] = useState(false);
   const [progressInfoOpen, setProgressInfoOpen] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -331,13 +339,17 @@ export default function DashboardScreen() {
   // Aggregate items per tracked course & across dashboard queues
   const dashboardData = useMemo(() => {
     const watchedSet = new Set(watchedRecordings);
+    const hiddenRecSet = new Set(hiddenRecordings);
     const trackedMemberSet = new Set<number>(trackedCourseIds);
 
     const courseSummaries: UnifiedCourseSummary[] = [];
     const allVisibleAssignments: Assignment[] = [];
     const allVisibleRecordings: PanoptoRecording[] = [];
+    const allDateFilteredRecordings: PanoptoRecording[] = [];
+    const effectiveCourseStaffMap: Record<number, CoursePanoptoStaffEntry[]> = {};
     const seenAssignUids = new Set<string>();
     const seenRecIds = new Set<string>();
+    const seenDateFilteredRecIds = new Set<string>();
 
     let totalAssignsAll = 0;
     let doneAssignsAll = 0;
@@ -403,6 +415,19 @@ export default function DashboardScreen() {
             panoptoSyncFromDate
           )
         : [];
+      if (courseStaffEntries.length > 0) {
+        effectiveCourseStaffMap[uc.id] = courseStaffEntries;
+      }
+      for (const r of dateFilteredRecs) {
+        if (
+          !watchedSet.has(r.id) &&
+          !hiddenRecSet.has(r.id) &&
+          !seenDateFilteredRecIds.has(r.id)
+        ) {
+          seenDateFilteredRecIds.add(r.id);
+          allDateFilteredRecordings.push(r);
+        }
+      }
       const visibleRecs = panoptoEnabled
         ? partitionPanoptoRecordingsByTrackedHosts(
             dateFilteredRecs,
@@ -509,6 +534,8 @@ export default function DashboardScreen() {
       courseSummaries,
       pendingQueue,
       catchUpQueue,
+      allDateFilteredRecordings,
+      effectiveCourseStaffMap,
       activeZoomMeetings,
       progressStats: {
         recordings: {
@@ -554,14 +581,35 @@ export default function DashboardScreen() {
     panoptoSyncFromDate,
   ]);
 
-  const { courseSummaries, pendingQueue, catchUpQueue, activeZoomMeetings, progressStats } =
-    dashboardData;
+  const {
+    courseSummaries,
+    pendingQueue,
+    catchUpQueue,
+    allDateFilteredRecordings,
+    effectiveCourseStaffMap,
+    activeZoomMeetings,
+    progressStats,
+  } = dashboardData;
+  const mergedDashboardStaffMap = useMemo(
+    () => ({
+      ...coursesPanoptoStaff,
+      ...effectiveCourseStaffMap,
+    }),
+    [coursesPanoptoStaff, effectiveCourseStaffMap]
+  );
   const visiblePendingQueue = pendingQueue.slice(0, HOME_QUEUE_LIMIT);
   const visibleCatchUpQueue = catchUpQueue.slice(0, HOME_QUEUE_LIMIT);
-  const showFirstSyncSkeleton =
+  const showFirstSyncSplash =
     isFirstSyncLoading &&
     pendingQueue.length === 0 &&
     catchUpQueue.length === 0;
+  const showFirstSyncError =
+    !lastSyncedAt &&
+    !isSyncing &&
+    Boolean(syncError) &&
+    pendingQueue.length === 0 &&
+    catchUpQueue.length === 0;
+  const showFirstSyncSkeleton = showFirstSyncSplash;
 
   const badgePalette = {
     'badge-success': { bg: `${theme.secondary}20`, fg: theme.secondary },
@@ -713,6 +761,21 @@ export default function DashboardScreen() {
 
             <View style={[styles.headerActions, { flexDirection: rowDir }]}>
               <TouchableOpacity
+                testID="home-global-search-btn"
+                onPress={() => setGlobalSearchVisible(true)}
+                accessibilityRole="button"
+                accessibilityLabel={t('global_search_title')}
+                style={[
+                  styles.searchHeaderBtn,
+                  {
+                    backgroundColor: theme.backgroundElement,
+                    borderColor: theme.border,
+                  },
+                ]}
+              >
+                <SearchIcon size={16} color={theme.text} />
+              </TouchableOpacity>
+              <TouchableOpacity
                 onPress={() => {
                   if (isSyncing) {
                     openSyncWindow?.();
@@ -804,8 +867,10 @@ export default function DashboardScreen() {
                         { backgroundColor: theme.secondary, flexDirection: rowDir },
                       ]}
                     >
-                      <ExternalLinkIcon size={13} color="#ffffff" />
-                      <Text style={styles.joinZoomText}>{t('join_zoom')}</Text>
+                      <ExternalLinkIcon size={13} color={theme.onSecondary} />
+                      <Text style={[styles.joinZoomText, { color: theme.onSecondary }]}>
+                        {t('join_zoom')}
+                      </Text>
                     </TouchableOpacity>
                   </View>
                 );
@@ -813,18 +878,24 @@ export default function DashboardScreen() {
             </View>
           )}
 
-          {/* First-Sync Loading Status Banner */}
+          {/* First-Sync Splash / Loading Status Card */}
           {showFirstSyncSkeleton && (
             <View
               testID="home-first-sync-skeleton"
               style={[
                 styles.firstSyncCard,
+                styles.firstSyncSplashBox,
                 {
                   backgroundColor: theme.backgroundElement,
                   borderColor: `${theme.primary}44`,
                 },
               ]}
             >
+              <Image
+                source={require('@/assets/logo.png')}
+                style={styles.firstSyncSplashLogo}
+                resizeMode="contain"
+              />
               <View style={[styles.firstSyncRow, { flexDirection: rowDir }]}>
                 <SpinningIcon spinning={true}>
                   <RefreshIcon size={16} color={theme.primary} />
@@ -833,7 +904,7 @@ export default function DashboardScreen() {
                   <Text
                     style={[
                       styles.firstSyncTitle,
-                      { color: theme.text, textAlign },
+                      { color: theme.text, textAlign: 'center' },
                     ]}
                   >
                     {t('first_sync_loading_title')}
@@ -841,10 +912,12 @@ export default function DashboardScreen() {
                   <Text
                     style={[
                       styles.firstSyncDesc,
-                      { color: theme.textSecondary, textAlign },
+                      { color: theme.textSecondary, textAlign: 'center' },
                     ]}
                   >
-                    {t('first_sync_loading_desc')}
+                    {language === 'en' && syncProgress?.message
+                      ? syncProgress.message
+                      : t('first_sync_splash_subtitle')}
                   </Text>
                 </View>
                 {typeof syncProgress?.percent === 'number' && (
@@ -877,7 +950,42 @@ export default function DashboardScreen() {
             </View>
           )}
 
+          {showFirstSyncError && (
+            <View
+              testID="home-first-sync-error"
+              style={[
+                styles.firstSyncCard,
+                styles.firstSyncSplashBox,
+                {
+                  backgroundColor: theme.backgroundElement,
+                  borderColor: `${theme.danger}55`,
+                },
+              ]}
+            >
+              <Text style={[styles.firstSyncTitle, { color: theme.danger, textAlign: 'center' }]}>
+                {t('first_sync_failed_title')}
+              </Text>
+              <Text style={[styles.firstSyncDesc, { color: theme.textSecondary, textAlign: 'center' }]}>
+                {syncError}
+              </Text>
+              <TouchableOpacity
+                onPress={() => void triggerSync({ manual: true })}
+                style={[
+                  styles.joinZoomBtn,
+                  { backgroundColor: theme.primary, flexDirection: rowDir },
+                ]}
+              >
+                <RefreshIcon size={14} color={theme.onPrimary} />
+                <Text style={[styles.joinZoomText, { color: theme.onPrimary }]}>
+                  {t('sync_now')}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
           {/* Hero Action Section: Upcoming To-Do Queue + Panopto Catch-Up Queue / Inline Master-Detail */}
+          {!showFirstSyncSplash && !showFirstSyncError && (
+          <>
           <View
             style={[
               styles.heroGrid,
@@ -1210,6 +1318,17 @@ export default function DashboardScreen() {
                   </View>
                 </View>
 
+                <MultiHostPickerStrip
+                  recordings={allDateFilteredRecordings}
+                  coursesPanoptoStaff={mergedDashboardStaffMap}
+                  trackedPanoptoHosts={trackedPanoptoHosts}
+                  getCourseDisplayName={getCourseDisplayName}
+                  getCourseColor={getCourseColor}
+                  onToggleHost={(cid, host, role) =>
+                    toggleTrackedHost?.(cid, host, role)
+                  }
+                  maxCourses={2}
+                />
                 {isFirstSyncLoading && catchUpQueue.length === 0 ? (
                   <QueueSkeletonRows
                     count={3}
@@ -1234,6 +1353,8 @@ export default function DashboardScreen() {
                         rec.courseName
                       );
                       const isRecitation = rec.type === 'Recitation';
+
+                      const recDuration = formatRecordingDuration(rec.durationSeconds);
 
                       return (
                         <View
@@ -1314,7 +1435,7 @@ export default function DashboardScreen() {
                               >
                                 {rec.title}
                               </Text>
-                              {(rec.host || rec.publishedDate) && (
+                              {(rec.host || rec.publishedDate || recDuration) && (
                                 <Text
                                   style={[
                                     styles.recSubMeta,
@@ -1325,6 +1446,7 @@ export default function DashboardScreen() {
                                   {[
                                     rec.host ? `${t('host_label')}: ${rec.host}` : '',
                                     rec.publishedDate || '',
+                                    recDuration || '',
                                   ]
                                     .filter(Boolean)
                                     .join(' | ')}
@@ -1687,8 +1809,15 @@ export default function DashboardScreen() {
           {isLandscapeTablet && (
             <TrackedCoursesSection courseSummaries={courseSummaries} />
           )}
+          </>
+          )}
         </View>
       </ScrollView>
+
+      <GlobalSearchModal
+        visible={globalSearchVisible}
+        onClose={() => setGlobalSearchVisible(false)}
+      />
 
       <AssignmentDetailSheet
         visible={!isLandscapeTablet && Boolean(selectedAssignment)}
@@ -2183,5 +2312,23 @@ const styles = StyleSheet.create({
   progressFill: {
     height: '100%',
     borderRadius: 4.5,
+  },
+  searchHeaderBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  firstSyncSplashBox: {
+    alignItems: 'center',
+    paddingVertical: 28,
+    paddingHorizontal: 20,
+    gap: 14,
+  },
+  firstSyncSplashLogo: {
+    width: 64,
+    height: 64,
   },
 });
