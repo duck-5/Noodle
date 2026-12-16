@@ -1,5 +1,7 @@
 import { Platform } from 'react-native';
 import {
+  CookieJar,
+  ensurePanoptoAuthenticated,
   runSync,
   RunSyncOptions,
   SmartProgressCalculator,
@@ -7,6 +9,11 @@ import {
   SyncResult,
   SyncScope,
 } from '@tautracker/moodle-client';
+import {
+  ensurePanoptoSsoNative,
+  flushCookiesNative,
+  isNoodleNativeAvailable,
+} from './nativeBridge';
 import {
   getLocalSettingsSnapshot,
   performSettingsSync,
@@ -349,6 +356,36 @@ async function runForegroundSyncInternal(
       enableScraping: false,
       lang: settings.language,
       useNativeCookies: true,
+      onEnsurePanoptoAuth: async (forceRefresh?: boolean): Promise<boolean> => {
+        if (isNoodleNativeAvailable()) {
+          const nativeRes = await ensurePanoptoSsoNative({
+            username: creds?.username,
+            idNumber: creds?.idNumber,
+            password: creds?.password,
+            forceRefresh: Boolean(forceRefresh),
+            sampleCourseId: syncCourseIds[0],
+          });
+          if (nativeRes.authenticated) {
+            await flushCookiesNative().catch(() => false);
+            return true;
+          }
+          if (!nativeRes.unsupported && !nativeRes.errorCode) {
+            return false;
+          }
+        }
+
+        const fallbackJar = new CookieJar();
+        return await ensurePanoptoAuthenticated(
+          undefined,
+          undefined,
+          fallbackJar,
+          creds || undefined,
+          {
+            useNativeCookies: true,
+            sampleCourseId: syncCourseIds[0],
+          }
+        ).catch(() => false);
+      },
     };
 
     return await runSync(

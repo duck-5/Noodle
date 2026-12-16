@@ -859,4 +859,48 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     expect(screen.getByLabelText(`${translate('download_file')} lecture01.pdf`)).toBeTruthy();
     expect(screen.queryByLabelText(`${translate('share_file')} lecture01.pdf`)).toBeNull();
   });
+
+  it('does not show false All recordings watched when 0 recordings exist and maps raw Panopto errors cleanly (#70)', () => {
+    const prevSync = mockAppState.syncResult;
+    const prevWarnings = mockAppState.syncWarnings;
+    mockAppState.syncResult = {
+      ...mockSyncData,
+      recordings: [],
+    };
+    mockAppState.syncWarnings = [
+      {
+        context: 'Panopto (Data Structures)',
+        message:
+          'No recordings returned for folder 11111111-2222-3333-4444-555555555555. Ensure you are signed into tau.cloud.panopto.eu in your browser or check the folder permissions.',
+      },
+    ];
+
+    const home = render(<DashboardScreen />);
+    expect(home.queryByText(translate('no_catchup_recordings', undefined, 'en'))).toBeNull();
+    expect(home.getByText(translate('panopto_auth_needed', undefined, 'en'))).toBeTruthy();
+    expect(home.getByTestId('home-panopto-connect-btn')).toBeTruthy();
+    home.unmount();
+
+    const recsView = render(<RecordingsScreen />);
+    expect(recsView.queryByText(/No recordings returned for folder/i)).toBeNull();
+    expect(recsView.queryByText(translate('no_catchup_recordings', undefined, 'en'))).toBeNull();
+    expect(recsView.getAllByText(translate('panopto_auth_needed', undefined, 'en')).length).toBeGreaterThan(0);
+    recsView.unmount();
+
+    // When Panopto has no auth warning and a date cutoff is active with 0 recordings, show date-range guidance
+    mockAppState.syncWarnings = [];
+    mockAppState.settings = {
+      ...baseSettings,
+      panoptoSyncFromDate: '2026-12-01',
+    };
+    const homeRange = render(<DashboardScreen />);
+    expect(homeRange.queryByText(translate('no_catchup_recordings', undefined, 'en'))).toBeNull();
+    expect(homeRange.getByText(translate('no_recordings_in_range', undefined, 'en'))).toBeTruthy();
+    expect(homeRange.getByTestId('home-panopto-load-all-btn')).toBeTruthy();
+    homeRange.unmount();
+
+    mockAppState.syncResult = prevSync;
+    mockAppState.syncWarnings = prevWarnings;
+    mockAppState.settings = baseSettings;
+  });
 });

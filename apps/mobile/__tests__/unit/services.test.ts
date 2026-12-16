@@ -23,6 +23,7 @@ import { stripHtmlToPlainText } from '@/services/htmlUtils';
 import { Colors, getReadableTextColor } from '@/constants/theme';
 import { getSubjectFilesForAssignment } from '@/components/MoodleFileRow';
 import {
+  ensurePanoptoSsoNative,
   fetchMoodleMobileTokenViaLaunchNative,
   hasPanoptoAuthCookieNative,
   isNoodleNativeAvailable,
@@ -446,6 +447,10 @@ describe('safe module imports & helpers in Jest', () => {
       unsupported: true,
     });
     expect(await fetchMoodleMobileTokenViaLaunchNative({ username: 'u', idNumber: '1', password: 'p' })).toEqual({
+      unsupported: true,
+    });
+    expect(await ensurePanoptoSsoNative({ forceRefresh: true, sampleCourseId: 101 })).toEqual({
+      authenticated: false,
       unsupported: true,
     });
   });

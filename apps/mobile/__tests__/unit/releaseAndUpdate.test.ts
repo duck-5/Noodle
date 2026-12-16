@@ -150,6 +150,7 @@ dependencies {
         'fun flushCookies(',
         'fun clearAllCookies(',
         'fun hasPanoptoAuthCookie(',
+        'fun ensurePanoptoSso(',
         'fun fetchMoodleMobileTokenViaLaunch(',
       ];
       for (const sig of expectedMethods) {
@@ -161,6 +162,7 @@ dependencies {
       expect(moduleKt).toContain('"API_BELOW_Q"');
       expect(moduleKt).toContain('"ACTIVITY_NOT_FOUND"');
       expect(moduleKt).toContain('"INVALID_CREDENTIALS"');
+      expect(moduleKt).toContain('"PANOPTO_SSO_FAILED"');
       expect(moduleKt).toContain('"TOKEN_LAUNCH_FAILED"');
       expect(moduleKt).toContain('nidp.tau.ac.il');
       expect(moduleKt).toContain('@TargetApi(Build.VERSION_CODES.Q)');

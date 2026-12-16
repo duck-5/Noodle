@@ -2067,8 +2067,15 @@ export async function ensureMoodleWebSessionWithCreds(
         ssoUrl = action.startsWith('http') ? action : new URL(action, 'https://nidp.tau.ac.il').href;
 
         const params = new URLSearchParams();
-        const inputs = [...html1.matchAll(/<input[^>]+name=["']([^"']+)["'][^>]+value=["']([^"']*)["']/gi)];
-        inputs.forEach(m => params.append(decodeHTMLEntities(m[1]), decodeHTMLEntities(m[2])));
+        const inputs = [...html1.matchAll(/<input\b([^>]+)>/gi)];
+        for (const m of inputs) {
+          const attrs = m[1];
+          const nMatch = attrs.match(/\bname=["']([^"']+)["']/i);
+          const vMatch = attrs.match(/\bvalue=["']([^"']*)["']/i);
+          if (nMatch && vMatch) {
+            params.append(decodeHTMLEntities(nMatch[1]), decodeHTMLEntities(vMatch[1]));
+          }
+        }
 
         await panoptoFetch(
           ssoUrl,
@@ -2282,6 +2289,11 @@ export async function ensurePanoptoAuthenticated(
     const hasQuotedOrUnquotedAuth = /["']?isAuthenticated["']?\s*:\s*true/i.test(homeHtml);
     const hasNonZeroUserId =
       /userId["']?\s*[:=]\s*["'](?!00000000-0000-0000-0000-000000000000)[0-9a-f-]{36}["']/i.test(homeHtml);
+    const isGuestHomeHtml =
+      !homeRes.ok ||
+      homeUrl.includes('/Auth/Login.aspx') ||
+      /["']?isAuthenticated["']?\s*:\s*false/i.test(homeHtml) ||
+      /userId["']?\s*[:=]\s*["']00000000-0000-0000-0000-000000000000["']/i.test(homeHtml);
     if (
       homeRes.ok &&
       !homeUrl.includes('/Auth/Login.aspx') &&
@@ -2290,11 +2302,7 @@ export async function ensurePanoptoAuthenticated(
       console.log('[Panopto][SSO] Existing Panopto session is active (verified via Home.aspx).');
       return true;
     }
-    if (
-      homeRes.ok &&
-      (/["']?isAuthenticated["']?\s*:\s*false/i.test(homeHtml) ||
-        /userId["']?\s*[:=]\s*["']00000000-0000-0000-0000-000000000000["']/i.test(homeHtml))
-    ) {
+    if (isGuestHomeHtml) {
       homeExplicitlyGuest = true;
     }
   } catch {
@@ -2310,14 +2318,24 @@ export async function ensurePanoptoAuthenticated(
           'Content-Type': 'application/json; charset=utf-8',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ queryParameters: { maxResults: 1, page: 0 } }),
+        body: JSON.stringify({ queryParameters: { maxResults: 5, page: 0 } }),
       },
       jar,
       requestOptions
     );
-    if (svcRes.ok) {
+    if (svcRes.ok && !homeExplicitlyGuest) {
       const svcData = await svcRes.json().catch(() => null);
-      if (Array.isArray(svcData?.d?.Results) && (!homeExplicitlyGuest || svcData.d.Results.length > 0)) {
+      const d = svcData?.d || svcData;
+      const isPublicDemoFolder = (name: string) => /open2019|get started with panopto/i.test(name);
+      const results: any[] = Array.isArray(d?.Results) ? d.Results : [];
+      const subfolders: any[] = Array.isArray(d?.Subfolders) ? d.Subfolders : [];
+      const hasPrivateResult = results.some(
+        (r) => !isPublicDemoFolder(String(r?.FolderName || r?.SessionName || ''))
+      );
+      const hasPrivateSubfolder = subfolders.some(
+        (sf) => !isPublicDemoFolder(String(sf?.Name || sf?.FolderName || ''))
+      );
+      if (hasPrivateResult || hasPrivateSubfolder) {
         console.log('[Panopto][SSO] Existing Panopto session is active (verified via Data.svc/GetSessions).');
         return true;
       }
@@ -2337,6 +2355,34 @@ export async function ensurePanoptoAuthenticated(
   if (viaMoodleSso) {
     console.log('[Panopto][SSO] Authenticated Panopto via Moodle blocks/panopto/SSO.php');
     return true;
+  }
+
+  // 3. Fallback: Panopto Auth/Login.aspx external Moodle provider bounce (?instance=Moodle<year>&AllowBounce=true)
+  try {
+    const loginPageUrl = `${cleanPanopto}/Panopto/Pages/Auth/Login.aspx`;
+    const { response: loginRes, finalUrl: loginFinalUrl } = await panoptoFetchFollow(
+      loginPageUrl,
+      { method: 'GET' },
+      jar,
+      requestOptions
+    );
+    const loginHtml = await loginRes.text();
+    if (/["']?isAuthenticated["']?\s*:\s*true/i.test(loginHtml) && !loginFinalUrl.includes('/Auth/Login.aspx')) {
+      return true;
+    }
+    const providerMatches = [...loginHtml.matchAll(/<option[^>]+value=["']([^"']+)["']/gi)].map((m) => m[1]);
+    const currentYear = String(new Date().getFullYear());
+    const chosenProvider =
+      providerMatches.find((v) => v === `Moodle${currentYear}`) ||
+      providerMatches.find((v) => /^moodle/i.test(v)) ||
+      `Moodle${currentYear}`;
+    const bounceUrl = `${cleanPanopto}/Panopto/Pages/Auth/Login.aspx?instance=${encodeURIComponent(chosenProvider)}&AllowBounce=true`;
+    if (await followSsoChain(bounceUrl)) {
+      console.log(`[Panopto][SSO] Authenticated Panopto via Login.aspx AllowBounce (${chosenProvider})`);
+      return true;
+    }
+  } catch {
+    // Non-fatal fallback
   }
 
   return false;

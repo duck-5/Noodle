@@ -86,9 +86,9 @@ pnpm test:e2e:headed
 
 ---
 
-## 6. Automated GitHub Releases (Browser Extensions & Signed Android APK)
+## 6. Automated GitHub Releases (Browser Extensions & Signed Android APK/AAB)
 
-Tag pushes matching `v*` (e.g., `git tag v4.3.0 && git push origin v4.3.0`) trigger [`.github/workflows/release-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/release-extension.yml) (running `build-extension` and `build-android` in parallel before publishing a single atomic GitHub Release), while regular branch pushes and PRs run [`.github/workflows/build-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/build-extension.yml) (with `tags-ignore: ['v*']` to avoid duplicate runs). Prerelease tags such as `v4.3.0-beta.1` (`-alpha[.N]`, `-beta[.N]`, `-rc[.N]`) also trigger `.github/workflows/release-extension.yml` to verify against base numeric `4.3.0` manifests, build & sign `noodle-v4.3.0-beta.1-android.apk`, skip extension store packaging/publishing (`build-extension` and `publish-chrome-web-store`), and publish a GitHub **Pre-release** (`--prerelease`) so stable APK auto-update checks (`releases/latest`) remain unaffected. You can also trigger **`Release Extension & Android APK`** manually via **Actions -> Run workflow** (`workflow_dispatch`) to build, sign, verify, and download a phone-installable Android `.apk` artifact without publishing a live tag release.
+Tag pushes matching `v*` (e.g., `git tag v4.3.0 && git push origin v4.3.0`) trigger [`.github/workflows/release-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/release-extension.yml) (running `build-extension` and `build-android` in parallel before publishing a single atomic GitHub Release), while regular branch pushes and PRs run [`.github/workflows/build-extension.yml`](file:///home/excustic/Code/Noodle/.github/workflows/build-extension.yml) (with `tags-ignore: ['v*']` to avoid duplicate runs). Prerelease tags such as `v4.3.1-beta.1` (`-alpha[.N]`, `-beta[.N]`, `-rc[.N]`) also trigger `.github/workflows/release-extension.yml` to verify against base numeric `4.3.1` manifests, build & sign `noodle-v4.3.1-beta.1-android.apk` and `noodle-v4.3.1-beta.1-android.aab`, skip extension store packaging/publishing (`build-extension` and `publish-chrome-web-store`), and publish a GitHub **Pre-release** (`--prerelease`) so stable APK auto-update checks (`releases/latest`) remain unaffected. You can also trigger **`Release Extension & Android APK/AAB`** manually via **Actions -> Run workflow** (`workflow_dispatch`) to build, sign, verify, and download phone-installable `.apk` / Play-ready `.aab` artifacts without publishing a live tag release.
 
 ### Generating the Android Release Keystore (One-Time Setup)
 Generate a dedicated production PKCS12 signing keystore (keep a secure offline backup — Android requires the **same signing certificate** across all future APK upgrades on users' phones!):
@@ -130,8 +130,9 @@ base64 -w 0 noodle-release.keystore
 
 ### Generated Release Assets
 - `noodle-v<version>-android.apk` — Production-signed universal ARM (`armeabi-v7a` + `arm64-v8a`) Android APK verified with APK Signature Scheme v1/v2/v3, embedded Hermes bytecode bundle (`assets/index.android.bundle`), and monotonic `versionCode`
+- `noodle-v<version>-android.aab` — Production-signed Android App Bundle verified with `jarsigner`, embedded Hermes bytecode bundle (`base/assets/index.android.bundle`), and monotonic `versionCode` for Google Play upload
 - `noodle-v<version>-chrome.zip` — Chrome MV3 package (`manifest.json` `"key"` stripped for Chrome Web Store compliance)
 - `noodle-v<version>-firefox.zip` — Firefox MV3 package (`dist-firefox/`)
 - `noodle-v<version>-firefox.xpi` — AMO-signed Firefox package (`web-ext sign`)
 - `noodle-v<version>-source-code.zip` — AMO reviewer source archive (`scripts/package-source.py`)
-- `SHA256SUMS.txt` — Unified SHA-256 checksums for all release archives and the signed Android APK
+- `SHA256SUMS.txt` — Unified SHA-256 checksums for all release archives and the signed Android APK/AAB

@@ -820,6 +820,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         const localSync = normalizeSyncResultShape(loadSyncResultFromDatabase());
         if (!cancelled) {
           updateSyncResultState(localSync);
+          setSyncWarnings(extractSyncWarnings(localSync.errors));
           setLastSyncedAt(localSync.syncedAt || getPreference('last_synced_at') || null);
           setUserFullname(getPreference('user_fullname') || '');
         }

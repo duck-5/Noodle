@@ -2531,5 +2531,64 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       expect(syncRes.discoveredPanoptoFolders?.[101]).toBe(freshFolderUuid);
     });
   });
+
+  describe('TC-PAN-11: Guest/Login Redirect & Demo Session Rejection (#70)', () => {
+    it('does NOT false-positive when Home.aspx redirects to Login.aspx and Data.svc returns empty or demo sessions; recovers via AllowBounce', async () => {
+      const seenUrls: string[] = [];
+      const customFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes('/Panopto/Api/v1/users/me')) {
+          return new Response('{}', { status: 401 });
+        }
+        if (url.includes('/Panopto/Pages/Home.aspx')) {
+          return new Response('<html><title>Sign In</title></html>', {
+            status: 302,
+            headers: { location: 'https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx' },
+          });
+        }
+        if (url.includes('/Panopto/Services/Data.svc/GetSessions')) {
+          return new Response(
+            JSON.stringify({
+              d: {
+                Results: [{ SessionName: 'Get Started with Panopto', FolderName: 'Open2019' }],
+                Subfolders: [],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/blocks/panopto/SSO.php')) {
+          return new Response('No block', { status: 404 });
+        }
+        if (url === 'https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx') {
+          return new Response(
+            '<select id="PageContentPlaceholder_loginControl_providerDropdown"><option value="Moodle2026">Moodle 2026</option></select>',
+            { status: 200 }
+          );
+        }
+        if (url.includes('instance=Moodle2026') && url.includes('AllowBounce=true')) {
+          return new Response('', {
+            status: 302,
+            headers: {
+              location: 'https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx',
+              'set-cookie': '.ASPXAUTH=BOUNCE_OK; Path=/',
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      });
+
+      const ok = await ensurePanoptoAuthenticated(
+        'https://tau.cloud.panopto.eu',
+        'https://moodle.tau.ac.il',
+        new CookieJar(),
+        undefined,
+        { fetch: customFetch as any, sampleCourseId: 101 }
+      );
+      expect(ok).toBe(true);
+      expect(seenUrls.some((u) => u.includes('instance=Moodle2026') && u.includes('AllowBounce=true'))).toBe(true);
+    });
+  });
 });
 

@@ -1,4 +1,4 @@
-name: Release Extension & Android APK
+name: Release Extension & Android APK/AAB
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional version override for manual signed APK test build (defaults to apps/mobile/app.json)'
+        description: 'Optional version override for manual signed APK/AAB test build (defaults to apps/mobile/app.json)'
         required: false
         type: string
 
@@ -104,7 +104,7 @@ jobs:
           path: releases/
 
   build-android:
-    name: Build, Sign & Verify Android Release APK
+    name: Build, Sign & Verify Android Release APK & AAB
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -273,7 +273,7 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Assemble signed release APK (armeabi-v7a, arm64-v8a)
+      - name: Assemble signed release APK & App Bundle (armeabi-v7a, arm64-v8a)
         working-directory: apps/mobile/android
         env:
           EXPO_NO_TELEMETRY: '1'
@@ -287,14 +287,14 @@ jobs:
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           chmod +x ./gradlew
-          ./gradlew app:assembleRelease \
+          ./gradlew app:assembleRelease app:bundleRelease \
             -PreactNativeArchitectures=armeabi-v7a,arm64-v8a \
             -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64 \
             --max-workers=2 \
             --no-daemon \
             --stacktrace
 
-      - name: Verify APK signature schemes (v1/v2/v3), embedded bundle & manifest metadata
+      - name: Verify APK & App Bundle signatures, embedded bundle & manifest metadata
         env:
           VERSION: ${{ steps.meta.outputs.tag_version }}
           EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
@@ -306,8 +306,16 @@ jobs:
             exit 1
           fi
 
+          BUILT_AAB="$(find apps/mobile/android/app/build/outputs/bundle/release -maxdepth 2 -type f -name '*.aab' | sort | tail -n 1)"
+          if [ -z "$BUILT_AAB" ] || [ ! -f "$BUILT_AAB" ]; then
+            echo "::error::Gradle bundleRelease did not produce a signed App Bundle under apps/mobile/android/app/build/outputs/bundle/release"
+            exit 1
+          fi
+
           TARGET_APK="releases/android/noodle-v${VERSION}-android.apk"
+          TARGET_AAB="releases/android/noodle-v${VERSION}-android.aab"
           cp "$BUILT_APK" "$TARGET_APK"
+          cp "$BUILT_AAB" "$TARGET_AAB"
 
           APK_SIZE_BYTES="$(stat -c%s "$TARGET_APK")"
           if [ "$APK_SIZE_BYTES" -lt 5242880 ]; then
@@ -315,10 +323,18 @@ jobs:
             exit 1
           fi
 
-          # 1. Verify standalone JS/Hermes bundle is embedded inside the APK (write to file to avoid SIGPIPE under set -o pipefail)
+          AAB_SIZE_BYTES="$(stat -c%s "$TARGET_AAB")"
+          if [ "$AAB_SIZE_BYTES" -lt 5242880 ]; then
+            echo "::error::AAB size (${AAB_SIZE_BYTES} bytes) is unexpectedly small (< 5 MiB); bundle or native libs may be missing."
+            exit 1
+          fi
+
+          # 1. Verify standalone JS/Hermes bundle is embedded inside both APK and AAB (write to file to avoid SIGPIPE under set -o pipefail)
           ENTRIES_FILE="${{ runner.temp }}/apk-entries.txt"
           SIGN_FILE="${{ runner.temp }}/apk-sign.txt"
           BADGING_FILE="${{ runner.temp }}/apk-badging.txt"
+          AAB_ENTRIES_FILE="${{ runner.temp }}/aab-entries.txt"
+          AAB_SIGN_FILE="${{ runner.temp }}/aab-sign.txt"
 
           unzip -l "$TARGET_APK" > "$ENTRIES_FILE"
           if ! grep -Fq "assets/index.android.bundle" "$ENTRIES_FILE"; then
@@ -326,7 +342,13 @@ jobs:
             exit 1
           fi
 
-          # 2. Verify cryptographic signature schemes (v2+ required by Android 11+ / targetSdk 36) and reject debug certificates
+          unzip -l "$TARGET_AAB" > "$AAB_ENTRIES_FILE"
+          if ! grep -Fq "base/assets/index.android.bundle" "$AAB_ENTRIES_FILE"; then
+            echo "::error::AAB is missing base/assets/index.android.bundle."
+            exit 1
+          fi
+
+          # 2. Verify cryptographic signatures (v2+ for APK, JAR signature for AAB) and reject debug certificates
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
           if [ -z "$APKSIGNER" ]; then
             echo "::error::apksigner not found in $ANDROID_HOME/build-tools"
@@ -345,6 +367,20 @@ jobs:
             echo "::error::APK was signed with the Android Debug certificate instead of the release keystore!"
             exit 1
           fi
+
+          jarsigner -verify -verbose -certs "$TARGET_AAB" > "$AAB_SIGN_FILE"
+          if ! grep -Fqi "jar verified." "$AAB_SIGN_FILE"; then
+            cat "$AAB_SIGN_FILE"
+            echo "::error::AAB failed jarsigner verification."
+            exit 1
+          fi
+
+          if grep -Fqi "CN=Android Debug" "$AAB_SIGN_FILE"; then
+            cat "$AAB_SIGN_FILE"
+            echo "::error::AAB was signed with the Android Debug certificate instead of the release keystore!"
+            exit 1
+          fi
+          echo "[OK] AAB signature verified (${AAB_SIZE_BYTES} bytes)."
 
           # 3. Verify package ID, versionCode, versionName, and ARM 32/64-bit native ABIs
           AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
@@ -373,8 +409,9 @@ jobs:
             exit 1
           fi
 
-          (cd releases/android && sha256sum "noodle-v${VERSION}-android.apk" > "noodle-v${VERSION}-android.apk.sha256")
+          (cd releases/android && sha256sum "noodle-v${VERSION}-android.apk" > "noodle-v${VERSION}-android.apk.sha256" && sha256sum "noodle-v${VERSION}-android.aab" > "noodle-v${VERSION}-android.aab.sha256")
           cat "releases/android/noodle-v${VERSION}-android.apk.sha256"
+          cat "releases/android/noodle-v${VERSION}-android.aab.sha256"
           if [ -f "${{ runner.temp }}/release-notes.md" ]; then
             cp "${{ runner.temp }}/release-notes.md" releases/android/release-notes.md
           fi
@@ -383,14 +420,14 @@ jobs:
         if: always()
         run: rm -f "${{ runner.temp }}/noodle-release.keystore"
 
-      - name: Upload signed Android APK artifact
+      - name: Upload signed Android APK & AAB artifact
         uses: actions/upload-artifact@v4
         with:
           name: noodle-android-apk-v${{ steps.meta.outputs.tag_version }}
           path: releases/android/
 
   release:
-    name: Publish GitHub Release (Extensions + Signed Android APK)
+    name: Publish GitHub Release (Extensions + Signed Android APK & AAB)
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success' && (needs.build-extension.result == 'success' || needs.build-extension.result == 'skipped')
     needs:
       - build-extension
@@ -407,7 +444,7 @@ jobs:
           name: extension-staging-v${{ needs.build-extension.outputs.version }}
           path: releases/
 
-      - name: Download signed Android APK artifact
+      - name: Download signed Android APK & AAB artifact
         uses: actions/download-artifact@v4
         with:
           name: noodle-android-apk-v${{ needs.build-android.outputs.tag_version }}
@@ -416,9 +453,9 @@ jobs:
       - name: Generate unified SHA-256 checksums
         run: |
           cd releases
-          rm -f *.apk.sha256
+          rm -f *.apk.sha256 *.aab.sha256
           shopt -s nullglob
-          ASSETS=( *.zip *.xpi *.apk )
+          ASSETS=( *.zip *.xpi *.apk *.aab )
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "::error::No release assets found in releases/"
             exit 1
@@ -456,6 +493,7 @@ jobs:
           fi
           RELEASE_FILES+=(
             "releases/noodle-v${TAG_VERSION}-android.apk"
+            "releases/noodle-v${TAG_VERSION}-android.aab"
             "releases/SHA256SUMS.txt"
           )
 

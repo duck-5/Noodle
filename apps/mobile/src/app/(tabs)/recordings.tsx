@@ -130,6 +130,23 @@ export default function RecordingsScreen() {
       ),
     [syncWarnings]
   );
+  const panoptoNeedsAuthWarning = useMemo(
+    () =>
+      panoptoWarnings.some(
+        (w) =>
+          /authentication|sign-?in|sso|expired/i.test(w.context) ||
+          /sign-?in|authentication|no recordings returned|expired|signed into/i.test(
+            w.message
+          )
+      ),
+    [panoptoWarnings]
+  );
+  const friendlyPanoptoWarningText = useMemo(() => {
+    if (panoptoWarnings.length === 0) return '';
+    return panoptoNeedsAuthWarning
+      ? t('panopto_auth_needed')
+      : t('panopto_folder_empty_friendly');
+  }, [panoptoWarnings, panoptoNeedsAuthWarning, t]);
   const warningSig = useMemo(
     () => panoptoWarnings.map((w) => `${w.context}:${w.message}`).join('|'),
     [panoptoWarnings]
@@ -928,11 +945,17 @@ export default function RecordingsScreen() {
               : 'No matching recordings'}
           </Text>
           <Text style={[styles.emptySubtitle, { color: theme.textSecondary }]}>
-            {drawerHiddenRecordings.length > 0 && !filterHidden
-              ? language === 'he'
-                ? 'כל ההקלטות מוסתרות או שייכות למארחים שאינם במעקב.'
-                : 'All recordings are hidden or belong to untracked hosts.'
-              : t('no_catchup_recordings')}
+            {sortedRecordings.length === 0
+              ? panoptoNeedsAuthWarning
+                ? t('panopto_auth_needed')
+                : settings.panoptoSyncFromDate
+                  ? t('no_recordings_in_range')
+                  : t('no_recordings_available')
+              : drawerHiddenRecordings.length > 0 && !filterHidden
+                ? language === 'he'
+                  ? 'כל ההקלטות מוסתרות או שייכות למארחים שאינם במעקב.'
+                  : 'All recordings are hidden or belong to untracked hosts.'
+                : t('no_catchup_recordings')}
           </Text>
           {sortedRecordings.length > 0 ? (
             <Pressable
@@ -955,26 +978,55 @@ export default function RecordingsScreen() {
               </Text>
             </Pressable>
           ) : (
-            <Pressable
-              onPress={() => setPanoptoSsoVisible(true)}
-              accessibilityRole="button"
-              accessibilityLabel={t('panopto_connect_sso')}
-              testID="recordings-empty-panopto-sso-btn"
-              style={({ pressed }) => [
-                styles.enablePanoptoBtn,
-                {
-                  backgroundColor: theme.primary,
-                  flexDirection: rowDir,
-                  opacity: pressed ? 0.85 : 1,
-                  marginTop: 4,
-                },
-              ]}
-            >
-              <ShieldIcon size={16} color={theme.onPrimary} />
-              <Text style={[styles.enablePanoptoBtnText, { color: theme.onPrimary }]}>
-                {t('panopto_connect_sso')}
-              </Text>
-            </Pressable>
+            <View style={{ alignItems: 'center', gap: 8, marginTop: 4 }}>
+              <Pressable
+                onPress={() => setPanoptoSsoVisible(true)}
+                accessibilityRole="button"
+                accessibilityLabel={t('panopto_connect_sso')}
+                testID="recordings-empty-panopto-sso-btn"
+                style={({ pressed }) => [
+                  styles.enablePanoptoBtn,
+                  {
+                    backgroundColor: theme.primary,
+                    flexDirection: rowDir,
+                    opacity: pressed ? 0.85 : 1,
+                  },
+                ]}
+              >
+                <ShieldIcon size={16} color={theme.onPrimary} />
+                <Text style={[styles.enablePanoptoBtnText, { color: theme.onPrimary }]}>
+                  {t('panopto_connect_sso')}
+                </Text>
+              </Pressable>
+              {settings.panoptoSyncFromDate ? (
+                <Pressable
+                  onPress={() => {
+                    void (async () => {
+                      await updateSetting('panoptoSyncFromDate', null);
+                      await triggerSync({ manual: true, scope: 'recordings' });
+                    })();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('panopto_show_all_dates_btn')}
+                  testID="recordings-empty-load-all-btn"
+                  style={({ pressed }) => [
+                    styles.enablePanoptoBtn,
+                    {
+                      backgroundColor: theme.backgroundSelected,
+                      borderColor: theme.border,
+                      borderWidth: 1,
+                      flexDirection: rowDir,
+                      opacity: pressed ? 0.85 : 1,
+                    },
+                  ]}
+                >
+                  <RefreshIcon size={15} color={theme.primary} />
+                  <Text style={[styles.enablePanoptoBtnText, { color: theme.primary }]}>
+                    {t('panopto_show_all_dates_btn')}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           )}
         </View>
       ) : (
@@ -1179,7 +1231,7 @@ export default function RecordingsScreen() {
                     { color: theme.text, textAlign },
                   ]}
                 >
-                  {panoptoWarnings.map((w) => w.message).join(' • ')}
+                  {friendlyPanoptoWarningText}
                 </Text>
                 <Pressable
                   onPress={() => setDismissedWarningSig(warningSig)}
@@ -1561,7 +1613,7 @@ export default function RecordingsScreen() {
         onPanoptoSuccess={async () => {
           setPanoptoSsoVisible(false);
           await updateSetting('panoptoEnabled', true);
-          triggerSync({ manual: true }).catch(() => {});
+          triggerSync({ manual: true, scope: 'recordings' }).catch(() => {});
         }}
       />
     </SafeAreaView>

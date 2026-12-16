@@ -1927,7 +1927,7 @@ export async function runSync(
             panoptoAuthErrorReported = true;
             errors.push({
               context: 'Panopto Authentication',
-              message: 'Panopto session authentication failed; Panopto folder search returned no match.',
+              message: 'Panopto sign-in required to load course recordings.',
             });
           }
         }
@@ -2053,8 +2053,10 @@ export async function runSync(
           recordings.push(...finalCourseRecordings);
         } else if (manualOverride && resolvedFolderId && allDedupedRecordings.length === 0) {
           errors.push({
-            context: `Panopto (${courseName})`,
-            message: `No recordings returned for folder ${resolvedFolderId}. Ensure you are signed into tau.cloud.panopto.eu in your browser or check the folder permissions.`,
+            context: !panoptoSessionVerified ? 'Panopto Authentication' : `Panopto (${courseName})`,
+            message: !panoptoSessionVerified
+              ? 'Panopto sign-in required to load recordings for this course.'
+              : 'This course folder currently has no recordings.',
           });
         }
       } catch (err: any) {

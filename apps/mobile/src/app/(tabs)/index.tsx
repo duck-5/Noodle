@@ -49,6 +49,7 @@ import {
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
 import { GlobalSearchModal } from '@/components/GlobalSearchModal';
 import { MultiHostPickerStrip } from '@/components/MultiHostPickerStrip';
+import { SsoWebViewModal } from '@/components/SsoWebViewModal';
 import {
   TrackedCoursesSection,
   UnifiedCourseSummary,
@@ -77,6 +78,7 @@ import {
   RecordingsIcon,
   RefreshIcon,
   SearchIcon,
+  ShieldIcon,
   StarIcon,
   TrashIcon,
   VideoIcon,
@@ -232,6 +234,7 @@ export default function DashboardScreen() {
   const openSyncWindow = syncProgressCtx?.openSyncWindow;
   const syncProgress = syncProgressCtx?.syncProgress ?? null;
   const syncError = syncProgressCtx?.syncError ?? null;
+  const syncWarnings = syncProgressCtx?.syncWarnings ?? [];
   const {
     userFullname,
     lastSyncedAt,
@@ -263,6 +266,7 @@ export default function DashboardScreen() {
 
   const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null);
   const [globalSearchVisible, setGlobalSearchVisible] = useState(false);
+  const [panoptoSsoVisible, setPanoptoSsoVisible] = useState(false);
   const [progressMenuOpen, setProgressMenuOpen] = useState(false);
   const [progressInfoOpen, setProgressInfoOpen] = useState(false);
   const [pendingExpanded, setPendingExpanded] = useState(false);
@@ -529,6 +533,7 @@ export default function DashboardScreen() {
       courseSummaries,
       pendingQueue,
       catchUpQueue,
+      allVisibleRecordingsCount: allVisibleRecordings.length,
       allDateFilteredRecordings,
       effectiveCourseStaffMap,
       activeZoomMeetings,
@@ -580,6 +585,7 @@ export default function DashboardScreen() {
     courseSummaries,
     pendingQueue,
     catchUpQueue,
+    allVisibleRecordingsCount = 0,
     allDateFilteredRecordings,
     effectiveCourseStaffMap,
     activeZoomMeetings,
@@ -1346,10 +1352,75 @@ export default function DashboardScreen() {
                   />
                 ) : catchUpQueue.length === 0 ? (
                   <View style={styles.emptyQueueBox}>
-                    <CheckIcon size={20} color={theme.secondary} />
-                    <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
-                      {t('no_catchup_recordings')}
-                    </Text>
+                    {allVisibleRecordingsCount > 0 ? (
+                      <>
+                        <CheckIcon size={20} color={theme.secondary} />
+                        <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
+                          {t('no_catchup_recordings')}
+                        </Text>
+                      </>
+                    ) : syncWarnings.some(
+                        (w) =>
+                          /panopto/i.test(w.context) &&
+                          (/authentication|sign-?in|sso|expired/i.test(w.context) ||
+                            /sign-?in|authentication|no recordings returned|expired/i.test(
+                              w.message
+                            ))
+                      ) ? (
+                      <>
+                        <ShieldIcon size={20} color={theme.primary} />
+                        <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
+                          {t('panopto_auth_needed')}
+                        </Text>
+                        <TouchableOpacity
+                          testID="home-panopto-connect-btn"
+                          onPress={() => setPanoptoSsoVisible(true)}
+                          style={[
+                            styles.emptyActionBtn,
+                            { backgroundColor: theme.primary, flexDirection: rowDir },
+                          ]}
+                        >
+                          <ShieldIcon size={14} color={theme.onPrimary} />
+                          <Text style={[styles.emptyActionBtnText, { color: theme.onPrimary }]}>
+                            {t('panopto_connect_sso')}
+                          </Text>
+                        </TouchableOpacity>
+                      </>
+                    ) : (
+                      <>
+                        <RecordingsIcon size={20} color={theme.textSecondary} />
+                        <Text style={[styles.emptyQueueText, { color: theme.textSecondary }]}>
+                          {panoptoSyncFromDate
+                            ? t('no_recordings_in_range')
+                            : t('no_recordings_available')}
+                        </Text>
+                        {panoptoSyncFromDate ? (
+                          <TouchableOpacity
+                            testID="home-panopto-load-all-btn"
+                            onPress={() => {
+                              void (async () => {
+                                await updateSetting('panoptoSyncFromDate', null);
+                                await triggerSync({ manual: true, scope: 'recordings' });
+                              })();
+                            }}
+                            style={[
+                              styles.emptyActionBtn,
+                              {
+                                backgroundColor: theme.backgroundSelected,
+                                borderColor: theme.border,
+                                borderWidth: 1,
+                                flexDirection: rowDir,
+                              },
+                            ]}
+                          >
+                            <RefreshIcon size={13} color={theme.primary} />
+                            <Text style={[styles.emptyActionBtnText, { color: theme.primary }]}>
+                              {t('panopto_show_all_dates_btn')}
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </>
+                    )}
                   </View>
                 ) : (
                   <ReanimatedLayoutBox style={styles.queueList}>
@@ -1839,6 +1910,16 @@ export default function DashboardScreen() {
           router.push(`/course/${courseId}` as Href)
         }
       />
+      <SsoWebViewModal
+        visible={panoptoSsoVisible}
+        mode="panopto"
+        onClose={() => setPanoptoSsoVisible(false)}
+        onPanoptoSuccess={async () => {
+          setPanoptoSsoVisible(false);
+          await updateSetting('panoptoEnabled', true);
+          triggerSync({ manual: true, scope: 'recordings' }).catch(() => {});
+        }}
+      />
     </SafeAreaView>
   );
 }
@@ -2030,6 +2111,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '500',
     textAlign: 'center',
+  },
+  emptyActionBtn: {
+    marginTop: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  emptyActionBtnText: {
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   queueList: {
     gap: 8,

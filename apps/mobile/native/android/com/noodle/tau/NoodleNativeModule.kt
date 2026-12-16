@@ -32,6 +32,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.URLEncoder
+import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -75,6 +77,16 @@ class NoodleNativeModule(
       Regex("""\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))""", RegexOption.IGNORE_CASE)
     private val SAML_LOGIN_LINK_REGEX =
       Regex("""href\s*=\s*["'](https?://[^"']*/auth/saml2/login\.php[^"']*|/auth/saml2/login\.php[^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val PANOPTO_LOGIN_OPTION_REGEX =
+      Regex("""<option[^>]+value\s*=\s*["'](Moodle[^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val PANOPTO_AUTH_TRUE_REGEX =
+      Regex("""["']?isAuthenticated["']?\s*:\s*true""", RegexOption.IGNORE_CASE)
+    private val PANOPTO_AUTH_FALSE_REGEX =
+      Regex("""["']?isAuthenticated["']?\s*:\s*false""", RegexOption.IGNORE_CASE)
+    private val PANOPTO_USER_ID_REGEX =
+      Regex("""userId["']?\s*[:=]\s*["'](?!00000000-0000-0000-0000-000000000000)[0-9a-f-]{36}["']""", RegexOption.IGNORE_CASE)
+    private val PANOPTO_URL_REGEX =
+      Regex("""^https://[^/]*\.panopto\.(?:eu|tau\.ac\.il)/""", RegexOption.IGNORE_CASE)
     private val HEX_PERCENT_REGEX =
       Regex("""%(?:[0-9a-fA-F]{2})+""")
   }
@@ -430,6 +442,441 @@ class NoodleNativeModule(
     }
   }
 
+  private class NidpAuthError(val code: String, override val message: String) : Exception(message)
+
+  private fun buildHybridOkHttpClient(cookieManager: CookieManager?): OkHttpClient {
+    val sessionCookies = CopyOnWriteArrayList<Cookie>()
+    val hybridJar = object : CookieJar {
+      override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        val now = System.currentTimeMillis()
+        for (cookie in cookies) {
+          sessionCookies.removeAll { existing ->
+            existing.name.equals(cookie.name, ignoreCase = false) &&
+              existing.domain.equals(cookie.domain, ignoreCase = true) &&
+              existing.path == cookie.path
+          }
+          if (cookie.expiresAt >= now) {
+            sessionCookies.add(cookie)
+          }
+        }
+      }
+
+      override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val now = System.currentTimeMillis()
+        val mergedByName = LinkedHashMap<String, Cookie>()
+
+        // Seed from Android WebView CookieManager first so WebView SSO sessions work seamlessly
+        val webViewCookieHeader = try {
+          cookieManager?.getCookie(url.toString())
+        } catch (_: Throwable) {
+          null
+        }
+        if (!webViewCookieHeader.isNullOrBlank()) {
+          for (segment in webViewCookieHeader.split(';')) {
+            val trimmed = segment.trim()
+            val eqIdx = trimmed.indexOf('=')
+            if (eqIdx > 0) {
+              val cName = trimmed.substring(0, eqIdx).trim()
+              val cVal = trimmed.substring(eqIdx + 1).trim()
+              if (cName.isNotEmpty()) {
+                try {
+                  val built = Cookie.Builder()
+                    .name(cName)
+                    .value(cVal)
+                    .domain(url.host)
+                    .path("/")
+                    .build()
+                  mergedByName[cName] = built
+                } catch (_: Throwable) {
+                }
+              }
+            }
+          }
+        }
+
+        // Overlay fresher cookies captured during the current OkHttp handshake
+        for (cookie in sessionCookies) {
+          if (cookie.expiresAt >= now && cookie.matches(url)) {
+            mergedByName[cookie.name] = cookie
+          }
+        }
+
+        return mergedByName.values.toList()
+      }
+    }
+
+    return OkHttpClient.Builder()
+      .followRedirects(false)
+      .followSslRedirects(false)
+      .cookieJar(hybridJar)
+      .addNetworkInterceptor { chain ->
+        val response = chain.proceed(chain.request())
+        val setCookies = response.headers("Set-Cookie")
+        if (cookieManager != null && setCookies.isNotEmpty()) {
+          val urlStr = response.request.url.toString()
+          for (rawHeader in setCookies) {
+            try {
+              cookieManager.setCookie(urlStr, rawHeader)
+            } catch (_: Throwable) {
+            }
+          }
+        }
+        response
+      }
+      .connectTimeout(20, TimeUnit.SECONDS)
+      .readTimeout(25, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .build()
+  }
+
+  private fun hasAnyPanoptoAspxAuthCookie(cookieManager: CookieManager?): Boolean {
+    if (cookieManager == null) return false
+    return PANOPTO_COOKIE_URLS.any { targetUrl ->
+      val rawCookie = try {
+        cookieManager.getCookie(targetUrl)
+      } catch (_: Throwable) {
+        null
+      }
+      containsNonEmptyCookie(rawCookie, ".ASPXAUTH")
+    }
+  }
+
+  private fun advanceMoodleAndSamlForms(
+    client: OkHttpClient,
+    initialLanding: HttpFollowOutcome.LandingPage,
+  ): HttpFollowOutcome {
+    var landing = initialLanding
+
+    // If Moodle landed on /login/index.php without auto-redirecting to /auth/saml2/login.php, follow the SAML link
+    if (landing.url.host.endsWith("tau.ac.il", ignoreCase = true) &&
+      !landing.url.host.equals(NIDP_HOST, ignoreCase = true)
+    ) {
+      val samlLinkMatch = SAML_LOGIN_LINK_REGEX.find(landing.html)
+      if (samlLinkMatch != null) {
+        val rawHref = decodeHtmlEntities(samlLinkMatch.groupValues[1])
+        val samlTarget = landing.url.resolve(rawHref)
+        if (samlTarget != null) {
+          val nextStep = executeAndFollowForToken(
+            client,
+            Request.Builder()
+              .url(samlTarget)
+              .get()
+              .header("User-Agent", BROWSER_USER_AGENT)
+              .build(),
+          )
+          if (nextStep is HttpFollowOutcome.TokenCaptured) {
+            return nextStep
+          }
+          landing = nextStep as HttpFollowOutcome.LandingPage
+        }
+      }
+    }
+
+    // Advance through intermediate SAMLRequest / SAMLResponse / session-init relay forms
+    var relayGuard = 0
+    while (relayGuard < 6) {
+      relayGuard += 1
+      val forms = parseHtmlForms(landing.html)
+      val samlResponseForm = forms.firstOrNull { it.hasField("SAMLResponse") }
+      if (samlResponseForm != null) {
+        val posted = submitParsedForm(client, landing.url, samlResponseForm)
+        if (posted is HttpFollowOutcome.TokenCaptured) {
+          return posted
+        }
+        landing = posted as HttpFollowOutcome.LandingPage
+        continue
+      }
+
+      // Do not auto-submit the credential login form as a generic relay
+      val isCredentialForm = forms.any {
+        it.hasField("Ecom_User_ID") || it.hasField("Ecom_Password")
+      }
+      if (isCredentialForm) {
+        break
+      }
+
+      val relayForm = forms.firstOrNull { form ->
+        form.hasField("SAMLRequest") ||
+          form.hasField("option") ||
+          form.action.contains("nidp", ignoreCase = true) ||
+          form.action.contains("saml", ignoreCase = true) ||
+          form.action.contains("panopto", ignoreCase = true)
+      } ?: forms.firstOrNull { it.action.isNotBlank() && landing.url.host.equals(NIDP_HOST, ignoreCase = true) }
+
+      if (relayForm == null) {
+        break
+      }
+
+      val nextUrl = resolveFormActionUrl(landing.url, relayForm.action) ?: break
+      if (nextUrl == landing.url && relayForm.fields.isEmpty()) {
+        break
+      }
+      val posted = submitParsedForm(client, landing.url, relayForm)
+      if (posted is HttpFollowOutcome.TokenCaptured) {
+        return posted
+      }
+      landing = posted as HttpFollowOutcome.LandingPage
+    }
+
+    return landing
+  }
+
+  private fun authenticateOnNidpForm(
+    client: OkHttpClient,
+    ssoUrl: HttpUrl,
+    username: String,
+    idNumber: String,
+    password: String,
+  ): HttpFollowOutcome {
+    if (!ssoUrl.isHttps || !ssoUrl.host.equals(NIDP_HOST, ignoreCase = true)) {
+      throw NidpAuthError(
+        "UNTRUSTED_SSO_HOST",
+        "Refusing to submit TAU credentials to non-NIDP host: ${ssoUrl.scheme}://${ssoUrl.host}",
+      )
+    }
+
+    val initBody = FormBody.Builder()
+      .add("option", "credential")
+      .add("initiateLoginSequence", "true")
+      .add("isAjax", "true")
+      .build()
+    client.newCall(
+      Request.Builder()
+        .url(ssoUrl)
+        .post(initBody)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .build(),
+    ).execute().use { _ -> }
+
+    val credBody = FormBody.Builder()
+      .add("option", "credential")
+      .add("isAjax", "true")
+      .add("Ecom_User_ID", username)
+      .add("Ecom_User_Pid", idNumber)
+      .add("Ecom_Password", password)
+      .build()
+
+    val credText = client.newCall(
+      Request.Builder()
+        .url(ssoUrl)
+        .post(credBody)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .build(),
+    ).execute().use { res ->
+      res.body?.string().orEmpty()
+    }
+
+    val compactCredText = credText.replace(Regex("\\s+"), "")
+    if (compactCredText.contains("\"isError\":true", ignoreCase = true) ||
+      compactCredText.contains("WRONG_USERNAME_OR_PASSWORD", ignoreCase = true)
+    ) {
+      throw NidpAuthError("INVALID_CREDENTIALS", "Wrong username, ID number, or password.")
+    }
+
+    val postAuthStep = executeAndFollowForToken(
+      client,
+      Request.Builder()
+        .url(ssoUrl)
+        .get()
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .build(),
+    )
+    if (postAuthStep is HttpFollowOutcome.TokenCaptured) {
+      return postAuthStep
+    }
+
+    val assertionPage = postAuthStep as HttpFollowOutcome.LandingPage
+    val assertionForms = parseHtmlForms(assertionPage.html)
+    val samlForm = assertionForms.firstOrNull { it.hasField("SAMLResponse") }
+      ?: throw NidpAuthError("SAML_ASSERTION_MISSING", "Failed to locate SAMLResponse form after NIDP login.")
+
+    return submitParsedForm(client, assertionPage.url, samlForm)
+  }
+
+  private fun verifyPanoptoSessionServerSide(client: OkHttpClient): Boolean {
+    try {
+      val homeReq = Request.Builder()
+        .url("https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx")
+        .get()
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .build()
+      val homeStep = executeAndFollowForToken(client, homeReq)
+      if (homeStep is HttpFollowOutcome.LandingPage) {
+        val redirectedToLogin = homeStep.url.encodedPath.contains("/Auth/Login.aspx", ignoreCase = true)
+        if (!redirectedToLogin &&
+          homeStep.statusCode in 200..299 &&
+          (PANOPTO_AUTH_TRUE_REGEX.containsMatchIn(homeStep.html) || PANOPTO_USER_ID_REGEX.containsMatchIn(homeStep.html))
+        ) {
+          return true
+        }
+        if (redirectedToLogin || PANOPTO_AUTH_FALSE_REGEX.containsMatchIn(homeStep.html)) {
+          return false
+        }
+      }
+    } catch (_: Throwable) {
+    }
+
+    try {
+      val probeBody = """{"queryParameters":{"maxResults":5,"page":0}}"""
+        .toRequestBody("application/json; charset=utf-8".toMediaType())
+      val probeReq = Request.Builder()
+        .url("https://tau.cloud.panopto.eu/Panopto/Services/Data.svc/GetSessions")
+        .post(probeBody)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "application/json")
+        .build()
+      client.newCall(probeReq).execute().use { res ->
+        if (!res.isSuccessful) return false
+        val body = res.body?.string().orEmpty()
+        if (!body.contains("\"Results\"", ignoreCase = true)) return false
+        val hasEmptyResultsOnly = Regex("\"Results\"\\s*:\\s*\\[\\s*\\]").containsMatchIn(body)
+        if (hasEmptyResultsOnly) return false
+        val onlyDemo = body.contains("open2019", ignoreCase = true) ||
+          body.contains("Get Started with Panopto", ignoreCase = true)
+        return !onlyDemo
+      }
+    } catch (_: Throwable) {
+      return false
+    }
+  }
+
+  @ReactMethod
+  fun ensurePanoptoSso(
+    username: String?,
+    idNumber: String?,
+    password: String?,
+    forceRefresh: Boolean,
+    sampleCourseId: Double,
+    promise: Promise,
+  ) {
+    ioExecutor.execute {
+      try {
+        val cookieManager = getSafeCookieManager()
+        val client = buildHybridOkHttpClient(cookieManager)
+        val hasCreds =
+          !username.isNullOrBlank() && !idNumber.isNullOrBlank() && !password.isNullOrBlank()
+
+        if (!forceRefresh && hasAnyPanoptoAspxAuthCookie(cookieManager) && verifyPanoptoSessionServerSide(client)) {
+          flushCookieManagerQuietly(cookieManager)
+          val result = Arguments.createMap().apply {
+            putBoolean("authenticated", true)
+            putBoolean("needsInteractiveSso", false)
+          }
+          promise.resolve(result)
+          return@execute
+        }
+
+        var needsInteractive = false
+
+        fun runPanoptoBounceChain(startUrl: String): Boolean {
+          val initialHttpUrl = startUrl.toHttpUrlOrNull() ?: return false
+          val step = executeAndFollowForToken(
+            client,
+            Request.Builder()
+              .url(initialHttpUrl)
+              .get()
+              .header("User-Agent", BROWSER_USER_AGENT)
+              .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+              .build(),
+          )
+          if (step !is HttpFollowOutcome.LandingPage) return false
+
+          var landing: HttpFollowOutcome.LandingPage = step
+          var guard = 0
+          while (guard < 5) {
+            guard += 1
+            val advanced = advanceMoodleAndSamlForms(client, landing)
+            if (advanced !is HttpFollowOutcome.LandingPage) break
+            landing = advanced
+
+            val forms = parseHtmlForms(landing.html)
+            val isCredPrompt = forms.any { it.hasField("Ecom_User_ID") || it.hasField("Ecom_Password") }
+            if (isCredPrompt) {
+              if (!hasCreds) {
+                needsInteractive = true
+                return false
+              }
+              val authRes = authenticateOnNidpForm(client, landing.url, username!!, idNumber!!, password!!)
+              if (authRes !is HttpFollowOutcome.LandingPage) break
+              landing = authRes
+              continue
+            }
+
+            if (PANOPTO_URL_REGEX.containsMatchIn(landing.url.toString()) &&
+              !landing.url.encodedPath.contains("/Auth/Login.aspx", ignoreCase = true)
+            ) {
+              break
+            }
+          }
+
+          flushCookieManagerQuietly(cookieManager)
+          return verifyPanoptoSessionServerSide(client)
+        }
+
+        // Strategy 1: Panopto Auth/Login.aspx Moodle external provider bounce (?instance=Moodle<year>&AllowBounce=true)
+        var authed = false
+        try {
+          val loginStep = executeAndFollowForToken(
+            client,
+            Request.Builder()
+              .url("https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx")
+              .get()
+              .header("User-Agent", BROWSER_USER_AGENT)
+              .build(),
+          )
+          if (loginStep is HttpFollowOutcome.LandingPage) {
+            val currentYear = Calendar.getInstance().get(Calendar.YEAR).toString()
+            val providerCandidates = PANOPTO_LOGIN_OPTION_REGEX.findAll(loginStep.html)
+              .map { it.groupValues[1].trim() }
+              .toList()
+            val selectedProvider = providerCandidates.firstOrNull { it.equals("Moodle$currentYear", ignoreCase = true) }
+              ?: providerCandidates.firstOrNull()
+              ?: "Moodle$currentYear"
+            val bounceUrl =
+              "https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx?instance=${URLEncoder.encode(selectedProvider, "UTF-8")}&AllowBounce=true"
+            authed = runPanoptoBounceChain(bounceUrl)
+          }
+        } catch (err: NidpAuthError) {
+          promise.reject(err.code, err.message)
+          return@execute
+        } catch (_: Throwable) {
+        }
+
+        // Strategy 2: Moodle block_panopto SSO.php endpoint fallback
+        if (!authed && !needsInteractive) {
+          try {
+            val cid = if (sampleCourseId > 0) sampleCourseId.toLong() else 0L
+            val ssoUrl = if (cid > 0L) {
+              "$MOODLE_BASE_URL/blocks/panopto/SSO.php?course_id=$cid"
+            } else {
+              "$MOODLE_BASE_URL/blocks/panopto/SSO.php"
+            }
+            authed = runPanoptoBounceChain(ssoUrl)
+          } catch (err: NidpAuthError) {
+            promise.reject(err.code, err.message)
+            return@execute
+          } catch (_: Throwable) {
+          }
+        }
+
+        if (authed) {
+          flushCookieManagerQuietly(cookieManager)
+        }
+        val result = Arguments.createMap().apply {
+          putBoolean("authenticated", authed)
+          putBoolean("needsInteractiveSso", !authed && (needsInteractive || !hasCreds))
+        }
+        promise.resolve(result)
+      } catch (err: Throwable) {
+        promise.reject(
+          "PANOPTO_SSO_FAILED",
+          err.message ?: "Native Panopto SSO handshake failed.",
+          err,
+        )
+      }
+    }
+  }
+
   // ── 5. Non-Redirecting OkHttp + CookieManager Hybrid Moodle Mobile Token Launch ──
 
   @ReactMethod
@@ -442,89 +889,7 @@ class NoodleNativeModule(
     ioExecutor.execute {
       try {
         val cookieManager = getSafeCookieManager()
-        val sessionCookies = CopyOnWriteArrayList<Cookie>()
-
-        val hybridJar = object : CookieJar {
-          override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            val now = System.currentTimeMillis()
-            for (cookie in cookies) {
-              sessionCookies.removeAll { existing ->
-                existing.name.equals(cookie.name, ignoreCase = false) &&
-                  existing.domain.equals(cookie.domain, ignoreCase = true) &&
-                  existing.path == cookie.path
-              }
-              if (cookie.expiresAt >= now) {
-                sessionCookies.add(cookie)
-              }
-            }
-          }
-
-          override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            val now = System.currentTimeMillis()
-            val mergedByName = LinkedHashMap<String, Cookie>()
-
-            // Seed from Android WebView CookieManager first so WebView SSO sessions work seamlessly
-            val webViewCookieHeader = try {
-              cookieManager?.getCookie(url.toString())
-            } catch (_: Throwable) {
-              null
-            }
-            if (!webViewCookieHeader.isNullOrBlank()) {
-              for (segment in webViewCookieHeader.split(';')) {
-                val trimmed = segment.trim()
-                val eqIdx = trimmed.indexOf('=')
-                if (eqIdx > 0) {
-                  val cName = trimmed.substring(0, eqIdx).trim()
-                  val cVal = trimmed.substring(eqIdx + 1).trim()
-                  if (cName.isNotEmpty()) {
-                    try {
-                      val built = Cookie.Builder()
-                        .name(cName)
-                        .value(cVal)
-                        .domain(url.host)
-                        .path("/")
-                        .build()
-                      mergedByName[cName] = built
-                    } catch (_: Throwable) {
-                    }
-                  }
-                }
-              }
-            }
-
-            // Overlay fresher cookies captured during the current OkHttp handshake
-            for (cookie in sessionCookies) {
-              if (cookie.expiresAt >= now && cookie.matches(url)) {
-                mergedByName[cookie.name] = cookie
-              }
-            }
-
-            return mergedByName.values.toList()
-          }
-        }
-
-        val client = OkHttpClient.Builder()
-          .followRedirects(false)
-          .followSslRedirects(false)
-          .cookieJar(hybridJar)
-          .addNetworkInterceptor { chain ->
-            val response = chain.proceed(chain.request())
-            val setCookies = response.headers("Set-Cookie")
-            if (cookieManager != null && setCookies.isNotEmpty()) {
-              val urlStr = response.request.url.toString()
-              for (rawHeader in setCookies) {
-                try {
-                  cookieManager.setCookie(urlStr, rawHeader)
-                } catch (_: Throwable) {
-                }
-              }
-            }
-            response
-          }
-          .connectTimeout(20, TimeUnit.SECONDS)
-          .readTimeout(25, TimeUnit.SECONDS)
-          .writeTimeout(20, TimeUnit.SECONDS)
-          .build()
+        val client = buildHybridOkHttpClient(cookieManager)
 
         val passport = UUID.randomUUID().toString().replace("-", "")
         val launchUrl = "$MOODLE_BASE_URL/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=$passport"
@@ -545,85 +910,14 @@ class NoodleNativeModule(
           return@execute
         }
 
-        var landing = step as HttpFollowOutcome.LandingPage
-
-        // If Moodle landed on /login/index.php without auto-redirecting to /auth/saml2/login.php, follow the SAML link
-        if (landing.url.host.endsWith("tau.ac.il", ignoreCase = true) &&
-          !landing.url.host.equals(NIDP_HOST, ignoreCase = true)
-        ) {
-          val samlLinkMatch = SAML_LOGIN_LINK_REGEX.find(landing.html)
-          if (samlLinkMatch != null) {
-            val rawHref = decodeHtmlEntities(samlLinkMatch.groupValues[1])
-            val samlTarget = landing.url.resolve(rawHref)
-            if (samlTarget != null) {
-              step = executeAndFollowForToken(
-                client,
-                Request.Builder()
-                  .url(samlTarget)
-                  .get()
-                  .header("User-Agent", BROWSER_USER_AGENT)
-                  .build(),
-              )
-              if (step is HttpFollowOutcome.TokenCaptured) {
-                flushCookieManagerQuietly(cookieManager)
-                resolveTokenOutcome(promise, step)
-                return@execute
-              }
-              landing = step as HttpFollowOutcome.LandingPage
-            }
-          }
+        step = advanceMoodleAndSamlForms(client, step as HttpFollowOutcome.LandingPage)
+        if (step is HttpFollowOutcome.TokenCaptured) {
+          flushCookieManagerQuietly(cookieManager)
+          resolveTokenOutcome(promise, step)
+          return@execute
         }
 
-        // Advance through any intermediate SAMLRequest / session-init relay forms
-        // (e.g., Moodle -> NIDP SAMLRequest POST or NIDP session init form)
-        var relayGuard = 0
-        while (relayGuard < 4) {
-          relayGuard += 1
-          val forms = parseHtmlForms(landing.html)
-          val samlResponseForm = forms.firstOrNull { it.hasField("SAMLResponse") }
-          if (samlResponseForm != null) {
-            // Active SSO session already yielded a SAMLResponse without needing credentials!
-            val posted = submitParsedForm(client, landing.url, samlResponseForm)
-            if (posted is HttpFollowOutcome.TokenCaptured) {
-              flushCookieManagerQuietly(cookieManager)
-              resolveTokenOutcome(promise, posted)
-              return@execute
-            }
-            landing = posted as HttpFollowOutcome.LandingPage
-            continue
-          }
-
-          // Do not auto-submit the credential login form as a generic relay
-          val isCredentialForm = forms.any {
-            it.hasField("Ecom_User_ID") || it.hasField("Ecom_Password")
-          }
-          if (isCredentialForm) {
-            break
-          }
-
-          val relayForm = forms.firstOrNull { form ->
-            form.hasField("SAMLRequest") ||
-              form.hasField("option") ||
-              form.action.contains("nidp", ignoreCase = true) ||
-              form.action.contains("saml", ignoreCase = true)
-          } ?: forms.firstOrNull { it.action.isNotBlank() && landing.url.host.equals(NIDP_HOST, ignoreCase = true) }
-
-          if (relayForm == null) {
-            break
-          }
-
-          val nextUrl = resolveFormActionUrl(landing.url, relayForm.action) ?: break
-          if (nextUrl == landing.url && relayForm.fields.isEmpty()) {
-            break
-          }
-          val posted = submitParsedForm(client, landing.url, relayForm)
-          if (posted is HttpFollowOutcome.TokenCaptured) {
-            flushCookieManagerQuietly(cookieManager)
-            resolveTokenOutcome(promise, posted)
-            return@execute
-          }
-          landing = posted as HttpFollowOutcome.LandingPage
-        }
+        val landing = step as HttpFollowOutcome.LandingPage
 
         // Check if credentials are available for NIDP authentication
         val hasCreds =
@@ -634,81 +928,12 @@ class NoodleNativeModule(
         }
 
         // Strict HTTPS + exact nidp.tau.ac.il host guard before ever transmitting credentials
-        val ssoUrl = landing.url
-        if (!ssoUrl.isHttps || !ssoUrl.host.equals(NIDP_HOST, ignoreCase = true)) {
-          promise.reject(
-            "UNTRUSTED_SSO_HOST",
-            "Refusing to submit TAU credentials to non-NIDP host: ${ssoUrl.scheme}://${ssoUrl.host}",
-          )
+        val finalStep = try {
+          authenticateOnNidpForm(client, landing.url, username!!, idNumber!!, password!!)
+        } catch (authErr: NidpAuthError) {
+          promise.reject(authErr.code, authErr.message)
           return@execute
         }
-
-        // Step A: Initiate AJAX credential login sequence on NIDP
-        val initBody = FormBody.Builder()
-          .add("option", "credential")
-          .add("initiateLoginSequence", "true")
-          .add("isAjax", "true")
-          .build()
-        client.newCall(
-          Request.Builder()
-            .url(ssoUrl)
-            .post(initBody)
-            .header("User-Agent", BROWSER_USER_AGENT)
-            .build(),
-        ).execute().use { _ -> }
-
-        // Step B: Submit TAU credentials strictly to https://nidp.tau.ac.il
-        val credBody = FormBody.Builder()
-          .add("option", "credential")
-          .add("isAjax", "true")
-          .add("Ecom_User_ID", username!!)
-          .add("Ecom_User_Pid", idNumber!!)
-          .add("Ecom_Password", password!!)
-          .build()
-
-        val credText = client.newCall(
-          Request.Builder()
-            .url(ssoUrl)
-            .post(credBody)
-            .header("User-Agent", BROWSER_USER_AGENT)
-            .build(),
-        ).execute().use { res ->
-          res.body?.string().orEmpty()
-        }
-
-        val compactCredText = credText.replace(Regex("\\s+"), "")
-        if (compactCredText.contains("\"isError\":true", ignoreCase = true) ||
-          compactCredText.contains("WRONG_USERNAME_OR_PASSWORD", ignoreCase = true)
-        ) {
-          promise.reject("INVALID_CREDENTIALS", "Wrong username, ID number, or password.")
-          return@execute
-        }
-
-        // Step C: Fetch post-authentication SAMLResponse assertion page from NIDP
-        val postAuthStep = executeAndFollowForToken(
-          client,
-          Request.Builder()
-            .url(ssoUrl)
-            .get()
-            .header("User-Agent", BROWSER_USER_AGENT)
-            .build(),
-        )
-        if (postAuthStep is HttpFollowOutcome.TokenCaptured) {
-          flushCookieManagerQuietly(cookieManager)
-          resolveTokenOutcome(promise, postAuthStep)
-          return@execute
-        }
-
-        val assertionPage = postAuthStep as HttpFollowOutcome.LandingPage
-        val assertionForms = parseHtmlForms(assertionPage.html)
-        val samlForm = assertionForms.firstOrNull { it.hasField("SAMLResponse") }
-        if (samlForm == null) {
-          promise.reject("SAML_ASSERTION_MISSING", "Failed to locate SAMLResponse form after NIDP login.")
-          return@execute
-        }
-
-        // Step D: POST SAMLResponse back to Moodle SP and intercept moodlemobile://token=...
-        val finalStep = submitParsedForm(client, assertionPage.url, samlForm)
         if (finalStep is HttpFollowOutcome.TokenCaptured) {
           flushCookieManagerQuietly(cookieManager)
           resolveTokenOutcome(promise, finalStep)

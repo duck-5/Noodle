@@ -20,6 +20,13 @@ interface NoodleNativeModuleInterface {
     idNumber: string | null,
     password: string | null
   ): Promise<{ token?: string; redirectUrl?: string }>;
+  ensurePanoptoSso(
+    username: string | null,
+    idNumber: string | null,
+    password: string | null,
+    forceRefresh: boolean,
+    sampleCourseId: number
+  ): Promise<{ authenticated: boolean; needsInteractiveSso?: boolean }>;
 }
 
 export interface SaveExplorerResult {
@@ -168,6 +175,46 @@ export async function saveFileWithSystemExplorerNative(
       cancelled: false,
       errorCode: code,
       error: err?.message || 'Failed to save file with system explorer.',
+    };
+  }
+}
+
+export interface PanoptoSsoNativeResult {
+  authenticated: boolean;
+  needsInteractiveSso?: boolean;
+  unsupported?: boolean;
+  errorCode?: string;
+}
+
+export async function ensurePanoptoSsoNative(options?: {
+  username?: string;
+  idNumber?: string;
+  password?: string;
+  forceRefresh?: boolean;
+  sampleCourseId?: number;
+}): Promise<PanoptoSsoNativeResult> {
+  const mod = getNoodleNative();
+  if (!mod || typeof mod.ensurePanoptoSso !== 'function') {
+    return { authenticated: false, unsupported: true };
+  }
+  try {
+    const res = await mod.ensurePanoptoSso(
+      options?.username ?? null,
+      options?.idNumber ?? null,
+      options?.password ?? null,
+      Boolean(options?.forceRefresh),
+      typeof options?.sampleCourseId === 'number' && Number.isFinite(options.sampleCourseId)
+        ? options.sampleCourseId
+        : 0
+    );
+    return {
+      authenticated: Boolean(res?.authenticated),
+      needsInteractiveSso: Boolean(res?.needsInteractiveSso),
+    };
+  } catch (err: any) {
+    return {
+      authenticated: false,
+      errorCode: typeof err?.code === 'string' ? err.code : 'PANOPTO_SSO_FAILED',
     };
   }
 }

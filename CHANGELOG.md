@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [4.3.1-beta.1] - 2026-12-15
+
+### Added
+- **Signed Android App Bundle (`.aab`) Release CI Generation (`.github/workflows/release-extension.yml`, `TC-CICD-02`)**:
+  - Updated `build-android` and `release` in `.github/workflows/release-extension.yml` to run `./gradlew app:assembleRelease app:bundleRelease`, verify `noodle-v<tag_version>-android.aab` (`>= 5 MiB`, embedded `base/assets/index.android.bundle`, release keystore signature via `jarsigner -verify` rejecting `CN=Android Debug`), include it in `SHA256SUMS.txt`, and attach both `.apk` and `.aab` to tag-triggered GitHub Releases & pre-releases.
+
+### Fixed
+- **Mobile Panopto Auto-SSO, Empty-Sync "All recordings watched" False State & Friendly Warning Copy (`#70`, `TC-PAN-11`, `TC-MOB-027`)**:
+  - **Core Panopto SSO Hardening (`packages/moodle-client/src/panoptoScraper.ts`, `syncEngine.ts`)**: Prevented `ensurePanoptoAuthenticated` from false-positiving on guest/login redirects (`Home.aspx` → `/Auth/Login.aspx`) or public demo folders (`Open2019` / `Get Started with Panopto`) in `Data.svc/GetSessions`, fixed order-independent `<input>` extraction in `ensureMoodleWebSessionWithCreds`, added `Auth/Login.aspx?instance=Moodle<year>&AllowBounce=true` external-provider fallback, and replaced the intimidating `"No recordings returned for folder ... Ensure you are signed into tau.cloud.panopto.eu in your browser..."` error with calm auth/empty status messages.
+  - **Native Android Panopto SSO (`apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `src/services/nativeBridge.ts`, `backgroundSync.ts`)**: Added `ensurePanoptoSso` using `OkHttpClient().followRedirects(false)` + Android `WebView CookieManager` `hybridJar` (matching `fetchMoodleMobileTokenViaLaunch`), wired `onEnsurePanoptoAuth` in `backgroundSync.ts` so first-install sync and re-syncs authenticate `.ASPXAUTH` automatically whenever WebView/NIDP cookies or saved credentials are available, and hydrated cached `syncWarnings` on startup in `use-app-state.tsx`.
+  - **Accurate Home & Recordings Empty/Warning UX (`apps/mobile/src/app/(tabs)/index.tsx`, `recordings.tsx`, `src/services/i18n.ts`)**: Stopped displaying `"All recordings watched."` (`"כל ההקלטות נצפו."`) when zero recordings have been synced; surfaced clear `"Sign in to Panopto"` (with in-place `SsoWebViewModal` button) or date-range guidance (`"Load earlier recordings"`) and mapped technical Panopto warnings cleanly in Hebrew & English.
+
+---
+
 ## [4.3.0] - 2026-12-15
 
 ### Added
@@ -183,7 +197,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - Added `.queue-delete-btn` (`<TrashIcon />` to dismiss, `<EyeIcon />` to unhide) to Panopto recording cards in the **Dashboard Catch-Up Queue** (`.catchup-item`) and **Course Page** (`renderRecordingRow`), persisting dismissed recording IDs in `ExtensionSettings.hiddenRecordings` and routing them via `partitionPanoptoRecordingsByTrackedHosts` into the existing collapsible **Hidden Recordings List** (`.panopto-hidden-recordings-drawer`) while excluding them from Catch-Up queues, Toolbar Popup counts, and course progress/gaps.
 - **Automated Tag-Triggered GitHub Release Workflow (`.github/workflows/release-extension.yml`, `scripts/verify-release.mjs`, `scripts/build-releases.py`, `scripts/package-source.py`, `TC-EXT-BRW-01`)**:
   - Added `.github/workflows/release-extension.yml` triggered on `v*` tag pushes (excluded via `tags-ignore: ['v*']` in `build-extension.yml` to prevent duplicate workflow runs).
-  - Added `scripts/verify-release.mjs` (backed by unit tests in `scripts/verify-release.test.mjs`) to verify the pushed git tag matches `apps/extension/src/manifest.json` and `apps/extension/package.json` versions and extract release notes from `CHANGELOG.md` (`## [<version>]` with `## [Unreleased]` fallback).
+  - Added `scripts/verify-release.mjs` (backed by unit tests in `scripts/verify-release.test.mjs`) to verify the pushed git tag matches `apps/extension/src/manifest.json` and `apps/extension/package.json` versions and extract release notes from `CHANGELOG.md` (`## [<version>]` with `## [Unreleased]
+
+---
+
+## [4.3.1-beta.1] - 2026-12-15
+
+### Added
+- **Signed Android App Bundle (`.aab`) Release CI Generation (`.github/workflows/release-extension.yml`, `TC-CICD-02`)**:
+  - Updated `build-android` and `release` in `.github/workflows/release-extension.yml` to run `./gradlew app:assembleRelease app:bundleRelease`, verify `noodle-v<tag_version>-android.aab` (`>= 5 MiB`, embedded `base/assets/index.android.bundle`, release keystore signature via `jarsigner -verify` rejecting `CN=Android Debug`), include it in `SHA256SUMS.txt`, and attach both `.apk` and `.aab` to tag-triggered GitHub Releases & pre-releases.
+
+### Fixed
+- **Mobile Panopto Auto-SSO, Empty-Sync "All recordings watched" False State & Friendly Warning Copy (`#70`, `TC-PAN-11`, `TC-MOB-027`)**:
+  - **Core Panopto SSO Hardening (`packages/moodle-client/src/panoptoScraper.ts`, `syncEngine.ts`)**: Prevented `ensurePanoptoAuthenticated` from false-positiving on guest/login redirects (`Home.aspx` → `/Auth/Login.aspx`) or public demo folders (`Open2019` / `Get Started with Panopto`) in `Data.svc/GetSessions`, fixed order-independent `<input>` extraction in `ensureMoodleWebSessionWithCreds`, added `Auth/Login.aspx?instance=Moodle<year>&AllowBounce=true` external-provider fallback, and replaced the intimidating `"No recordings returned for folder ... Ensure you are signed into tau.cloud.panopto.eu in your browser..."` error with calm auth/empty status messages.
+  - **Native Android Panopto SSO (`apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `src/services/nativeBridge.ts`, `backgroundSync.ts`)**: Added `ensurePanoptoSso` using `OkHttpClient().followRedirects(false)` + Android `WebView CookieManager` `hybridJar` (matching `fetchMoodleMobileTokenViaLaunch`), wired `onEnsurePanoptoAuth` in `backgroundSync.ts` so first-install sync and re-syncs authenticate `.ASPXAUTH` automatically whenever WebView/NIDP cookies or saved credentials are available, and hydrated cached `syncWarnings` on startup in `use-app-state.tsx`.
+  - **Accurate Home & Recordings Empty/Warning UX (`apps/mobile/src/app/(tabs)/index.tsx`, `recordings.tsx`, `src/services/i18n.ts`)**: Stopped displaying `"All recordings watched."` (`"כל ההקלטות נצפו."`) when zero recordings have been synced; surfaced clear `"Sign in to Panopto"` (with in-place `SsoWebViewModal` button) or date-range guidance (`"Load earlier recordings"`) and mapped technical Panopto warnings cleanly in Hebrew & English.` fallback).
   - Packaged Chrome (`noodle-v<version>-chrome.zip` with `manifest.json` `key` stripped), Firefox (`noodle-v<version>-firefox.zip`), AMO reviewer source archive (`noodle-v<version>-source-code.zip`), signed Firefox `.xpi` (`noodle-v<version>-firefox.xpi` via `web-ext sign` using `WEB_EXT_API_KEY` / `WEB_EXT_API_SECRET` secrets and configurable `AMO_CHANNEL` defaulting to `listed`), and `SHA256SUMS.txt` into the published GitHub Release.
   - Updated `docs/developer-guide.md` and `docs/TEST_CASES.md` with release workflow setup, required AMO secrets, and test case traceability.
 - **Sidebar "Take Tour" Button & Store Version Update Checker Banner (`apps/extension`, `TC-EXT-03`, `TC-EXT-05`)**:

@@ -233,7 +233,7 @@ graph LR
 | **TC-MOB-01** | Animated Splash & Brand Launch Screen | Mobile Only | Browser Agent | Mobile Specials |
 | **TC-MOB-02** | Offline SQLite Cache Rendering | Mobile Only | Automated & Browser Agent | Mobile Specials |
 | **TC-MOB-025** | Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`#62`) | Mobile Only | Automated | Mobile Release & Updates |
-| **TC-CICD-02** | Tag-Triggered Signed Android Release APK Build, `apksigner` v2+ Verification & GitHub Release Asset (`#62`) | Mobile & CI | Automated | CI/CD Release |
+| **TC-CICD-02** | Tag-Triggered Signed Android Release APK & App Bundle (`.aab`) Build, Signature Verification & GitHub Release Asset (`#62`) | Mobile & CI | Automated | CI/CD Release |
 | **TC-EDGE-01** | Token Expiration During Active Sync | All (Mobile + Chrome + Firefox) | Automated & Browser Agent | Edge & Stress |
 | **TC-EDGE-02** | Corrupted / Malformed Course Metadata | All (Mobile + Chrome + Firefox) | Automated | Edge & Stress |
 | **TC-EDGE-03** | High Course Volume Stress (30+ Courses) | All (Mobile + Chrome + Firefox) | Automated & Browser Agent | Edge & Stress |
@@ -293,6 +293,7 @@ graph LR
 | **TC-MOB-024** | Mobile OkHttp `moodlemobile://` Silent Token Renewal & Session-Expired Reconnect Banner (`C5`) | Mobile Only | Automated & Browser Agent | Mobile Auth & Native |
 | **TC-MOB-025** | Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`D6`, `#62`) | Mobile Only | Automated | Mobile Native & Updates |
 | **TC-MOB-026** | Mobile Parity Pack (Overhauled Coffee, Scoped Sync, Global Search, Multi-Host Picker, Onboarding & Splash) | Mobile Only | Automated | Mobile Parity & State |
+| **TC-MOB-027** | Mobile Native Panopto Auto-SSO, Guest/Demo Auth Rejection & Friendly Empty-Sync UX (`#70`, `TC-PAN-11`) | All (Mobile + Core) | Automated | Panopto & Mobile UX |
 | **TC-EXT-PAR-01** | Extension Parity Pack (Light/System Themes, Enhanced Grades Tab, Cross-Device Progress Mode & Localized Alerts) | Extension (Chrome & Firefox) | Automated | Extension Themes & Grades |
 
 
@@ -2247,14 +2248,14 @@ graph LR
   2. `updateChecker.ts` checks `https://api.github.com/repos/duck-5/Noodle/releases/latest` (6-hour SQLite cache, draft/prerelease exclusion, strict `https://github.com/duck-5/Noodle/` `.apk` asset verification, per-version dismissal in `dismissed_update_version`) and surfaces a non-intrusive dismissible `apk-update-banner` in `_layout.tsx` plus a manual `settings-check-updates-btn` and synced `v<version>` badge in `settings.tsx`.
 * **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test` (`__tests__/unit/releaseAndUpdate.test.ts`), and `pnpm --filter mobile exec expo prebuild --platform android --no-install --clean`.
 
-#### TC-CICD-02: Parallel Signed Android Release APK Build, `apksigner` v2+ Verification & GitHub Release Publishing (`D6`, `#62`)
+#### TC-CICD-02: Parallel Signed Android Release APK & App Bundle (`.aab`) Build, Signature Verification & GitHub Release Publishing (`D6`, `#62`)
 * **Platform Target**: `Mobile & GitHub Actions CI`
 * **Modality**: `Automated`
 * **Target Components**: `.github/workflows/release-extension.yml`, `.github/workflows/build-extension.yml`, `scripts/verify-release.mjs`, `scripts/verify-release.test.mjs`, `docs/developer-guide.md`
 * **Expected Behavior**:
-  1. On `v*` tag pushes (and standalone via `workflow_dispatch`), `build-android` validates `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` upfront with `keytool -list`, runs mobile `typecheck` & sequential Jest unit tests, runs `expo prebuild --platform android --no-install --clean`, and assembles a signed release APK (`armeabi-v7a,arm64-v8a`) with `NOODLE_REQUIRE_RELEASE_SIGNING=true`.
-  2. Post-build verification writes `unzip -l`, `apksigner verify`, and `aapt2 dump badging` outputs to temporary files (preventing `SIGPIPE` false negatives under `set -o pipefail`) and asserts embedded `assets/index.android.bundle`, APK Signature Scheme v2+ (`apksigner verify --min-sdk-version 24 --print-certs`) with a non-debug certificate, and `aapt2 dump badging` match for `com.noodle.tau`, `versionCode`, `versionName`, `armeabi-v7a`, and `arm64-v8a`, wiping the temporary keystore in `if: always()`.
-  3. On stable `v*` tag pushes, `release` combines browser extension archives and `noodle-v<version>-android.apk`, generates a unified `SHA256SUMS.txt`, asserts all required release files are non-empty, and publishes all assets atomically via `gh release create --repo "$GH_REPO"` (with idempotent `gh release edit` + `gh release upload --clobber` fallback on job re-runs). On prerelease `vX.Y.Z-beta.N` (or `-alpha`/`-rc`) tags, `parseReleaseTag` validates against base numeric `X.Y.Z` manifests while `release-extension.yml` skips `build-extension`/`publish-chrome-web-store`, stamps Android `versionName` with `X.Y.Z-beta.N`, and publishes `noodle-v<tag_version>-android.apk` + `SHA256SUMS.txt` with `--prerelease`.
+  1. On `v*` tag pushes (and standalone via `workflow_dispatch`), `build-android` validates `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` upfront with `keytool -list`, runs mobile `typecheck` & sequential Jest unit tests, runs `expo prebuild --platform android --no-install --clean`, and assembles both a signed release APK and signed release App Bundle (`app:assembleRelease app:bundleRelease`, `armeabi-v7a,arm64-v8a`) with `NOODLE_REQUIRE_RELEASE_SIGNING=true`.
+  2. Post-build verification writes `unzip -l`, `apksigner verify`, `jarsigner -verify`, and `aapt2 dump badging` outputs to temporary files (preventing `SIGPIPE` false negatives under `set -o pipefail`) and asserts embedded `assets/index.android.bundle` / `base/assets/index.android.bundle`, APK Signature Scheme v2+ (`apksigner verify --min-sdk-version 24 --print-certs`) and AAB JAR signature with a non-debug certificate, and `aapt2 dump badging` match for `com.noodle.tau`, `versionCode`, `versionName`, `armeabi-v7a`, and `arm64-v8a`, wiping the temporary keystore in `if: always()`.
+  3. On stable `v*` tag pushes, `release` combines browser extension archives, `noodle-v<version>-android.apk`, and `noodle-v<version>-android.aab`, generates a unified `SHA256SUMS.txt`, asserts all required release files are non-empty, and publishes all assets atomically via `gh release create --repo "$GH_REPO"` (with idempotent `gh release edit` + `gh release upload --clobber` fallback on job re-runs). On prerelease `vX.Y.Z-beta.N` (or `-alpha`/`-rc`) tags, `parseReleaseTag` validates against base numeric `X.Y.Z` manifests while `release-extension.yml` skips `build-extension`/`publish-chrome-web-store`, stamps Android `versionName` with `X.Y.Z-beta.N`, and publishes `noodle-v<tag_version>-android.apk`, `noodle-v<tag_version>-android.aab`, and `SHA256SUMS.txt` with `--prerelease`.
 
 #### TC-MOB-026: Mobile Parity Pack (Overhauled Coffee Theme, Scoped Sync, Global Search, Multi-Host Picker & Onboarding)
 * **Platform Target**: `Mobile Only`
@@ -2276,3 +2277,13 @@ graph LR
   2. `GradesTab` displays graded item & course count pills, Moodle Gradebook Total badges (`syncResult.gradeSummaries`), percentage sub-labels for non-100 scales, HTML-stripped feedback, and clickable course titles navigating to `CourseDetailView`.
   3. `semesterProgressMode` persists cleanly inside synced `ExtensionSettings`; `invalidateSsoSession` sends `sesskey` and Panopto `Logout.aspx?_t=...` with `cache: 'no-store'`; `checkAndNotify` localizes assignment/deadline notifications in Hebrew and English.
 * **Verification**: `pnpm --filter extension exec tsc -b`, `pnpm --filter extension run build:chrome`, `pnpm --filter extension run build:firefox`, `pnpm run test:parity`, `pnpm --filter extension test`.
+
+#### TC-MOB-027 / TC-PAN-11: Mobile Native Panopto Auto-SSO, Guest/Demo Rejection & Friendly Empty-Sync UX (`#70`)
+* **Platform Target**: `Mobile & @tautracker/moodle-client`
+* **Modality**: `Automated`
+* **Target Components**: `packages/moodle-client/src/panoptoScraper.ts`, `packages/moodle-client/src/syncEngine.ts`, `apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `apps/mobile/src/services/nativeBridge.ts`, `apps/mobile/src/services/backgroundSync.ts`, `apps/mobile/src/hooks/use-app-state.tsx`, `apps/mobile/src/app/(tabs)/index.tsx`, `apps/mobile/src/app/(tabs)/recordings.tsx`, `apps/mobile/src/services/i18n.ts`, `packages/moodle-client/__tests__/panopto.test.ts`, `apps/mobile/__tests__/unit/screens.test.tsx`, `apps/mobile/__tests__/unit/services.test.ts`, `apps/mobile/__tests__/unit/releaseAndUpdate.test.ts`
+* **Expected Behavior**:
+  1. `ensurePanoptoAuthenticated` treats `/Auth/Login.aspx` redirects as unauthenticated, ignores public demo `Data.svc/GetSessions` results (`Open2019` / `Get Started with Panopto`), parses attribute-order-independent `<input>` forms, and falls back to `Auth/Login.aspx?instance=Moodle<year>&AllowBounce=true`.
+  2. `NoodleNativeModule.ensurePanoptoSso` (bridged via `ensurePanoptoSsoNative` and wired to `onEnsurePanoptoAuth` in `backgroundSync.ts`) authenticates `.ASPXAUTH` automatically using `OkHttpClient().followRedirects(false)` + `WebView CookieManager` on first install and re-syncs.
+  3. Neither `syncEngine.ts` nor `recordings.tsx` shows intimidating `"No recordings returned for folder ..."` copy, and Home/Recordings never display `"All recordings watched."` when 0 recordings exist (showing localized Panopto sign-in or date-range guidance instead).
+* **Verification**: `pnpm run test:moodle-client`, `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test --runInBand`.
