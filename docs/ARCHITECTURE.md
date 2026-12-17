@@ -98,6 +98,7 @@ Noodle/
 │       │   ├── courseGrouping.ts   # Academic parent/sub-course & 5900* umbrella grouping
 │       │   ├── zipBuilder.ts       # Pure-TS PKZIP archive builder for mod_folder downloads
 │       │   ├── panoptoScraper.ts   # 3-tier Panopto folder discovery, session fetching & deduplication
+│       │   ├── sessionKeepAlive.ts # Persistent session touch, auth target classification & lockout circuit breaker
 │       │   └── courseParser.ts     # Regular expressions for TAU shortnames
 │
 └── legacy/                         # Archived Python FastAPI codebase (Reference only)
@@ -127,7 +128,8 @@ Noodle/
 *   **RN/Hermes Compatibility (`packages/moodle-client/src/runtimeEnv.ts` & `errors.ts`):** Because React Native defines `window` without `document`, `isBrowserEnvironment()` checks `typeof document !== 'undefined'` and `navigator.product !== 'ReactNative'` so RN executes `CookieJar`, manual `3xx` hop-by-hop redirects, `cookieAdapter` hooks, and explicit `User-Agent: MoodleMobile` REST headers while bypassing browser CORS limits. `MoodleApiError` lives in `errors.ts` (`strategies/*.ts` use `import type` for `moodleApi.js`) to prevent Metro/Hermes require cycles (`E11`).
 *   **Secure Storage, Native Bridge, CNG Prebuild & APK Update Check (`NoodleNativeModule.kt`, `withNoodleNative.js`, `nativeBridge.ts`, `updateChecker.ts`):** Sensitive credentials and `wstoken` are stored in `expo-secure-store` (with Web `localStorage`/memory fallback). `NoodleNativeModule.kt` and `NoodleNativePackage.kt` (`BaseReactPackage`) are tracked in `apps/mobile/native/android/com/noodle/tau/` and injected deterministically during `expo prebuild` by `apps/mobile/plugins/withNoodleNative.js` (which also configures Android 11+ `<queries>`, `resizeableActivity`, v1/v2/v3 release keystore signing, `armeabi-v7a,arm64-v8a` ABIs, and monotonic `versionCode`, `D6`). `NoodleNativeModule` exposes `hasPanoptoAuthCookie` (paired with HTTPS `nidp.tau.ac.il`-guarded auto-login injection in `SsoWebViewModal.tsx`, `C1`), `ensurePanoptoSso` (non-redirecting OkHttp + `WebView CookieManager` hybrid `CookieJar` performing Panopto `Login.aspx?AllowBounce=true` / `SSO.php` + NIDP SAML handshake, wired into `backgroundSync.ts` `onEnsurePanoptoAuth`, `#70`), `saveFileWithSystemExplorer` (`Intent.ACTION_CREATE_DOCUMENT` + `BaseActivityEventListener` + `ioExecutor`, `C3`), and `fetchMoodleMobileTokenViaLaunch` (non-redirecting OkHttp + WebView `CookieManager` hybrid `CookieJar` capturing `moodlemobile://token=`, wired into `auth.ts` `loginTauSso`/`renewTokenSilently` and paired with `isTokenAuthError` + the top safe-area `"Session Expired — Reconnect"` banner in `app/_layout.tsx`, `C5`). `updateChecker.ts` queries `api.github.com/repos/duck-5/Noodle/releases/latest` (6h SQLite cache + APK asset validation) to surface a non-intrusive update banner in `app/_layout.tsx` and manual check in `settings.tsx` (`D6`).
 *   **SQLite Database & State Context:** `database.ts` wraps all multi-statement writes across `database.ts` and `settingsSyncService.ts` in re-entrant `runInTransaction(fn)` (`txDepth` guard preventing nested SQLite transaction crashes, `E10`), persists courses, `assignments` (`uid`, `cutoff_date`, `is_hidden`), `files`, `meetings`, `course_sections`, `course_folders`, `course_links`, `course_announcements`, `recordings`, `course_staff`, `grade_summaries`, and `preferences` in `noodle.db` (with an in-memory fallback on Web/Jest), and persists auto-discovered `coursesPanoptoMap` folder mappings (`persistDiscoveredPanoptoFolders` via `applyLocalSettingsPatch(..., false)`, `C1`), hydrated centrally via `AppStateProvider` (`use-app-state.tsx`) and `PreferencesProvider` (`use-preferences.tsx`).
-*   **Cross-Device Sync (`settingsSyncService.ts`):** Synchronizes all 28 shared settings keys via `NOODLE_SYNC_DATA` (`deviceId: 'mobile-app'`), matching the extension's 60-minute default sync interval.
+*   **Cross-Device Sync (`settingsSyncService.ts`):** Synchronizes all 28 shared settings keys via `NOODLE_SYNC_DATA` (`deviceId: 'mobile-app'`), matching the extension's 60-minute default sync interval, while keeping `keepSessionsAlive` strictly device-local.
+*   **Persistent Sessions & In-App Viewer (`sessionKeepAlive.ts`, `AuthenticatedWebViewModal.tsx`, `moodleLink.ts`):** Preserves `privatetoken` alongside `wstoken`, runs cookie-first `keepMobileSessionsAlive` on bootstrap/`AppState` resume (`>= 15m` throttle) with strict `INVALID_CREDENTIALS` lockout protection (`sessionKeepAliveStore.ts`), and routes TAU Moodle & Panopto links through root-mounted `AuthenticatedWebViewModal` (sharing Android `CookieManager` / iOS `NSHTTPCookieStorage` with fullscreen video and external handoff) while keeping Zoom/external links on `Linking.openURL`.
 
 ---
 
@@ -135,14 +137,13 @@ Noodle/
 
 ### Browser Extension Periodic Sync
 *   **Mechanism:** `chrome.alarms` API.
-*   **Interval:** 60 minutes.
+*   **Interval:** 60 minutes (sync), 15 minutes (`sessionKeepAlive` when `keepSessionsAlive` is enabled with saved credentials).
 *   **Lifecycle:** The alarm wakes the Service Worker, which retrieves the Moodle token from `chrome.storage.local`, performs the full sync via the shared library, saves the output, and issues a native Chrome notification for any new deadlines.
 
 ### Mobile App Periodic Sync
-*   **Mechanism:** `expo-background-fetch` + `expo-task-manager`.
-*   **Interval:** OS-controlled.
-*   **iOS Execution Behavior:** iOS limits background execution frequency depending on battery level, user behavior, and network conditions. Background tasks can run every 30-120 minutes and are capped at 30 seconds of execution. The sync engine is optimized to parallelize course requests to ensure completion within this tight window.
-*   **Android Execution Behavior:** Android delegates background executions to a native `WorkManager` scheduler, offering highly consistent cron-like execution intervals.
+*   **Mechanism:** `expo-background-task` (`WorkManager` `CoroutineWorker` on Android with `NetworkType.CONNECTED` constraint; `BGTaskScheduler` on iOS) + `expo-task-manager` (`NOODLE_BACKGROUND_SYNC`), with legacy `expo-background-fetch` unregister migration and root-level bundle import in `apps/mobile/src/app/_layout.tsx`.
+*   **Interval:** User-configurable (`15`, `30`, `60`, `120` minutes, clamped `>= 15` minutes in `registerBackgroundSyncTask`).
+*   **Notification & Diff Pipeline:** Captures pre-sync SQLite assignment snapshots before partial saves, awaits `notifyNewAssignments` (new assignment alerts on `sync-updates`, gated by `notifyNewAssignments`) and `scheduleDeadlineNotifications` (`deadline-reminders` channel aligned with `dueDateGreenDays` / `dueDateYellowDays` thresholds and `deadlineNotificationMode`: `all` | `urgent_only` | `off`), and records `last_background_sync_at` / `last_background_sync_status`.
 
 ---
 

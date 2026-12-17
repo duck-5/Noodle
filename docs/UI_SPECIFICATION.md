@@ -548,6 +548,13 @@ Renders a blue accent noticeboard card at the top of the course detail page for 
 ## 13. Minimalist Iconography & Zero-Emoji Standard
 
 * **Zero Emojis**: The Noodle UI enforces a strict, professional design language. Colorful unicode emojis (such as file type emojis) are strictly prohibited across all screens, cards, badges, and file trees. They create a cheap, AI-generated appearance.
-* **Minimalist Monochrome Icons**: When visual affordances are necessary, use crisp SVG vector components (<FileIcon />, <FolderIcon />, <ClockIcon />, <DownloadIcon />, <EyeIcon />).
+* **Minimalist Monochrome Icons**: When visual affordances are necessary, use crisp SVG vector components (<FileIcon />, <FolderIcon />, <ClockIcon />, <DownloadIcon />, <EyeIcon />, <ShieldIcon />).
 * **Official Brand Assets (`E9`)**: Mobile launcher icons, adaptive foreground/monochrome layers, splash screen (`#FAF5EB` cream background), and Dashboard/Sidebar header brand marks use the official Noodle bowl icon (`apps/mobile/assets/logo.png`).
 * **Clean Restraint**: Never overuse icons. Prefer typography, clear hierarchy, and subtle neutral badges over icon clutter.
+
+---
+
+## 14. Persistent Login ("Always Stay Logged In") Controls & Mobile In-App Viewer
+
+* **Settings Controls (Extension & Mobile)**: Both Extension Settings (`SettingsTab`) and Mobile Settings (`Courses & Sync` card) provide a machine-local **"Always Stay Logged In (Moodle & Panopto)"** toggle (`keepSessionsAlive`), live status indicator (Active with last-verified timestamps / Paused — Password Update Required when the NIDP circuit breaker trips / Disabled), manual **"Refresh Sessions Now"** button, and a clear shared-device privacy note using SVG icons (no unicode emojis). Extension Settings also supports inline updating or forgetting saved browser credentials.
+* **Mobile `AuthenticatedWebViewModal`**: Opening any Moodle or Panopto URL on Android/iOS (with `keepSessionsAlive` enabled) presents a clean modal WebView toolbar (Close, Back, Forward, Reload, page domain/title, and `"Open in Browser"` external handoff) with fullscreen/PiP Panopto video playback and shared session cookies, while keeping Zoom, `mailto:`, and non-TAU links on external OS handlers.

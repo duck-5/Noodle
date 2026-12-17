@@ -2,6 +2,10 @@ import browser from 'webextension-polyfill';
 import type { StoreVersionCheckResult } from './versionChecker.js';
 import {
   getEffectiveTheme as resolveSharedEffectiveTheme,
+  createDefaultSessionKeepAliveState,
+  normalizeSessionKeepAliveState,
+  clearSessionCircuitBreaker,
+  type SessionKeepAliveState,
   type SyncResult,
   type CourseSection,
   type CourseFolder,
@@ -44,6 +48,8 @@ export interface ExtensionSettings {
   watchedRecordings?: string[];
   hiddenRecordings?: string[];
   syncIntervalMinutes?: number;
+  /** Machine-local setting: keep Moodle & Panopto browser web sessions alive (never synced across devices). */
+  keepSessionsAlive?: boolean;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
@@ -121,6 +127,36 @@ export async function setStoredSesskey(sesskey: string | null): Promise<void> {
   }
 }
 
+export const SESSION_KEEP_ALIVE_STATE_KEY = 'sessionKeepAliveState';
+
+export function resolveKeepSessionsAliveEnabled(
+  settings: Pick<ExtensionSettings, 'keepSessionsAlive'> | null | undefined,
+  hasCredentials: boolean
+): boolean {
+  if (settings?.keepSessionsAlive === false) return false;
+  if (settings?.keepSessionsAlive === true) return true;
+  return hasCredentials;
+}
+
+export async function getSessionKeepAliveState(): Promise<SessionKeepAliveState> {
+  const res = (await browser.storage.local.get(SESSION_KEEP_ALIVE_STATE_KEY).catch(() => ({}))) as {
+    sessionKeepAliveState?: unknown;
+  };
+  return res.sessionKeepAliveState !== undefined
+    ? normalizeSessionKeepAliveState(res.sessionKeepAliveState)
+    : createDefaultSessionKeepAliveState();
+}
+
+export async function setSessionKeepAliveState(state: SessionKeepAliveState): Promise<void> {
+  await browser.storage.local.set({
+    [SESSION_KEEP_ALIVE_STATE_KEY]: normalizeSessionKeepAliveState(state),
+  });
+}
+
+export async function clearSessionKeepAliveState(): Promise<void> {
+  await browser.storage.local.remove(SESSION_KEEP_ALIVE_STATE_KEY);
+}
+
 export async function getMoodleCredentials(): Promise<{ username?: string; idNumber?: string; password?: string } | null> {
   const res = (await browser.storage.local.get('moodleCredentials')) as {
     moodleCredentials?: { username?: string; idNumber?: string; password?: string };
@@ -134,6 +170,17 @@ export async function setMoodleCredentials(credentials: { username?: string; idN
     await browser.storage.local.remove('moodleCredentials');
   } else {
     await browser.storage.local.set({ moodleCredentials: credentials });
+    if (credentials.username && credentials.password) {
+      const currentState = await getSessionKeepAliveState();
+      if (
+        currentState.credentialsInvalidatedAt !== null ||
+        currentState.lastErrorCategory !== null ||
+        currentState.consecutiveTransientFailures > 0 ||
+        currentState.nextRetryAt !== null
+      ) {
+        await setSessionKeepAliveState(clearSessionCircuitBreaker(currentState));
+      }
+    }
   }
 }
 
@@ -259,15 +306,24 @@ export async function getSettings(): Promise<ExtensionSettings> {
     browser.storage.sync.get('settings').catch(() => ({})) as Promise<{ settings?: Partial<ExtensionSettings> }>,
     browser.storage.local.get('settings_local').catch(() => ({})) as Promise<{ settings_local?: Partial<ExtensionSettings> }>,
   ]);
-  return { ...DEFAULT_SETTINGS, ...localRes.settings_local, ...syncRes.settings };
+  const merged: ExtensionSettings = { ...DEFAULT_SETTINGS, ...localRes.settings_local, ...syncRes.settings };
+  // keepSessionsAlive is strictly machine-local: never allow storage.sync to inject or override it.
+  if (typeof localRes.settings_local?.keepSessionsAlive === 'boolean') {
+    merged.keepSessionsAlive = localRes.settings_local.keepSessionsAlive;
+  } else {
+    delete merged.keepSessionsAlive;
+  }
+  return merged;
 }
 
 export async function setSettings(settings: Partial<ExtensionSettings>, skipSync = false): Promise<void> {
   const current = await getSettings();
   const merged = { ...current, ...settings };
   await browser.storage.local.set({ settings_local: merged }).catch(() => {});
+  const syncPayload: Partial<ExtensionSettings> = { ...merged };
+  delete syncPayload.keepSessionsAlive;
   try {
-    await browser.storage.sync.set({ settings: merged });
+    await browser.storage.sync.set({ settings: syncPayload });
   } catch (e) {
     // storage.sync has a small per-item quota (8 KB in Chromium). Growing lists such as
     // watchedRecordings / completedAssignments can exceed it. If the write fails, drop the
@@ -278,11 +334,12 @@ export async function setSettings(settings: Partial<ExtensionSettings>, skipSync
   }
   
   if (!skipSync) {
-    // Only update timestamps for keys whose value actually changed
+    // Only update timestamps for keys whose value actually changed (skip machine-local keys)
     const timestamps = await getSettingsTimestamps();
     const now = Date.now();
     let changed = false;
     for (const [key, val] of Object.entries(settings)) {
+      if (key === 'keepSessionsAlive') continue;
       const prevVal = (current as unknown as Record<string, unknown>)[key];
       if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
         timestamps[key] = now;

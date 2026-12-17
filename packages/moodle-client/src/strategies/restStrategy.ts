@@ -459,8 +459,9 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     );
   }
 
-  public async getAutoLoginKey(): Promise<{ key: string; autologinurl: string }> {
-    return this.apiCall('tool_mobile_get_autologin_key');
+  public async getAutoLoginKey(privateToken?: string): Promise<{ key: string; autologinurl: string }> {
+    const params = privateToken ? { privatetoken: privateToken } : {};
+    return this.apiCall('tool_mobile_get_autologin_key', params);
   }
 
   public async saveNoodleSettings(settingsJson: string): Promise<void> {

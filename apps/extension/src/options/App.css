@@ -9941,3 +9941,125 @@ body.theme-light .whats-new-chip:hover {
   background: #f1f5f9;
   border-color: #4f46e5;
 }
+
+/* =========================================================
+   Always Stay Logged In (Moodle & Panopto)
+   ========================================================= */
+.keep-alive-warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius-md);
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--text-primary);
+}
+
+.keep-alive-warning-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  flex: 1;
+  min-width: 240px;
+}
+
+.keep-alive-warning-body svg {
+  color: var(--danger, #ef4444);
+}
+
+.keep-alive-warning-title {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--danger, #ef4444);
+}
+
+.keep-alive-warning-desc {
+  font-size: 0.81rem;
+  color: var(--text-secondary);
+  margin-top: 0.15rem;
+}
+
+.keep-alive-warning-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.keep-alive-warning-dismiss {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0.25rem 0.4rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+.keep-alive-warning-dismiss:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.keep-alive-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-top: 0.55rem;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.keep-alive-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.75rem;
+}
+
+.keep-alive-creds-form {
+  margin-top: 0.8rem;
+}
+
+.keep-alive-creds-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.6rem;
+}
+
+.keep-alive-form-error {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.55rem;
+  font-size: 0.8rem;
+  color: var(--danger, #ef4444);
+}
+
+.keep-alive-privacy-note {
+  margin: 0.65rem 0 0 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+body.theme-noodle .keep-alive-warning-banner,
+body.theme-light .keep-alive-warning-banner {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(220, 38, 38, 0.3);
+}
+
+body.theme-noodle .keep-alive-warning-dismiss:hover,
+body.theme-light .keep-alive-warning-dismiss:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+body.theme-coffee .keep-alive-warning-banner {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+}

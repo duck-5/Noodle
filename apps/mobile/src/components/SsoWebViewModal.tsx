@@ -12,6 +12,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { usePreferences } from '@/hooks/use-preferences';
 import {
   getStoredCredentials,
+  savePrivateToken,
+  tryExtractTokenBundleFromUrl,
   tryExtractTokenFromUrl,
   type MoodleCredentials,
 } from '@/services/auth';
@@ -360,9 +362,16 @@ export function SsoWebViewModal({
     const lower = url.toLowerCase();
     const isCustomScheme =
       lower.startsWith('moodlemobile://') || lower.startsWith('moodleapp://');
-    const extracted = tryExtractTokenFromUrl(url);
+    const bundle =
+      typeof tryExtractTokenBundleFromUrl === 'function'
+        ? tryExtractTokenBundleFromUrl(url)
+        : null;
+    const extracted = bundle?.token ?? tryExtractTokenFromUrl(url);
 
     if (extracted) {
+      if (bundle?.privateToken && typeof savePrivateToken === 'function') {
+        void savePrivateToken(bundle.privateToken).catch(() => {});
+      }
       if (!handledRef.current) {
         handledRef.current = true;
         onTokenCaptured?.(extracted);

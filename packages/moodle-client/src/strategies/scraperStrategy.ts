@@ -1146,7 +1146,7 @@ export class ScraperMoodleStrategy implements IMoodleStrategy {
     throw new UnsupportedStrategyError('Scraper', 'submitForGrading', 'Submission statement not automated via scraper');
   }
 
-  public async getAutoLoginKey(): Promise<{ key: string; autologinurl: string }> {
+  public async getAutoLoginKey(_privateToken?: string): Promise<{ key: string; autologinurl: string }> {
     throw new UnsupportedStrategyError('Scraper', 'getAutoLoginKey', 'Auto-login keys are REST exclusive');
   }
 

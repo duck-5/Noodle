@@ -232,6 +232,7 @@ graph LR
 | **TC-WEB-001** | Official Website Showcase & Responsive Feature Explorer | Website (noodle.mantin.dev) | Automated & Browser Agent | Web Showcase & Landing |
 | **TC-MOB-01** | Animated Splash & Brand Launch Screen | Mobile Only | Browser Agent | Mobile Specials |
 | **TC-MOB-02** | Offline SQLite Cache Rendering | Mobile Only | Automated & Browser Agent | Mobile Specials |
+| **TC-MOB-029** | Mobile WorkManager Background Sync (`expo-background-task`), Configurable New Assignment & Threshold-Based Deadline Notifications (`#72`) | Mobile Only | Automated | Mobile Background Sync & Notifications |
 | **TC-MOB-025** | Expo `withNoodleNative` CNG Plugin, Monotonic Semver `versionCode` & GitHub Releases APK Update Checker (`#62`) | Mobile Only | Automated | Mobile Release & Updates |
 | **TC-CICD-02** | Tag-Triggered Signed Android Release APK & App Bundle (`.aab`) Build, Signature Verification & GitHub Release Asset (`#62`) | Mobile & CI | Automated | CI/CD Release |
 | **TC-EDGE-01** | Token Expiration During Active Sync | All (Mobile + Chrome + Firefox) | Automated & Browser Agent | Edge & Stress |
@@ -2287,3 +2288,36 @@ graph LR
   2. `NoodleNativeModule.ensurePanoptoSso` (bridged via `ensurePanoptoSsoNative` and wired to `onEnsurePanoptoAuth` in `backgroundSync.ts`) authenticates `.ASPXAUTH` automatically using `OkHttpClient().followRedirects(false)` + `WebView CookieManager` on first install and re-syncs.
   3. Neither `syncEngine.ts` nor `recordings.tsx` shows intimidating `"No recordings returned for folder ..."` copy, and Home/Recordings never display `"All recordings watched."` when 0 recordings exist (showing localized Panopto sign-in or date-range guidance instead).
 * **Verification**: `pnpm run test:moodle-client`, `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test --runInBand`.
+
+#### TC-AUTH-KEEP-01: Persistent Moodle & Panopto Sessions + Account-Lockout Circuit Breaker
+* **Platform Target**: `@tautracker/moodle-client` & `Extension (Chrome & Firefox MV3)`
+* **Modality**: `Automated`
+* **Target Components**: `packages/moodle-client/src/sessionKeepAlive.ts`, `packages/moodle-client/src/panoptoScraper.ts`, `apps/extension/src/shared/storage.ts`, `apps/extension/src/shared/messaging.ts`, `apps/extension/src/background/serviceWorker.ts`, `apps/extension/src/options/App.tsx`, `apps/extension/src/popup/Popup.tsx`, `packages/moodle-client/__tests__/sessionKeepAlive.test.ts`, `apps/extension/__tests__/sessionKeepAlive.test.ts`
+* **Expected Behavior**:
+  1. `touchMoodleWebSession` keeps `MoodleSession` alive via `core_session_touch` / `/my/` without calling `managetoken.php?action=resetwstoken` (preserving mobile `wstoken`) and without hitting Panopto `Logout.aspx`.
+  2. Clicking or middle-clicking any Moodle (including multi-year archive paths like `/2025/`) or Panopto link in Options (`handleGlobalClick` / `auxclick`) or Popup routes through `ENSURE_AUTH_AND_OPEN_URL`, verifying/refreshing the target session cleanly (promoting CHIPS `.ASPXAUTH` cookies if partitioned) with a 3-minute verification TTL and 8-second pre-open timeout cap; non-TAU links (Zoom, `mailto:`, GitHub) open directly.
+  3. On `WRONG_USERNAME_OR_PASSWORD` / NIDP DOM error (`injectedPanoptoLoginStep` single-submit guard or `onInvalidCredentials`), automated logins halt immediately (`credentialsInvalidatedAt` circuit breaker) until credentials are updated or cleared; `clearUserSession` tears down the `sessionKeepAlive` alarm and state.
+  4. `ExtensionSettings.keepSessionsAlive` remains strictly machine-local (excluded from `NOODLE_SYNC_DATA` cloud sync).
+* **Verification**: `pnpm run build:moodle-client`, `pnpm --filter @tautracker/moodle-client test`, `pnpm --filter extension test`, `pnpm --filter extension run build:chrome`, `pnpm --filter extension run build:firefox`.
+
+#### TC-MOB-028: Mobile Persistent Sessions, `privatetoken` Autologin & In-App `AuthenticatedWebViewModal`
+* **Platform Target**: `Mobile (Android + iOS fallback)` & `@tautracker/moodle-client`
+* **Modality**: `Automated`
+* **Target Components**: `apps/mobile/native/android/com/noodle/tau/NoodleNativeModule.kt`, `apps/mobile/src/services/nativeBridge.ts`, `apps/mobile/src/services/auth.ts`, `apps/mobile/src/services/backgroundSync.ts`, `apps/mobile/src/services/sessionKeepAliveStore.ts`, `apps/mobile/src/services/sessionKeepAlive.ts`, `apps/mobile/src/services/moodleLink.ts`, `apps/mobile/src/components/AuthenticatedWebViewModal.tsx`, `apps/mobile/src/hooks/use-app-state.tsx`, `apps/mobile/src/app/(tabs)/settings.tsx`, `apps/mobile/__tests__/unit/sessionKeepAlive.test.ts`
+* **Expected Behavior**:
+  1. `parseMoodleMobileTokenUrl` and `NoodleNativeModule.extractMoodleTokenFromUrl` preserve `privatetoken` alongside `wstoken`, and `resolveAutoLoginUrl` passes `privatetoken` to `client.getAutoLoginKey(privateToken)` without caching single-use keys.
+  2. Tapping a Moodle or Panopto URL (`openMoodleUrl`) when `Platform.OS !== 'web'`, `keepSessionsAlive !== false`, and `AuthenticatedWebViewModal` is mounted opens in-app (`AuthenticatedWebViewModal` sharing Android `CookieManager` / iOS `sharedCookiesEnabled` `NSHTTPCookieStorage`, with fullscreen/PiP video and single-attempt NIDP handling); Zoom, `mailto:`, external hosts, `forceExternal: true`, `Platform.OS === 'web'`, or disabled `keepSessionsAlive` open externally via `Linking.openURL`.
+  3. Native `INVALID_CREDENTIALS` in `backgroundSync.ts` aborts immediately without falling through to JS `ensurePanoptoAuthenticated`, trips the persistent circuit breaker, clears stored credentials, and surfaces `sessionExpired = true`.
+  4. `AppState` transitions to `'active'` trigger `keepMobileSessionsAlive()` (throttled `>= 15` minutes) with single-flight deduplication and Settings `"Refresh Sessions Now"` controls.
+* **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test`.
+
+#### TC-MOB-029: Mobile WorkManager Background Sync (`expo-background-task`), Configurable New Assignment & Threshold-Based Deadline Notifications (`#72`)
+* **Platform Target**: `Mobile Only`
+* **Modality**: `Automated`
+* **Target Components**: `apps/mobile/app.json`, `apps/mobile/package.json`, `apps/mobile/assets/images/notification-icon.png`, `apps/mobile/src/app/_layout.tsx`, `apps/mobile/src/services/backgroundSync.ts`, `apps/mobile/src/services/notifications.ts`, `apps/mobile/src/services/settingsSyncService.ts`, `apps/mobile/src/hooks/use-app-state.tsx`, `apps/mobile/src/app/(tabs)/settings.tsx`, `apps/mobile/src/services/i18n.ts`, `apps/mobile/__tests__/unit/backgroundNotifications.test.ts`
+* **Expected Behavior**:
+  1. `registerBackgroundSyncTask()` registers `NOODLE_BACKGROUND_SYNC` via `expo-background-task` (`WorkManager` / `BGTaskScheduler`) with `minimumInterval` clamped in **minutes** (`>= 15`), skipping duplicate registrations and migrating cleanly off legacy `expo-background-fetch` tasks.
+  2. Headless `NOODLE_BACKGROUND_SYNC` execution attempts `renewTokenSilently()` if no token is cached, snapshots pre-sync assignments before partial DB writes, awaits `notifyNewAssignments()`, `scheduleDeadlineNotifications()`, and `performGoogleTasksSync()` before returning `BackgroundTaskResult.Success`, and records `last_background_sync_at` / `last_background_sync_status`.
+  3. Mobile notifications are strictly scoped to **new assignments** and **deadlines**: `notifyNewAssignments()` respects `notifyNewAssignments` and baseline/dedup guards; `scheduleDeadlineNotifications()` obeys `deadlineNotificationMode` (`all` = Yellow `dueDateGreenDays` + Red `dueDateYellowDays` + `24h`/`1h`; `urgent_only` = Red `dueDateYellowDays` + `24h`/`1h`; `off` = disabled) and reschedules automatically when thresholds change.
+  4. `app.json` configures monochrome `./assets/images/notification-icon.png` with `#C47D4E` accent on `sync-updates`, and Settings displays background sync status, `"New assignments"` switch, `"Deadline reminders"` threshold mode pills, `"Send Test Notification"`, and device settings shortcut when denied.
+* **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test --runInBand`, `pnpm --filter mobile exec expo prebuild --platform android --no-install --clean`.

@@ -2,10 +2,12 @@ import { Platform } from 'react-native';
 import type * as SecureStoreTypes from 'expo-secure-store';
 import {
   CookieJar,
+  canAttemptAutoReauth,
   decodeHTMLEntities,
   isValidIsraeliId,
   mfetch,
   mfetchFollow,
+  parseMoodleMobileTokenUrl,
   performLogin,
   type MoodleCredentials,
 } from '@tautracker/moodle-client';
@@ -14,12 +16,19 @@ import {
   clearAllCookiesNative,
   fetchMoodleMobileTokenViaLaunchNative,
 } from './nativeBridge';
+import {
+  clearMobileSessionKeepAliveState,
+  getMobileSessionKeepAliveState,
+  resetMobileCircuitBreaker,
+  tripMobileInvalidCredentialsBreaker,
+} from './sessionKeepAliveStore';
 
 export { isValidIsraeliId };
 export type { MoodleCredentials };
 
 const CREDENTIALS_KEY = 'moodle_credentials';
 const TOKEN_KEY = 'moodle_wstoken';
+const PRIVATE_TOKEN_KEY = 'moodle_privatetoken';
 const SESSKEY_KEY = 'moodle_sesskey';
 const WEB_SECURE_PREFIX = 'noodle_secure_';
 
@@ -149,6 +158,7 @@ export async function saveCredentials(
   try {
     const payload: MoodleCredentials = { username, idNumber, password };
     await secureSetItem(CREDENTIALS_KEY, JSON.stringify(payload));
+    resetMobileCircuitBreaker();
   } catch (e) {
     console.error('saveCredentials error:', e);
   }
@@ -183,6 +193,27 @@ export async function saveToken(token: string | null): Promise<void> {
   }
 }
 
+export async function getStoredPrivateToken(): Promise<string | null> {
+  try {
+    return await secureGetItem(PRIVATE_TOKEN_KEY);
+  } catch (e) {
+    console.error('getStoredPrivateToken error:', e);
+    return null;
+  }
+}
+
+export async function savePrivateToken(token: string | null): Promise<void> {
+  try {
+    if (!token) {
+      await secureDeleteItem(PRIVATE_TOKEN_KEY);
+    } else {
+      await secureSetItem(PRIVATE_TOKEN_KEY, token);
+    }
+  } catch (e) {
+    console.error('savePrivateToken error:', e);
+  }
+}
+
 export async function getStoredSesskey(): Promise<string | null> {
   try {
     return await secureGetItem(SESSKEY_KEY);
@@ -206,46 +237,22 @@ export async function saveSesskey(sesskey: string | null): Promise<void> {
 
 // ── Token Extraction ───────────────────────────────────────────────────────
 
-function decodeBase64(b64: string): string {
-  const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
-  if (typeof atob === 'function') {
-    return atob(normalized);
-  }
-  // Pure JS fallback when global atob is unavailable
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const clean = normalized.replace(/=+$/, '');
-  let output = '';
-  let buffer = 0;
-  let bits = 0;
-  for (let i = 0; i < clean.length; i++) {
-    const val = chars.indexOf(clean[i]);
-    if (val < 0) throw new Error('Invalid base64 character');
-    buffer = (buffer << 6) | val;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      output += String.fromCharCode((buffer >> bits) & 0xff);
-    }
-  }
-  return output;
+export interface MoodleTokenBundle {
+  token: string;
+  privateToken?: string;
+}
+
+export function tryExtractTokenBundleFromUrl(url: string): MoodleTokenBundle | null {
+  const parsed = parseMoodleMobileTokenUrl(url);
+  if (!parsed) return null;
+  return {
+    token: parsed.token,
+    ...(parsed.privateToken ? { privateToken: parsed.privateToken } : {}),
+  };
 }
 
 export function tryExtractTokenFromUrl(url: string): string | null {
-  if (!url) return null;
-  const match = url.match(/(?:moodlemobile|moodleapp):\/\/token=([^&\s#]+)/i);
-  if (!match || !match[1]) return null;
-  try {
-    let rawPayload = match[1];
-    if (rawPayload.includes('%')) {
-      rawPayload = decodeURIComponent(rawPayload);
-    }
-    const decoded = decodeBase64(rawPayload);
-    const parts = decoded.split(':::');
-    const candidate = (parts.length > 1 ? parts[1] : parts[0]).trim();
-    return candidate.length > 0 ? candidate : null;
-  } catch {
-    return null;
-  }
+  return parseMoodleMobileTokenUrl(url)?.token ?? null;
 }
 
 function isValidRealToken(token: string | null | undefined): token is string {
@@ -451,12 +458,17 @@ async function loginViaSamlAndManageToken(
   return scrapedToken;
 }
 
-function extractNativeLaunchToken(
-  res: { token?: string; redirectUrl?: string } | null | undefined
-): string | null {
-  const candidate =
-    res?.token || (res?.redirectUrl ? tryExtractTokenFromUrl(res.redirectUrl) : null);
-  return isValidRealToken(candidate) ? candidate.trim() : null;
+function extractNativeLaunchTokenBundle(
+  res: { token?: string; privateToken?: string; redirectUrl?: string } | null | undefined
+): MoodleTokenBundle | null {
+  const urlBundle = res?.redirectUrl ? tryExtractTokenBundleFromUrl(res.redirectUrl) : null;
+  const candidate = res?.token || urlBundle?.token || null;
+  if (!isValidRealToken(candidate)) return null;
+  const privateToken = res?.privateToken?.trim() || urlBundle?.privateToken || undefined;
+  return {
+    token: candidate.trim(),
+    ...(privateToken ? { privateToken } : {}),
+  };
 }
 
 async function loginTauSsoJsFallback(
@@ -504,10 +516,12 @@ export async function loginTauSso(
       idNumber,
       password,
     });
-    const nativeToken = extractNativeLaunchToken(nativeRes);
-    if (nativeToken) {
-      await saveToken(nativeToken);
-      return nativeToken;
+    const nativeBundle = extractNativeLaunchTokenBundle(nativeRes);
+    if (nativeBundle) {
+      await saveToken(nativeBundle.token);
+      await savePrivateToken(nativeBundle.privateToken ?? null);
+      resetMobileCircuitBreaker();
+      return nativeBundle.token;
     }
     if (nativeRes?.errorCode === 'INVALID_CREDENTIALS') {
       throw new Error('Wrong username, ID number, or password');
@@ -519,25 +533,41 @@ export async function loginTauSso(
     console.warn('[loginTauSso] Native launch flow failed, falling back to JS SSO:', err);
   }
 
-  return await loginTauSsoJsFallback(username, idNumber, password);
+  const fallbackToken = await loginTauSsoJsFallback(username, idNumber, password);
+  await savePrivateToken(null);
+  resetMobileCircuitBreaker();
+  return fallbackToken;
 }
 
 export async function renewTokenSilently(): Promise<string | null> {
   try {
+    const keepAliveState = getMobileSessionKeepAliveState();
+    const reauthCheck = canAttemptAutoReauth(keepAliveState);
     const creds = await getStoredCredentials();
     const hasCreds = Boolean(creds && creds.username && creds.idNumber && creds.password);
+    const allowCreds = hasCreds && reauthCheck.reason !== 'credentials_invalidated';
 
     // Attempt native OkHttp + WebView CookieManager launch first (works with or without saved creds)
     const nativeRes = await fetchMoodleMobileTokenViaLaunchNative(
-      hasCreds ? creds! : undefined
+      allowCreds ? creds! : undefined
     );
-    const nativeToken = extractNativeLaunchToken(nativeRes);
-    if (nativeToken) {
-      await saveToken(nativeToken);
-      return nativeToken;
+    const nativeBundle = extractNativeLaunchTokenBundle(nativeRes);
+    if (nativeBundle) {
+      await saveToken(nativeBundle.token);
+      if (nativeBundle.privateToken) {
+        await savePrivateToken(nativeBundle.privateToken);
+      }
+      resetMobileCircuitBreaker();
+      return nativeBundle.token;
     }
 
-    if (nativeRes?.errorCode === 'INVALID_CREDENTIALS' || !hasCreds) {
+    if (nativeRes?.errorCode === 'INVALID_CREDENTIALS') {
+      tripMobileInvalidCredentialsBreaker();
+      await clearCredentials();
+      return null;
+    }
+
+    if (!allowCreds) {
       return null;
     }
 
@@ -547,8 +577,16 @@ export async function renewTokenSilently(): Promise<string | null> {
       creds!.idNumber,
       creds!.password
     );
-    return isValidRealToken(fallbackToken) ? fallbackToken : null;
+    if (isValidRealToken(fallbackToken)) {
+      resetMobileCircuitBreaker();
+      return fallbackToken;
+    }
+    return null;
   } catch (e) {
+    if (isCredentialError(e)) {
+      tripMobileInvalidCredentialsBreaker();
+      await clearCredentials().catch(() => {});
+    }
     console.warn('[auth] Silent token renewal failed:', e);
     return null;
   }
@@ -582,7 +620,9 @@ export async function logoutAndTeardownSession(): Promise<void> {
 
   await clearAllCookiesNative().catch(() => false);
   await saveToken(null);
+  await savePrivateToken(null);
   await clearCredentials();
   await saveSesskey(null);
+  clearMobileSessionKeepAliveState();
   clearUserTablesOnLogout();
 }

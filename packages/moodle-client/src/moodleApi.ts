@@ -504,8 +504,8 @@ export class MoodleClient {
     );
   }
 
-  public async getAutoLoginKey(): Promise<{ key: string; autologinurl: string }> {
-    return executeWithFallback('getAutoLoginKey', this.strategies, (s) => s.getAutoLoginKey(), this.devMode);
+  public async getAutoLoginKey(privateToken?: string): Promise<{ key: string; autologinurl: string }> {
+    return executeWithFallback('getAutoLoginKey', this.strategies, (s) => s.getAutoLoginKey(privateToken), this.devMode);
   }
 
   public buildAuthenticatedFileUrl(fileUrl: string): string {

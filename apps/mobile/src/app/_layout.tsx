@@ -6,10 +6,12 @@ import { StatusBar } from 'expo-status-bar';
 import * as WebBrowser from 'expo-web-browser';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
+import { AuthenticatedWebViewModal } from '@/components/AuthenticatedWebViewModal';
 import { SsoWebViewModal } from '@/components/SsoWebViewModal';
 import { SyncProgressBanner } from '@/components/SyncProgressBanner';
 import { TourOverlay } from '@/components/TourOverlay';
 import { CloseIcon, DownloadIcon, RefreshIcon, ShieldIcon } from '@/components/icons/NoodleIcons';
+import '@/services/backgroundSync';
 import { AppStateProvider, useAppState } from '@/hooks/use-app-state';
 import { PreferencesProvider, usePreferences } from '@/hooks/use-preferences';
 import {
@@ -270,6 +272,7 @@ function InnerLayout() {
         }}
       />
 
+      <AuthenticatedWebViewModal />
       <SyncProgressBanner />
       <TourOverlay />
     </ThemeProvider>

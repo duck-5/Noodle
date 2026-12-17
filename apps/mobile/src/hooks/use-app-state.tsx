@@ -84,6 +84,14 @@ import {
   performSettingsSync,
   resetSettingsSyncThrottle,
 } from '@/services/settingsSyncService';
+import {
+  clearMobileSessionKeepAliveState,
+  keepMobileSessionsAlive,
+  resetMobileCircuitBreaker,
+  subscribeCredentialsInvalidated,
+} from '@/services/sessionKeepAlive';
+
+const APP_RESUME_KEEPALIVE_INTERVAL_MS = 15 * 60 * 1000;
 
 const EMPTY_SYNC_RESULT: SyncResult = {
   courses: [],
@@ -411,6 +419,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pendingFollowUpPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
   const tourAutoStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionGenerationRef = useRef<number>(0);
+  const lastKeepAliveRunRef = useRef<number>(0);
   const lastProgressEmitRef = useRef<{ ts: number; stage: string; percent: number }>({
     ts: 0,
     stage: '',
@@ -873,6 +882,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           if (syncedSettings.notificationsEnabled) {
             requestNotificationPermissions().catch(() => {});
           }
+          if (syncedSettings.keepSessionsAlive) {
+            lastKeepAliveRunRef.current = Date.now();
+            void keepMobileSessionsAlive({ target: 'all' }).catch(() => {});
+          }
           registerBackgroundSyncTask().catch(() => {});
           triggerSync({ manual: false }).catch(() => {});
         } else {
@@ -908,6 +921,41 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [isAuthenticated, hasCompletedOnboarding, settings.syncIntervalMinutes, triggerSync]);
 
+  // Immediately flag sessionExpired whenever NIDP rejects stored credentials
+  useEffect(() => {
+    const unsubscribe = subscribeCredentialsInvalidated(() => {
+      setSessionExpired(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  // Silent AppState resume keep-alive (throttled to >= 15 min)
+  useEffect(() => {
+    if (!isAuthenticated || !hasCompletedOnboarding || !settings.keepSessionsAlive) {
+      return;
+    }
+    if (typeof AppState?.addEventListener !== 'function') {
+      return;
+    }
+    let prevState = AppState.currentState || 'active';
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const wasBackgrounded = prevState !== 'active';
+      prevState = nextState;
+      if (!wasBackgrounded || nextState !== 'active') {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastKeepAliveRunRef.current < APP_RESUME_KEEPALIVE_INTERVAL_MS) {
+        return;
+      }
+      lastKeepAliveRunRef.current = now;
+      void keepMobileSessionsAlive({ target: 'all' }).catch(() => {});
+    });
+    return () => {
+      subscription?.remove?.();
+    };
+  }, [isAuthenticated, hasCompletedOnboarding, settings.keepSessionsAlive]);
+
   const loginWithSso = useCallback(
     async (username: string, idNumber: string, password: string, rememberMe: boolean): Promise<boolean> => {
       const loginRaw = await loginTauSso(username.trim(), idNumber.trim(), password.trim());
@@ -920,6 +968,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (sesskey) {
         await saveSesskey(sesskey);
       }
+      clearMobileSessionKeepAliveState();
 
       if (rememberMe) {
         await saveCredentials(username.trim(), idNumber.trim(), password.trim());
@@ -990,6 +1039,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
 
       await saveToken(token);
+      clearMobileSessionKeepAliveState();
 
       const hasRemoteTracked = await performSettingsSync(token).catch(() => false);
       const syncedSettings = getLocalSettingsSnapshot();
@@ -1026,6 +1076,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
 
       await saveToken(token);
+      resetMobileCircuitBreaker();
       setSessionExpired(false);
       setSyncError(null);
       resetSettingsSyncThrottle();
@@ -1472,7 +1523,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (key === 'syncIntervalMinutes') {
         registerBackgroundSyncTask().catch(() => {});
       }
-      if (key === 'notificationsEnabled') {
+      if (
+        key === 'notificationsEnabled' ||
+        key === 'deadlineNotificationMode' ||
+        key === 'dueDateGreenDays' ||
+        key === 'dueDateYellowDays'
+      ) {
         scheduleDeadlineNotifications(syncResultRef.current.assignments).catch(() => {});
       }
       if (key === 'panoptoSyncFromDate' && typeof value === 'string' && value.trim()) {
@@ -1649,6 +1705,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       tourAutoStartTimerRef.current = null;
     }
     resetSettingsSyncThrottle();
+    clearMobileSessionKeepAliveState();
     await unregisterBackgroundSyncTask().catch(() => {});
 
     let tablesCleared = false;
@@ -1682,6 +1739,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       'tour_completed',
       'tour_pending_auto_start',
       'discovered_panopto_folders_cache',
+      'bg_sync_last_attempt_at',
+      'last_background_sync_at',
+      'last_background_sync_status',
+      'notified_new_assign_uids',
     ];
     for (const key of userPrefsToClear) {
       try {

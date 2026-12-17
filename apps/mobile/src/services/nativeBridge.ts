@@ -19,7 +19,7 @@ interface NoodleNativeModuleInterface {
     username: string | null,
     idNumber: string | null,
     password: string | null
-  ): Promise<{ token?: string; redirectUrl?: string }>;
+  ): Promise<{ token?: string; privateToken?: string; redirectUrl?: string }>;
   ensurePanoptoSso(
     username: string | null,
     idNumber: string | null,
@@ -40,6 +40,7 @@ export interface SaveExplorerResult {
 
 export interface MoodleTokenLaunchResult {
   token?: string;
+  privateToken?: string;
   redirectUrl?: string;
   errorCode?: string;
   unsupported?: boolean;
@@ -236,6 +237,10 @@ export async function fetchMoodleMobileTokenViaLaunchNative(creds?: {
     );
     return {
       token: typeof res?.token === 'string' && res.token.length > 0 ? res.token : undefined,
+      privateToken:
+        typeof res?.privateToken === 'string' && res.privateToken.length > 0
+          ? res.privateToken
+          : undefined,
       redirectUrl: typeof res?.redirectUrl === 'string' ? res.redirectUrl : undefined,
     };
   } catch (err: any) {

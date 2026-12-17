@@ -827,6 +827,12 @@ describe('Mobile v4.1 screens and components integration tests', () => {
     expect(settingsView.getByTestId('panopto-start-2w')).toBeTruthy();
     expect(settingsView.getByTestId('panopto-start-all')).toBeTruthy();
     expect(settingsView.getByTestId('panopto-all-past-warning')).toBeTruthy();
+    expect(settingsView.getByTestId('keep-sessions-alive-section')).toBeTruthy();
+    expect(settingsView.getByTestId('keep-sessions-alive-switch')).toBeTruthy();
+    expect(settingsView.getByTestId('keep-sessions-status-badge')).toBeTruthy();
+    expect(settingsView.getByTestId('refresh-sessions-now-btn')).toBeTruthy();
+    fireEvent(settingsView.getByTestId('keep-sessions-alive-switch'), 'valueChange', false);
+    expect(mockAppState.updateSetting).toHaveBeenCalledWith('keepSessionsAlive', false);
     settingsView.unmount();
   });
 

@@ -18,7 +18,6 @@ import {
   getCachedSyncResult,
   getSettings,
   setSettings as saveSettings,
-  getMoodleCredentials,
   getLocalFsConfig,
   getLocalFsStatus,
   DEFAULT_LOCAL_FS_CONFIG,
@@ -27,7 +26,10 @@ import {
   type LocalFsStatus,
   getEffectiveTheme,
 } from '../shared/storage.js';
-import { syncNowOnBackground, loginTauSsoOnBackground } from '../shared/messaging.js';
+import {
+  syncNowOnBackground,
+  ensureAuthAndOpenUrlOnBackground,
+} from '../shared/messaging.js';
 import { getDueTextAndClass, formatGracePeriodTooltip } from '../shared/dateUtils.js';
 import logoImg from '../assets/logo.png';
 import './Popup.css';
@@ -307,7 +309,7 @@ export default function Popup() {
         )}
         {signingInMoodle && (
           <div style={{ padding: '0.45rem 0.7rem', marginBottom: '0.6rem', borderRadius: '6px', background: 'rgba(99, 102, 241, 0.15)', border: '1px solid rgba(99, 102, 241, 0.3)', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)', textAlign: 'center' }}>
-            <span className="spinning-sync-icon" style={{ display: 'inline-flex', marginInlineEnd: '6px' }}><ClockIcon size={13} /></span>{isHe ? 'מתחבר למודל...' : 'Signing in to Moodle...'}
+            <span className="spinning-sync-icon" style={{ display: 'inline-flex', marginInlineEnd: '6px' }}><ClockIcon size={13} /></span>{isHe ? 'מוודא חיבור מאובטח...' : 'Verifying session...'}
           </div>
         )}
         {activeMeetings.length > 0 && (
@@ -364,18 +366,14 @@ export default function Popup() {
                   className="popup-assign-card clickable"
                   onClick={async () => {
                     if (a.link) {
-                      setSigningInMoodle(true);
+                      const timer = setTimeout(() => setSigningInMoodle(true), 300);
                       try {
-                        const allCookies = await browser.cookies.getAll({ domain: 'moodle.tau.ac.il' }).catch(() => []);
-                        const hasSession = allCookies.some((c) => c.name.startsWith('MoodleSession'));
-                        if (!hasSession) {
-                          const creds = await getMoodleCredentials();
-                          if (creds && creds.username && creds.password) {
-                            await loginTauSsoOnBackground(creds.username, creds.idNumber || '', creds.password, true).catch(() => { });
-                          }
+                        const res = await ensureAuthAndOpenUrlOnBackground(a.link, { active: true });
+                        if (!res.opened) {
+                          await browser.tabs.create({ url: a.link });
                         }
-                        await browser.tabs.create({ url: a.link });
                       } finally {
+                        clearTimeout(timer);
                         setSigningInMoodle(false);
                       }
                     } else {
@@ -446,9 +444,18 @@ export default function Popup() {
                     <div
                       key={r.id}
                       className="popup-assign-card clickable"
-                      onClick={() => {
+                      onClick={async () => {
                         if (r.recordingUrl) {
-                          browser.tabs.create({ url: r.recordingUrl });
+                          const timer = setTimeout(() => setSigningInMoodle(true), 300);
+                          try {
+                            const res = await ensureAuthAndOpenUrlOnBackground(r.recordingUrl, { active: true });
+                            if (!res.opened) {
+                              await browser.tabs.create({ url: r.recordingUrl });
+                            }
+                          } finally {
+                            clearTimeout(timer);
+                            setSigningInMoodle(false);
+                          }
                         } else {
                           handleOpenDashboard();
                         }

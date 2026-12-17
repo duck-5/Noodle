@@ -57,6 +57,10 @@ import {
   hasGracePeriod,
   getCanonicalFileUrlPath,
   calculateGradesSummary,
+  classifyAuthTarget,
+  createDefaultSessionKeepAliveState,
+  normalizeSessionKeepAliveState,
+  type SessionKeepAliveState,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -73,6 +77,9 @@ import {
   getMoodleCredentials,
   setMoodleCredentials,
   DEFAULT_SETTINGS,
+  SESSION_KEEP_ALIVE_STATE_KEY,
+  getSessionKeepAliveState,
+  resolveKeepSessionsAliveEnabled,
   getGoogleOAuthRedirectUrl,
   getLocalFsConfig,
   getLocalFsManifest,
@@ -124,6 +131,11 @@ import {
   reconcileLocalFsOnBackground,
   fetchCourseStaffOnBackground,
   checkStoreUpdateOnBackground,
+  ensureAuthAndOpenUrlOnBackground,
+  keepSessionsAliveNowOnBackground,
+  getSessionKeepAliveStatusOnBackground,
+  updateSavedCredentialsOnBackground,
+  clearSavedCredentialsOnBackground,
 } from '../shared/messaging.js';
 import { compareVersions, type StoreVersionCheckResult } from '../shared/versionChecker.js';
 import { PanoptoStaffEditor, CourseStaffHostColumnCell } from './PanoptoStaffEditor.js';
@@ -264,6 +276,16 @@ export function buildFileDownloadUrl(rawUrl: string, token: string | null): stri
   return url;
 }
 
+export function hasValidWebServiceTokenParam(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const t = new URL(rawUrl).searchParams.get('token') || '';
+    return t.length >= 32 && !t.startsWith('web_session_');
+  } catch {
+    return false;
+  }
+}
+
 export function buildFileOpenUrl(rawUrl: string, token: string | null): string {
   if (!rawUrl) return '';
   try {
@@ -386,8 +408,13 @@ export async function handleOpenFileInNewTab(
     try {
       const res = await fetch(openUrl, { credentials: 'include' });
       const contentType = res.headers.get('content-type') || '';
+      const finalUrl = (res.url || '').toLowerCase();
+      const redirectedToAuth =
+        finalUrl.includes('nidp.tau.ac.il') ||
+        finalUrl.includes('/login/') ||
+        finalUrl.includes('/auth/saml2/');
       // Only use the blob if we didn't get redirected to an HTML login page (unless the file itself is HTML)
-      if (res.ok && (!contentType.includes('text/html') || inlineMime.startsWith('text/html'))) {
+      if (res.ok && !redirectedToAuth && (!contentType.includes('text/html') || inlineMime.startsWith('text/html'))) {
         const arrayBuffer = await res.arrayBuffer();
         const blob = new Blob([arrayBuffer], { type: inlineMime });
         const blobUrl = URL.createObjectURL(blob);
@@ -398,6 +425,12 @@ export async function handleOpenFileInNewTab(
     } catch (err) {
       console.warn('Inline blob preview failed, falling back to direct tab open:', err);
     }
+  }
+
+  const targetKind = classifyAuthTarget(openUrl);
+  if ((targetKind === 'moodle' || targetKind === 'panopto') && !hasValidWebServiceTokenParam(openUrl)) {
+    const res = await ensureAuthAndOpenUrlOnBackground(openUrl, { active: true });
+    if (res.opened) return;
   }
 
   await browser.tabs.create({ url: openUrl });
@@ -919,40 +952,109 @@ export default function App() {
   };
 
   const [signingInToMoodle, setSigningInToMoodle] = useState<boolean>(false);
+  const [sessionKeepAliveState, setSessionKeepAliveState] = useState<SessionKeepAliveState>(() =>
+    createDefaultSessionKeepAliveState()
+  );
+  const [hasSavedCredentials, setHasSavedCredentials] = useState<boolean>(false);
+  const [dismissedCredsInvalidatedAt, setDismissedCredsInvalidatedAt] = useState<number | null>(null);
+
+  const refreshKeepAliveStatus = async () => {
+    try {
+      const status = await getSessionKeepAliveStatusOnBackground();
+      setHasSavedCredentials(status.hasCredentials);
+      setSessionKeepAliveState(normalizeSessionKeepAliveState(status.state));
+    } catch {
+      const [creds, state] = await Promise.all([
+        getMoodleCredentials().catch(() => null),
+        getSessionKeepAliveState().catch(() => createDefaultSessionKeepAliveState()),
+      ]);
+      setHasSavedCredentials(Boolean(creds?.username && creds?.idNumber && creds?.password));
+      setSessionKeepAliveState(state);
+    }
+  };
 
   useEffect(() => {
-    const handleGlobalClick = async (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      const link = target.closest('a');
-      if (link && link.href && link.href.includes('moodle.tau.ac.il') && link.dataset.moodleLink === 'true') {
-        e.preventDefault();
-        e.stopPropagation();
-
-        setSigningInToMoodle(true);
-        try {
-          const allCookies = await browser.cookies.getAll({ domain: 'moodle.tau.ac.il' }).catch(() => []);
-          const hasSession = allCookies.some((c) => c.name.startsWith('MoodleSession'));
-          if (hasSession) {
-            await browser.tabs.create({ url: link.href });
-            return;
-          }
-
-          const creds = await getMoodleCredentials();
-          if (creds && creds.username && creds.password) {
-            try {
-              await loginTauSsoOnBackground(creds.username, creds.idNumber || '', creds.password, true);
-            } catch (err) {
-              console.error('SSO auto-login failed', err);
-            }
-          }
-          await browser.tabs.create({ url: link.href });
-        } finally {
-          setSigningInToMoodle(false);
-        }
+    void refreshKeepAliveStatus();
+    const onKeepAliveStorageChange = (
+      changes: Record<string, browser.Storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName !== 'local') return;
+      if (changes[SESSION_KEEP_ALIVE_STATE_KEY]) {
+        setSessionKeepAliveState(
+          normalizeSessionKeepAliveState(changes[SESSION_KEEP_ALIVE_STATE_KEY].newValue)
+        );
+      }
+      if (changes.moodleCredentials) {
+        const nextCreds = changes.moodleCredentials.newValue as
+          | { username?: string; idNumber?: string; password?: string }
+          | undefined;
+        setHasSavedCredentials(Boolean(nextCreds?.username && nextCreds?.idNumber && nextCreds?.password));
       }
     };
-    document.addEventListener('click', handleGlobalClick, true);
-    return () => document.removeEventListener('click', handleGlobalClick, true);
+    browser.storage.onChanged.addListener(onKeepAliveStorageChange);
+    return () => browser.storage.onChanged.removeListener(onKeepAliveStorageChange);
+  }, []);
+
+  const openUrlWithAuthEnsure = async (rawUrl: string, active: boolean) => {
+    const timer = setTimeout(() => setSigningInToMoodle(true), 300);
+    try {
+      const res = await ensureAuthAndOpenUrlOnBackground(rawUrl, { active });
+      if (res.credentialsInvalidated) {
+        void refreshKeepAliveStatus();
+      }
+      if (!res.opened) {
+        await browser.tabs.create({ url: rawUrl, active }).catch(() => {
+          window.open(rawUrl, '_blank', 'noopener,noreferrer');
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      setSigningInToMoodle(false);
+    }
+  };
+
+  useEffect(() => {
+    const handleLinkNavigationEvent = (e: MouseEvent) => {
+      if (e.type === 'auxclick' && e.button !== 1) return;
+      if (e.type === 'click' && e.button !== 0) return;
+
+      const target = e.target as HTMLElement | null;
+      const link = target?.closest?.('a') as HTMLAnchorElement | null;
+      if (!link || !link.href) return;
+
+      const targetKind = classifyAuthTarget(link.href);
+      if (targetKind !== 'moodle' && targetKind !== 'panopto') return;
+
+      // Preserve direct download links that already carry a valid 32+ char webservice wstoken
+      if (link.hasAttribute('download') && hasValidWebServiceTokenParam(link.href)) {
+        return;
+      }
+
+      // Let FileOpenAction's own click handler run local-file lookup & inline PDF blob preview on plain left-click
+      if (
+        e.type === 'click' &&
+        link.classList.contains('file-action-web') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const active = !(e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1);
+      void openUrlWithAuthEnsure(link.href, active);
+    };
+
+    document.addEventListener('click', handleLinkNavigationEvent, true);
+    document.addEventListener('auxclick', handleLinkNavigationEvent, true);
+    return () => {
+      document.removeEventListener('click', handleLinkNavigationEvent, true);
+      document.removeEventListener('auxclick', handleLinkNavigationEvent, true);
+    };
   }, []);
 
   // Toast, Tour, Global Search (#52), and What's New (#53) States
@@ -3130,8 +3232,16 @@ export default function App() {
       }
     } else if (item.type === 'file') {
       if (item.url) {
-        const openUrl = buildFileOpenUrl(item.url, token);
-        window.open(openUrl || item.url, '_blank', 'noopener,noreferrer');
+        const targetUrl = buildFileOpenUrl(item.url, token) || item.url;
+        const targetKind = classifyAuthTarget(targetUrl);
+        if (
+          (targetKind === 'moodle' || targetKind === 'panopto') &&
+          !hasValidWebServiceTokenParam(targetUrl)
+        ) {
+          void openUrlWithAuthEnsure(targetUrl, true);
+        } else {
+          window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        }
       } else {
         setActiveTab('dashboard');
         setSelectedCourseId(item.courseId);
@@ -3360,7 +3470,7 @@ export default function App() {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="spinning-sync-icon">
                 <path d="M21 12a9 9 0 1 1-6.219-8.56" />
               </svg>
-              <span>{t('signing_in_to_moodle')}</span>
+              <span>{t('signing_in_session')}</span>
             </span>
           </div>
         )}
@@ -3695,7 +3805,7 @@ export default function App() {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="spinning-sync-icon">
                 <path d="M21 12a9 9 0 1 1-6.219-8.56" />
               </svg>
-              <span>{t('signing_in_to_moodle')}</span>
+              <span>{t('signing_in_session')}</span>
             </span>
           </div>
         )}
@@ -4058,6 +4168,45 @@ export default function App() {
 
               {/* Tab Contents */}
               <div className="tab-pane">
+                {sessionKeepAliveState.credentialsInvalidatedAt &&
+                  dismissedCredsInvalidatedAt !== sessionKeepAliveState.credentialsInvalidatedAt && (
+                    <div className="keep-alive-warning-banner" role="alert">
+                      <div className="keep-alive-warning-body">
+                        <WarningTriangleIcon size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                        <div>
+                          <div className="keep-alive-warning-title">
+                            {t('keep_alive_invalid_creds_banner_title')}
+                          </div>
+                          <div className="keep-alive-warning-desc">
+                            {t('keep_alive_invalid_creds_banner_desc')}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="keep-alive-warning-actions">
+                        <button
+                          type="button"
+                          className="primary-btn btn-xs"
+                          onClick={() => {
+                            setSelectedCourseId(null);
+                            setActiveTab('settings');
+                          }}
+                        >
+                          {t('keep_alive_invalid_creds_banner_cta')}
+                        </button>
+                        <button
+                          type="button"
+                          className="keep-alive-warning-dismiss"
+                          onClick={() =>
+                            setDismissedCredsInvalidatedAt(sessionKeepAliveState.credentialsInvalidatedAt)
+                          }
+                          aria-label={t('keep_alive_invalid_creds_banner_dismiss')}
+                          title={t('keep_alive_invalid_creds_banner_dismiss')}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 {selectedCourseId !== null ? (
                   <CourseDetailView
                     courseId={selectedCourseId}
@@ -4430,6 +4579,49 @@ export default function App() {
                     localFsStatus={localFsStatus}
                     onLocalFsConfigChanged={setLocalFsConfigState}
                     onShowToast={showToast}
+                    sessionKeepAliveState={sessionKeepAliveState}
+                    hasSavedCredentials={hasSavedCredentials}
+                    onToggleKeepSessionsAlive={async (enabled: boolean) => {
+                      if (!settings) return;
+                      const updated = { ...settings, keepSessionsAlive: enabled };
+                      setSettingsState(updated);
+                      await setSettings({ keepSessionsAlive: enabled });
+                      if (enabled && hasSavedCredentials) {
+                        await keepSessionsAliveNowOnBackground(false).catch(() => {});
+                        await refreshKeepAliveStatus();
+                      }
+                    }}
+                    onRefreshSessionsNow={async () => {
+                      const res = await keepSessionsAliveNowOnBackground(true);
+                      await refreshKeepAliveStatus();
+                      if (res.credentialsInvalidated) {
+                        showToast(t('keep_alive_invalid_creds_banner_title'), 'error');
+                      } else if (res.success) {
+                        showToast(t('keep_alive_refresh_success'), 'success');
+                      } else {
+                        showToast(t('keep_alive_refresh_partial'), 'info');
+                      }
+                      return res;
+                    }}
+                    onUpdateSavedCredentials={async (username: string, idNumber: string, password: string) => {
+                      const res = await updateSavedCredentialsOnBackground(username, idNumber, password);
+                      await refreshKeepAliveStatus();
+                      if (res.success) {
+                        setDismissedCredsInvalidatedAt(null);
+                        showToast(t('keep_alive_creds_saved'), 'success');
+                      } else {
+                        showToast(classifySsoLoginError(res.error, t), 'error');
+                      }
+                      return res;
+                    }}
+                    onClearSavedCredentials={async () => {
+                      const res = await clearSavedCredentialsOnBackground();
+                      await refreshKeepAliveStatus();
+                      if (res.success) {
+                        showToast(t('keep_alive_creds_forgotten'), 'info');
+                      }
+                      return res;
+                    }}
                   />
                 )}
 
@@ -4713,7 +4905,7 @@ export default function App() {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="spinning-sync-icon">
                 <path d="M21 12a9 9 0 1 1-6.219-8.56" />
               </svg>
-              <span>{t('signing_in_to_moodle')}</span>
+              <span>{t('signing_in_session')}</span>
             </span>
           </div>
         )}
@@ -9665,6 +9857,12 @@ function SettingsTab({
   localFsStatus,
   onLocalFsConfigChanged,
   onShowToast,
+  sessionKeepAliveState,
+  hasSavedCredentials = false,
+  onToggleKeepSessionsAlive,
+  onRefreshSessionsNow,
+  onUpdateSavedCredentials,
+  onClearSavedCredentials,
 }: {
   settings: ExtensionSettings | null;
   onToggleGoogle: (e: boolean) => void;
@@ -9704,6 +9902,12 @@ function SettingsTab({
   localFsStatus?: LocalFsStatus;
   onLocalFsConfigChanged?: (cfg: LocalFsConfig) => void;
   onShowToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
+  sessionKeepAliveState?: SessionKeepAliveState;
+  hasSavedCredentials?: boolean;
+  onToggleKeepSessionsAlive?: (enabled: boolean) => Promise<void>;
+  onRefreshSessionsNow?: () => Promise<{ success: boolean; moodleAlive: boolean; panoptoAlive: boolean; credentialsInvalidated?: boolean }>;
+  onUpdateSavedCredentials?: (username: string, idNumber: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  onClearSavedCredentials?: () => Promise<{ success: boolean }>;
 }) {
   if (!settings) return null;
 
@@ -9718,6 +9922,16 @@ function SettingsTab({
   const [tokenSavedToast, setTokenSavedToast] = useState<boolean>(false);
   const [copiedRedirect, setCopiedRedirect] = useState<boolean>(false);
   const redirectUri = getGoogleOAuthRedirectUrl();
+
+  const [refreshingSessions, setRefreshingSessions] = useState<boolean>(false);
+  const [showCredsForm, setShowCredsForm] = useState<boolean | null>(null);
+  const [credUsername, setCredUsername] = useState<string>('');
+  const [credIdNumber, setCredIdNumber] = useState<string>('');
+  const [credPassword, setCredPassword] = useState<string>('');
+  const [savingCreds, setSavingCreds] = useState<boolean>(false);
+  const [credFormError, setCredFormError] = useState<string | null>(null);
+
+  const isCredsFormOpen = showCredsForm ?? Boolean(sessionKeepAliveState?.credentialsInvalidatedAt);
 
   const greenThresholdVal = settings.assignmentGreenDaysThreshold ?? 7;
   const yellowThresholdVal = settings.assignmentYellowDaysThreshold ?? 3;
@@ -10000,6 +10214,197 @@ function SettingsTab({
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* Always Stay Logged In (Moodle & Panopto) */}
+          <div className="settings-subblock" data-testid="keep-sessions-alive-section">
+            {(() => {
+              const keepAliveState = sessionKeepAliveState || createDefaultSessionKeepAliveState();
+              const isCredsInvalidated = Boolean(keepAliveState.credentialsInvalidatedAt);
+              const keepAliveEnabled = resolveKeepSessionsAliveEnabled(settings, hasSavedCredentials);
+              const statusClass = isCredsInvalidated
+                ? 'badge badge-danger'
+                : !hasSavedCredentials
+                  ? 'badge badge-muted'
+                  : keepAliveEnabled
+                    ? 'badge badge-success'
+                    : 'badge badge-muted';
+              const statusLabel = isCredsInvalidated
+                ? t('keep_alive_status_paused')
+                : !hasSavedCredentials
+                  ? t('keep_alive_status_no_creds')
+                  : keepAliveEnabled
+                    ? t('keep_alive_status_active')
+                    : t('keep_alive_status_disabled');
+              const formatVerified = (ts: number | null) =>
+                ts ? new Date(ts).toLocaleString(lang === 'he' ? 'he-IL' : 'en-US') : t('keep_alive_never');
+
+              return (
+                <>
+                  <div className="toggle-row">
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <ShieldIcon size={15} style={{ color: 'var(--primary)' }} />
+                        <span className="toggle-label">{t('keep_alive_title')}</span>
+                        <span className={statusClass}>{statusLabel}</span>
+                      </div>
+                      <p className="subtitle" style={{ marginTop: '0.25rem' }}>{t('keep_alive_desc')}</p>
+                    </div>
+                    <label className="switch">
+                      <input
+                        type="checkbox"
+                        id="keep-sessions-alive-toggle"
+                        checked={keepAliveEnabled}
+                        onChange={async (e) => {
+                          if (onToggleKeepSessionsAlive) {
+                            await onToggleKeepSessionsAlive(e.target.checked);
+                          } else {
+                            await setSettings({ keepSessionsAlive: e.target.checked });
+                          }
+                        }}
+                      />
+                      <span className="slider round"></span>
+                    </label>
+                  </div>
+
+                  <div className="keep-alive-meta-row">
+                    <span>
+                      {t('keep_alive_moodle_verified')} <strong>{formatVerified(keepAliveState.moodleLastVerifiedAt)}</strong>
+                    </span>
+                    <span>
+                      {t('keep_alive_panopto_verified')} <strong>{formatVerified(keepAliveState.panoptoLastVerifiedAt)}</strong>
+                    </span>
+                  </div>
+
+                  <div className="keep-alive-actions-row">
+                    <button
+                      type="button"
+                      className="secondary-btn btn-sm"
+                      disabled={refreshingSessions || (!hasSavedCredentials && !keepAliveEnabled)}
+                      onClick={async () => {
+                        if (!onRefreshSessionsNow) return;
+                        setRefreshingSessions(true);
+                        try {
+                          await onRefreshSessionsNow();
+                        } finally {
+                          setRefreshingSessions(false);
+                        }
+                      }}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}
+                    >
+                      <SyncIcon size={13} />
+                      <span>{refreshingSessions ? t('keep_alive_refreshing') : t('keep_alive_refresh_now')}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="secondary-btn btn-sm"
+                      onClick={() => {
+                        setCredFormError(null);
+                        setShowCredsForm(!isCredsFormOpen);
+                      }}
+                    >
+                      {isCredsFormOpen ? t('keep_alive_hide_creds_form') : t('keep_alive_update_creds_btn')}
+                    </button>
+
+                    {hasSavedCredentials && (
+                      <button
+                        type="button"
+                        className="text-btn danger-text"
+                        onClick={async () => {
+                          if (!onClearSavedCredentials) return;
+                          await onClearSavedCredentials();
+                        }}
+                        style={{ fontSize: '0.82rem', padding: '0.35rem 0.65rem', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: 'var(--radius-sm)' }}
+                      >
+                        {t('keep_alive_forget_creds_btn')}
+                      </button>
+                    )}
+                  </div>
+
+                  {isCredsFormOpen && (
+                    <form
+                      className="settings-inline-well keep-alive-creds-form"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setCredFormError(null);
+                        if (!credUsername.trim() || !credIdNumber.trim() || !credPassword) {
+                          setCredFormError(t('sso_error_invalid_credentials'));
+                          return;
+                        }
+                        if (!isValidIsraeliId(credIdNumber.trim())) {
+                          setCredFormError(t('sso_error_invalid_id'));
+                          return;
+                        }
+                        if (!onUpdateSavedCredentials) return;
+                        setSavingCreds(true);
+                        try {
+                          const res = await onUpdateSavedCredentials(
+                            credUsername.trim(),
+                            credIdNumber.trim(),
+                            credPassword
+                          );
+                          if (res.success) {
+                            setCredUsername('');
+                            setCredIdNumber('');
+                            setCredPassword('');
+                            setShowCredsForm(false);
+                          } else {
+                            setCredFormError(classifySsoLoginError(res.error, t));
+                          }
+                        } finally {
+                          setSavingCreds(false);
+                        }
+                      }}
+                    >
+                      <div className="keep-alive-creds-grid">
+                        <input
+                          type="text"
+                          className="settings-text-input"
+                          placeholder={t('username_placeholder')}
+                          aria-label={t('username_placeholder')}
+                          value={credUsername}
+                          onChange={(e) => setCredUsername(e.target.value)}
+                          autoComplete="username"
+                        />
+                        <input
+                          type="text"
+                          className="settings-text-input"
+                          placeholder={t('id_placeholder')}
+                          aria-label={t('id_placeholder')}
+                          value={credIdNumber}
+                          onChange={(e) => setCredIdNumber(e.target.value)}
+                        />
+                        <input
+                          type="password"
+                          className="settings-text-input"
+                          placeholder={t('password_placeholder')}
+                          aria-label={t('password_placeholder')}
+                          value={credPassword}
+                          onChange={(e) => setCredPassword(e.target.value)}
+                          autoComplete="current-password"
+                        />
+                      </div>
+                      {credFormError && (
+                        <div className="keep-alive-form-error" role="alert">
+                          <WarningTriangleIcon size={14} style={{ flexShrink: 0 }} />
+                          <span>{credFormError}</span>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '0.6rem' }}>
+                        <button type="submit" className="primary-btn btn-sm" disabled={savingCreds}>
+                          {savingCreds ? t('keep_alive_saving_creds') : t('keep_alive_save_creds_btn')}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <p className="keep-alive-privacy-note">
+                    {t('keep_alive_privacy_note')}
+                  </p>
+                </>
+              );
+            })()}
           </div>
 
           {/* Desktop Notifications (Deduplicated single row) */}

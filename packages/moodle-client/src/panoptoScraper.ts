@@ -23,6 +23,8 @@ export interface PanoptoRequestOptions {
   useNativeCookies?: boolean;
   timeoutMs?: number;
   sampleCourseId?: number;
+  onInvalidCredentials?: () => void;
+  onSesskeyExtracted?: (sesskey: string) => void;
 }
 
 async function panoptoBatchPromises<T, R>(
@@ -2023,7 +2025,9 @@ export async function ensureMoodleWebSessionWithCreds(
       let html1 = await initialRes.text();
 
       // If we landed on the Moodle dashboard with a sesskey, Moodle web session is already active
-      if (urlAfterLogin.includes('moodle.tau.ac.il') && !urlAfterLogin.includes('/login/') && /"sesskey"\s*:\s*"[^"]+"/.test(html1)) {
+      const initialSesskeyMatch = html1.match(/"sesskey"\s*:\s*"([^"]+)"/);
+      if (urlAfterLogin.includes('moodle.tau.ac.il') && !urlAfterLogin.includes('/login/') && initialSesskeyMatch?.[1]) {
+        requestOptions?.onSesskeyExtracted?.(initialSesskeyMatch[1]);
         console.log('[Panopto][SSO] Existing Moodle web session is already active.');
         return true;
       }
@@ -2116,6 +2120,11 @@ export async function ensureMoodleWebSessionWithCreds(
       const credText = await credRes.text();
       if (credText.replace(/\s/g, '').includes('"isError":true')) {
         console.warn('[Panopto][SSO] TAU NIDP rejected stored credentials.');
+        try {
+          requestOptions?.onInvalidCredentials?.();
+        } catch {
+          // Never mask invalid credential signal if callback throws
+        }
         return false;
       }
 
@@ -2145,7 +2154,7 @@ export async function ensureMoodleWebSessionWithCreds(
       bodyParams.append('SAMLResponse', samlResponse);
       if (relayState) bodyParams.append('RelayState', relayState);
 
-      const moodleRes = await panoptoFetch(
+      const { response: moodleRes, finalUrl: moodleFinalUrl } = await panoptoFetchFollow(
         actionUrl,
         {
           method: 'POST',
@@ -2156,8 +2165,23 @@ export async function ensureMoodleWebSessionWithCreds(
         requestOptions
       );
 
+      const finalMoodleHtml = await moodleRes.text().catch(() => '');
+      const resolvedFinalUrl = (moodleFinalUrl || moodleRes.url || actionUrl).toLowerCase();
+      if (
+        !moodleRes.ok ||
+        resolvedFinalUrl.includes('nidp.tau.ac.il') ||
+        resolvedFinalUrl.includes('/login/index.php')
+      ) {
+        return false;
+      }
+
+      const finalSesskeyMatch = finalMoodleHtml.match(/"sesskey"\s*:\s*"([^"]+)"/);
+      if (finalSesskeyMatch?.[1]) {
+        requestOptions?.onSesskeyExtracted?.(finalSesskeyMatch[1]);
+      }
+
       console.log(`[Panopto][SSO] TAU NIDP + Moodle SAML session established (status=${moodleRes.status}).`);
-      return moodleRes.ok;
+      return true;
     } catch (err) {
       console.warn('[Panopto][SSO] Silent TAU SSO login failed:', err);
       return false;

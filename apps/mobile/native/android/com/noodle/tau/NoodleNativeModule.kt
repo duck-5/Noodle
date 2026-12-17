@@ -105,8 +105,17 @@ class NoodleNativeModule(
       fields.any { it.first.equals(fieldName, ignoreCase = true) }
   }
 
+  private data class ExtractedMoodleToken(
+    val token: String,
+    val privateToken: String?,
+  )
+
   private sealed class HttpFollowOutcome {
-    data class TokenCaptured(val token: String, val redirectUrl: String) : HttpFollowOutcome()
+    data class TokenCaptured(
+      val token: String,
+      val privateToken: String?,
+      val redirectUrl: String,
+    ) : HttpFollowOutcome()
     data class LandingPage(val url: HttpUrl, val statusCode: Int, val html: String) : HttpFollowOutcome()
   }
 
@@ -976,7 +985,11 @@ class NoodleNativeModule(
 
           val directToken = extractMoodleTokenFromUrl(location)
           if (directToken != null) {
-            return HttpFollowOutcome.TokenCaptured(token = directToken, redirectUrl = location)
+            return HttpFollowOutcome.TokenCaptured(
+              token = directToken.token,
+              privateToken = directToken.privateToken,
+              redirectUrl = location,
+            )
           }
           if (location.startsWith("moodlemobile://", ignoreCase = true) ||
             location.startsWith("moodleapp://", ignoreCase = true)
@@ -1006,7 +1019,11 @@ class NoodleNativeModule(
             val matchedUrl = decodeHtmlEntities(inlineMatch.value)
             val inlineToken = extractMoodleTokenFromUrl(matchedUrl)
             if (inlineToken != null) {
-              return HttpFollowOutcome.TokenCaptured(token = inlineToken, redirectUrl = matchedUrl)
+              return HttpFollowOutcome.TokenCaptured(
+                token = inlineToken.token,
+                privateToken = inlineToken.privateToken,
+                redirectUrl = matchedUrl,
+              )
             }
           }
 
@@ -1103,10 +1120,11 @@ class NoodleNativeModule(
   }
 
   /**
-   * Extracts and Base64-decodes the Moodle `wstoken` from `moodlemobile://token=<payload>`
-   * while strictly preserving `+` characters (unlike `URLDecoder.decode`, which turns `+` into space).
+   * Extracts and Base64-decodes the Moodle `wstoken` and optional `privatetoken`
+   * from `moodlemobile://token=<payload>` while strictly preserving `+` characters
+   * (unlike `URLDecoder.decode`, which turns `+` into space).
    */
-  private fun extractMoodleTokenFromUrl(url: String): String? {
+  private fun extractMoodleTokenFromUrl(url: String): ExtractedMoodleToken? {
     val match = MOBILE_TOKEN_SCHEME_REGEX.find(url) ?: return null
     var rawPayload = match.groupValues[1].trim()
     if (rawPayload.isEmpty()) return null
@@ -1128,11 +1146,11 @@ class NoodleNativeModule(
     val decoded = String(decodedBytes, Charsets.UTF_8)
     val parts = decoded.split(":::")
     val candidate = (if (parts.size > 1) parts[1] else parts[0]).trim()
-    return if (candidate.length >= 32 && !candidate.startsWith("web_session_")) {
-      candidate
-    } else {
-      null
+    if (candidate.length < 32 || candidate.startsWith("web_session_")) {
+      return null
     }
+    val privateToken = if (parts.size > 2) parts[2].trim().ifEmpty { null } else null
+    return ExtractedMoodleToken(token = candidate, privateToken = privateToken)
   }
 
   private fun percentDecodePreservingPlus(input: String): String {
@@ -1174,6 +1192,9 @@ class NoodleNativeModule(
     val map = Arguments.createMap().apply {
       putString("token", outcome.token)
       putString("redirectUrl", outcome.redirectUrl)
+      if (!outcome.privateToken.isNullOrBlank()) {
+        putString("privateToken", outcome.privateToken)
+      }
     }
     promise.resolve(map)
   }

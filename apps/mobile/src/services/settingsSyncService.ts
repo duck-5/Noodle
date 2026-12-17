@@ -21,6 +21,14 @@ import { getStoredToken, getStoredSesskey, saveToken } from './auth';
 
 export type SemesterProgressMode = 'assignments' | 'recordings' | 'total' | 'all';
 export type CoursesViewMode = 'list' | 'cards';
+export type DeadlineNotificationMode = 'off' | 'all' | 'urgent_only';
+
+export function normalizeDeadlineNotificationMode(raw: unknown): DeadlineNotificationMode {
+  if (raw === 'off' || raw === 'urgent_only' || raw === 'all') {
+    return raw;
+  }
+  return 'all';
+}
 
 export function normalizeSemesterProgressMode(raw: unknown): SemesterProgressMode {
   if (raw === 'lectures' || raw === 'recitations' || raw === 'recordings') {
@@ -55,6 +63,9 @@ export interface MobileAppSettings {
   googleTasksListName: string;
   syncWithoutDeadline: boolean;
   notificationsEnabled: boolean;
+  notifyNewAssignments: boolean;
+  deadlineNotificationMode: DeadlineNotificationMode;
+  keepSessionsAlive: boolean;
   panoptoEnabled: boolean;
   panoptoSyncFromDate: string | null;
   showPanoptoFolderOverride: boolean;
@@ -87,6 +98,9 @@ export const DEFAULT_MOBILE_SETTINGS: MobileAppSettings = {
   googleTasksListName: 'Noodle',
   syncWithoutDeadline: false,
   notificationsEnabled: true,
+  notifyNewAssignments: true,
+  deadlineNotificationMode: 'all',
+  keepSessionsAlive: true,
   panoptoEnabled: true,
   panoptoSyncFromDate: null,
   showPanoptoFolderOverride: false,
@@ -393,6 +407,9 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
         : DEFAULT_MOBILE_SETTINGS.googleTasksListName),
     syncWithoutDeadline: parseBoolPref(readPref('sync_without_deadline'), DEFAULT_MOBILE_SETTINGS.syncWithoutDeadline),
     notificationsEnabled: parseBoolPref(readPref('notifications_enabled'), DEFAULT_MOBILE_SETTINGS.notificationsEnabled),
+    notifyNewAssignments: parseBoolPref(readPref('notify_new_assignments'), DEFAULT_MOBILE_SETTINGS.notifyNewAssignments),
+    deadlineNotificationMode: normalizeDeadlineNotificationMode(readPref('deadline_notification_mode')),
+    keepSessionsAlive: parseBoolPref(readPref('keep_sessions_alive'), DEFAULT_MOBILE_SETTINGS.keepSessionsAlive),
     panoptoEnabled: parseBoolPref(readPref('panopto_enabled'), DEFAULT_MOBILE_SETTINGS.panoptoEnabled),
     panoptoSyncFromDate: normalizePanoptoSyncFromDate(readPref('panopto_sync_from_date')),
     showPanoptoFolderOverride: parseBoolPref(
@@ -474,6 +491,18 @@ function writeSettingsToLocalStorage(
   if (patch.notificationsEnabled !== undefined) {
     setPreference('notifications_enabled', patch.notificationsEnabled ? 'true' : 'false');
     updatedKeys.push('notificationsEnabled');
+  }
+  if (patch.notifyNewAssignments !== undefined) {
+    setPreference('notify_new_assignments', patch.notifyNewAssignments ? 'true' : 'false');
+    updatedKeys.push('notifyNewAssignments');
+  }
+  if (patch.deadlineNotificationMode !== undefined) {
+    setPreference('deadline_notification_mode', normalizeDeadlineNotificationMode(patch.deadlineNotificationMode));
+    updatedKeys.push('deadlineNotificationMode');
+  }
+  if (patch.keepSessionsAlive !== undefined) {
+    setPreference('keep_sessions_alive', patch.keepSessionsAlive ? 'true' : 'false');
+    updatedKeys.push('keepSessionsAlive');
   }
   if (patch.panoptoEnabled !== undefined) {
     setPreference('panopto_enabled', patch.panoptoEnabled ? 'true' : 'false');

@@ -57,7 +57,7 @@ export interface IMoodleStrategy {
   uploadFile(filename: string, fileContentBase64: string): Promise<{ itemid: number }>;
   saveSubmission(assignId: number, itemId: number): Promise<any>;
   submitForGrading(assignId: number): Promise<any>;
-  getAutoLoginKey(): Promise<{ key: string; autologinurl: string }>;
+  getAutoLoginKey(privateToken?: string): Promise<{ key: string; autologinurl: string }>;
   saveNoodleSettings(settingsJson: string): Promise<void>;
   loadNoodleSettings(): Promise<any>;
   getMobileToken?(): Promise<string>;

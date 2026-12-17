@@ -1,7 +1,9 @@
 import { Platform } from 'react-native';
 import {
   CookieJar,
+  canAttemptAutoReauth,
   ensurePanoptoAuthenticated,
+  recordAutoReauthSuccess,
   runSync,
   RunSyncOptions,
   SmartProgressCalculator,
@@ -27,33 +29,53 @@ import {
   saveSyncResultToDatabase,
   setPreference,
 } from './database';
-import { scheduleDeadlineNotifications } from './notifications';
+import {
+  notifyNewAssignments,
+  scheduleDeadlineNotifications,
+} from './notifications';
 import { performGoogleTasksSync } from './googleTasks';
 import {
+  clearCredentials,
   getStoredCredentials,
   getStoredSesskey,
   getStoredToken,
   renewTokenSilently,
+  saveSesskey,
   saveToken,
 } from './auth';
+import {
+  getMobileSessionKeepAliveState,
+  saveMobileSessionKeepAliveState,
+  tripMobileInvalidCredentialsBreaker,
+} from './sessionKeepAliveStore';
 import { MOCK_COURSE_ID } from './mockCourse';
 
 const BACKGROUND_SYNC_TASK = 'NOODLE_BACKGROUND_SYNC';
-const BG_SYNC_INTERVAL_PREF = 'bg_sync_registered_interval_sec';
+const BG_SYNC_INTERVAL_PREF = 'bg_sync_registered_interval_min';
+const BG_SYNC_ENGINE_PREF = 'bg_sync_engine_v2';
+const LAST_BG_SYNC_ATTEMPT_PREF = 'bg_sync_last_attempt_at';
+const LAST_BG_SYNC_AT_PREF = 'last_background_sync_at';
+const LAST_BG_SYNC_STATUS_PREF = 'last_background_sync_status';
 const DISCOVERED_PANOPTO_FOLDERS_PREF = 'discovered_panopto_folders_cache';
 const PANOPTO_DISCOVERED_MIGRATED_PREF = 'panopto_discovered_cache_migrated_v1';
 
 let activeForegroundSyncPromise: Promise<SyncResult> | null = null;
 
 function getBackgroundModules(): {
+  BackgroundTask: typeof import('expo-background-task') | null;
   BackgroundFetch: typeof import('expo-background-fetch') | null;
   TaskManager: typeof import('expo-task-manager') | null;
 } {
   if (Platform.OS === 'web') {
-    return { BackgroundFetch: null, TaskManager: null };
+    return { BackgroundTask: null, BackgroundFetch: null, TaskManager: null };
   }
+  let BackgroundTask: typeof import('expo-background-task') | null = null;
   let BackgroundFetch: typeof import('expo-background-fetch') | null = null;
   let TaskManager: typeof import('expo-task-manager') | null = null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    BackgroundTask = require('expo-background-task');
+  } catch {}
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     BackgroundFetch = require('expo-background-fetch');
@@ -62,7 +84,7 @@ function getBackgroundModules(): {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     TaskManager = require('expo-task-manager');
   } catch {}
-  return { BackgroundFetch, TaskManager };
+  return { BackgroundTask, BackgroundFetch, TaskManager };
 }
 
 export async function getMoodleToken(): Promise<string | null> {
@@ -246,12 +268,23 @@ function extractTokenValue(renewed: unknown): string | null {
   return null;
 }
 
+export interface ForegroundSyncExecutionOptions {
+  awaitPostSyncSideEffects?: boolean;
+  initialToken?: string;
+}
+
 export async function triggerForegroundSync(
   onProgressState?: (state: SyncProgressState) => void,
   onPartialResult?: (partial: Partial<SyncResult>) => void,
-  scope: SyncScope = 'all'
+  scope: SyncScope = 'all',
+  executionOptions?: ForegroundSyncExecutionOptions
 ): Promise<SyncResult> {
-  const run = runForegroundSyncInternal(onProgressState, onPartialResult, scope);
+  const run = runForegroundSyncInternal(
+    onProgressState,
+    onPartialResult,
+    scope,
+    executionOptions
+  );
   activeForegroundSyncPromise = run;
   try {
     return await run;
@@ -265,9 +298,10 @@ export async function triggerForegroundSync(
 async function runForegroundSyncInternal(
   onProgressState?: (state: SyncProgressState) => void,
   onPartialResult?: (partial: Partial<SyncResult>) => void,
-  scope: SyncScope = 'all'
+  scope: SyncScope = 'all',
+  executionOptions?: ForegroundSyncExecutionOptions
 ): Promise<SyncResult> {
-  let token = await getMoodleToken();
+  let token: string | null = executionOptions?.initialToken?.trim() || (await getMoodleToken());
   if (!token) {
     const renewed = extractTokenValue(await renewTokenSilently());
     if (renewed) {
@@ -316,7 +350,11 @@ async function runForegroundSyncInternal(
   let settings = getLocalSettingsSnapshot();
   const creds = await getStoredCredentials();
   const cachedCourseStaff = getCourseStaffMap();
-  const cachedAssignments = scope === 'assignments' ? getAssignments() : undefined;
+  const cachedAssignments =
+    scope === 'assignments' && typeof getAssignments === 'function' ? getAssignments() : undefined;
+  // Snapshot baseline BEFORE partial sync callbacks overwrite SQLite tables
+  const prevAssignmentsSnapshot =
+    scope === 'recordings' || typeof getAssignments !== 'function' ? [] : getAssignments();
 
   const handleRunSyncProgress = (msg: string, progress?: number | SyncProgressState) => {
     if (progress && typeof progress === 'object') {
@@ -357,34 +395,73 @@ async function runForegroundSyncInternal(
       lang: settings.language,
       useNativeCookies: true,
       onEnsurePanoptoAuth: async (forceRefresh?: boolean): Promise<boolean> => {
+        const keepAliveState = getMobileSessionKeepAliveState();
+        const reauthCheck = canAttemptAutoReauth(keepAliveState);
+        const allowCreds = reauthCheck.reason !== 'credentials_invalidated';
+        const activeCreds = allowCreds ? creds : null;
+
         if (isNoodleNativeAvailable()) {
           const nativeRes = await ensurePanoptoSsoNative({
-            username: creds?.username,
-            idNumber: creds?.idNumber,
-            password: creds?.password,
+            username: activeCreds?.username,
+            idNumber: activeCreds?.idNumber,
+            password: activeCreds?.password,
             forceRefresh: Boolean(forceRefresh),
             sampleCourseId: syncCourseIds[0],
           });
+          if (nativeRes.errorCode === 'INVALID_CREDENTIALS') {
+            tripMobileInvalidCredentialsBreaker();
+            if (typeof clearCredentials === 'function') {
+              await clearCredentials().catch(() => {});
+            }
+            return false;
+          }
           if (nativeRes.authenticated) {
             await flushCookiesNative().catch(() => false);
+            saveMobileSessionKeepAliveState(
+              recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'panopto')
+            );
             return true;
           }
-          if (!nativeRes.unsupported && !nativeRes.errorCode) {
+          if (!nativeRes.unsupported) {
             return false;
           }
         }
 
+        let jsInvalidCreds = false;
         const fallbackJar = new CookieJar();
-        return await ensurePanoptoAuthenticated(
+        const ok = await ensurePanoptoAuthenticated(
           undefined,
           undefined,
           fallbackJar,
-          creds || undefined,
+          activeCreds || undefined,
           {
             useNativeCookies: true,
             sampleCourseId: syncCourseIds[0],
+            onInvalidCredentials: () => {
+              jsInvalidCreds = true;
+              tripMobileInvalidCredentialsBreaker();
+              if (typeof clearCredentials === 'function') {
+                void clearCredentials().catch(() => {});
+              }
+            },
+            onSesskeyExtracted: (sk) => {
+              if (typeof saveSesskey === 'function') {
+                void saveSesskey(sk).catch(() => {});
+              }
+            },
           }
         ).catch(() => false);
+
+        if (jsInvalidCreds) {
+          return false;
+        }
+        if (ok) {
+          await flushCookiesNative().catch(() => false);
+          saveMobileSessionKeepAliveState(
+            recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'panopto')
+          );
+        }
+        return ok;
       },
     };
 
@@ -453,24 +530,54 @@ async function runForegroundSyncInternal(
     message: 'Sync completed.',
   });
 
+  const sideEffects: Promise<unknown>[] = [];
+
   if (scope !== 'recordings') {
-    // Schedule notifications & push Google Tasks asynchronously so UI sync completes immediately
-    void scheduleDeadlineNotifications(result.assignments).catch((err) => {
-      console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
-    });
+    sideEffects.push(
+      notifyNewAssignments({
+        prevAssignments: prevAssignmentsSnapshot,
+        nextAssignments: result.assignments,
+        hiddenAssignments: settings.hiddenAssignments,
+        completedAssignments: settings.completedAssignments,
+        uncompletedAssignments: settings.uncompletedAssignments,
+        coursesCustomNames: settings.coursesCustomNames,
+      }).catch((err) => {
+        console.warn('Non-fatal: New assignment notifications failed:', err);
+        return 0;
+      }),
+      scheduleDeadlineNotifications(result.assignments).catch((err) => {
+        console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
+      })
+    );
 
     if (settings.googleTasksEnabled) {
-      void performGoogleTasksSync(result.assignments).catch((err) => {
-        console.warn('Non-fatal: Google Tasks sync failed:', err);
-      });
+      sideEffects.push(
+        performGoogleTasksSync(result.assignments).catch((err) => {
+          console.warn('Non-fatal: Google Tasks sync failed:', err);
+        })
+      );
     }
+  }
+
+  if (executionOptions?.awaitPostSyncSideEffects) {
+    // Background workers must finish notification delivery & scheduling before returning
+    await Promise.allSettled(sideEffects);
   }
 
   return result;
 }
 
+export interface BackgroundSyncDiagnostics {
+  engine: 'workmanager' | 'legacy_fetch' | 'restricted' | 'unavailable';
+  isRegistered: boolean;
+  intervalMinutes: number;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  lastStatus: string | null;
+}
+
 // Guard background TaskManager registration so Jest and Expo Web never crash on import
-const { BackgroundFetch, TaskManager } = getBackgroundModules();
+const { BackgroundTask, BackgroundFetch, TaskManager } = getBackgroundModules();
 
 if (
   Platform.OS !== 'web' &&
@@ -480,28 +587,58 @@ if (
 ) {
   try {
     TaskManager.defineTask(BACKGROUND_SYNC_TASK, async () => {
+      const successVal =
+        BackgroundTask?.BackgroundTaskResult?.Success ??
+        BackgroundFetch?.BackgroundFetchResult?.NewData ??
+        1;
+      const failedVal =
+        BackgroundTask?.BackgroundTaskResult?.Failed ??
+        BackgroundFetch?.BackgroundFetchResult?.Failed ??
+        2;
+
       try {
-        const token = await getMoodleToken();
-        if (!token) {
-          return BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1;
-        }
+        setPreference(LAST_BG_SYNC_ATTEMPT_PREF, new Date().toISOString());
 
         const trackedIds = await getTrackedCourseIdsFromDb();
         if (trackedIds.length === 0) {
-          return BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1;
+          setPreference(LAST_BG_SYNC_STATUS_PREF, 'no_courses');
+          return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+        }
+
+        let token = await getMoodleToken();
+        if (!token) {
+          token = extractTokenValue(await renewTokenSilently());
+        }
+        if (!token) {
+          setPreference(LAST_BG_SYNC_STATUS_PREF, 'no_token');
+          return BackgroundTask ? failedVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
         }
 
         // Avoid interleaving SQLite writes if a foreground sync is already active
         if (activeForegroundSyncPromise) {
           await activeForegroundSyncPromise.catch(() => {});
-          return BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1;
+          setPreference(LAST_BG_SYNC_AT_PREF, new Date().toISOString());
+          setPreference(LAST_BG_SYNC_STATUS_PREF, 'joined_active');
+          return successVal;
         }
 
-        await triggerForegroundSync();
-        return BackgroundFetch?.BackgroundFetchResult?.NewData ?? 2;
-      } catch (error) {
+        await triggerForegroundSync(undefined, undefined, 'all', {
+          awaitPostSyncSideEffects: true,
+          initialToken: token,
+        });
+        setPreference(LAST_BG_SYNC_AT_PREF, new Date().toISOString());
+        setPreference(LAST_BG_SYNC_STATUS_PREF, 'success');
+        return successVal;
+      } catch (error: any) {
         console.error('Mobile background sync error:', error);
-        return BackgroundFetch?.BackgroundFetchResult?.Failed ?? 3;
+        const msg = String(error?.message || '');
+        setPreference(
+          LAST_BG_SYNC_STATUS_PREF,
+          isTokenAuthError(error) || /no_active_session|invalid_credentials|not configured/i.test(msg)
+            ? 'auth_error'
+            : 'error'
+        );
+        return failedVal;
       }
     });
   } catch (e) {
@@ -510,50 +647,146 @@ if (
 }
 
 export async function registerBackgroundSyncTask(): Promise<void> {
-  if (Platform.OS === 'web' || !BackgroundFetch || !TaskManager) {
+  if (Platform.OS === 'web' || !TaskManager || (!BackgroundTask && !BackgroundFetch)) {
     return;
   }
 
   try {
     const settings = getLocalSettingsSnapshot();
     const configuredMinutes = Number(settings.syncIntervalMinutes) || 60;
-    // Android WorkManager / iOS BGAppRefreshTask enforce a 15-minute minimum interval
-    const clampedMinutes = Math.max(15, configuredMinutes);
-    const targetIntervalSec = clampedMinutes * 60;
+    // Android WorkManager / iOS BGTaskScheduler enforce a 15-minute minimum interval
+    const clampedMinutes = Math.max(15, Math.round(configuredMinutes));
 
-    const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SYNC_TASK);
-    const prevIntervalSec = Number(getPreference(BG_SYNC_INTERVAL_PREF) || 0);
-    if (isRegistered && prevIntervalSec === targetIntervalSec) {
-      // Already registered with the same interval — avoid churning WorkManager/BGTaskScheduler on cold start
+    if (BackgroundTask && typeof BackgroundTask.registerTaskAsync === 'function') {
+      if (typeof BackgroundTask.getStatusAsync === 'function') {
+        const status = await BackgroundTask.getStatusAsync();
+        if (status === BackgroundTask.BackgroundTaskStatus?.Restricted) {
+          console.warn('[backgroundSync] BackgroundTask status is Restricted on this device.');
+          return;
+        }
+      }
+
+      const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SYNC_TASK);
+      const prevEngine = getPreference(BG_SYNC_ENGINE_PREF);
+      const prevIntervalMin = Number(getPreference(BG_SYNC_INTERVAL_PREF) || 0);
+
+      if (isRegistered && prevEngine === 'background_task' && prevIntervalMin === clampedMinutes) {
+        return;
+      }
+
+      if (isRegistered) {
+        // Migrate cleanly off legacy expo-background-fetch or apply updated interval
+        if (prevEngine !== 'background_task' && BackgroundFetch && typeof BackgroundFetch.unregisterTaskAsync === 'function') {
+          await BackgroundFetch.unregisterTaskAsync(BACKGROUND_SYNC_TASK).catch(() => {});
+        }
+        await BackgroundTask.unregisterTaskAsync(BACKGROUND_SYNC_TASK).catch(() => {});
+      }
+
+      await BackgroundTask.registerTaskAsync(BACKGROUND_SYNC_TASK, {
+        minimumInterval: clampedMinutes,
+      });
+      setPreference(BG_SYNC_ENGINE_PREF, 'background_task');
+      setPreference(BG_SYNC_INTERVAL_PREF, String(clampedMinutes));
       return;
     }
 
-    if (isRegistered) {
-      await BackgroundFetch.unregisterTaskAsync(BACKGROUND_SYNC_TASK);
+    // Legacy fallback if expo-background-task is not present in host binary
+    if (BackgroundFetch && typeof BackgroundFetch.registerTaskAsync === 'function') {
+      const targetIntervalSec = clampedMinutes * 60;
+      const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SYNC_TASK);
+      const prevEngine = getPreference(BG_SYNC_ENGINE_PREF);
+      const prevIntervalSec = Number(getPreference('bg_sync_registered_interval_sec') || 0);
+      if (isRegistered && prevEngine === 'background_fetch' && prevIntervalSec === targetIntervalSec) {
+        return;
+      }
+      if (isRegistered) {
+        await BackgroundFetch.unregisterTaskAsync(BACKGROUND_SYNC_TASK).catch(() => {});
+      }
+      await BackgroundFetch.registerTaskAsync(BACKGROUND_SYNC_TASK, {
+        minimumInterval: targetIntervalSec,
+        stopOnTerminate: false,
+        startOnBoot: true,
+      });
+      setPreference(BG_SYNC_ENGINE_PREF, 'background_fetch');
+      setPreference('bg_sync_registered_interval_sec', String(targetIntervalSec));
     }
-
-    await BackgroundFetch.registerTaskAsync(BACKGROUND_SYNC_TASK, {
-      minimumInterval: targetIntervalSec,
-      stopOnTerminate: false,
-      startOnBoot: true,
-    });
-    setPreference(BG_SYNC_INTERVAL_PREF, String(targetIntervalSec));
   } catch (e) {
     console.error('Failed to register background sync task:', e);
   }
 }
 
 export async function unregisterBackgroundSyncTask(): Promise<void> {
-  if (Platform.OS === 'web' || !BackgroundFetch || !TaskManager) {
+  if (Platform.OS === 'web' || !TaskManager || (!BackgroundTask && !BackgroundFetch)) {
     return;
   }
   try {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SYNC_TASK);
     if (isRegistered) {
-      await BackgroundFetch.unregisterTaskAsync(BACKGROUND_SYNC_TASK);
+      if (BackgroundTask && typeof BackgroundTask.unregisterTaskAsync === 'function') {
+        await BackgroundTask.unregisterTaskAsync(BACKGROUND_SYNC_TASK).catch(() => {});
+      }
+      if (BackgroundFetch && typeof BackgroundFetch.unregisterTaskAsync === 'function') {
+        await BackgroundFetch.unregisterTaskAsync(BACKGROUND_SYNC_TASK).catch(() => {});
+      }
     }
     removePreference(BG_SYNC_INTERVAL_PREF);
+    removePreference(BG_SYNC_ENGINE_PREF);
+    removePreference('bg_sync_registered_interval_sec');
   } catch (e) {
     console.warn('Failed to unregister background sync task:', e);
   }
+}
+
+export async function getBackgroundSyncDiagnostics(): Promise<BackgroundSyncDiagnostics> {
+  const settings = getLocalSettingsSnapshot();
+  const intervalMinutes = Math.max(15, Number(settings.syncIntervalMinutes) || 60);
+  const lastAttemptAt = getPreference(LAST_BG_SYNC_ATTEMPT_PREF);
+  const lastSuccessAt = getPreference(LAST_BG_SYNC_AT_PREF);
+  const lastStatus = getPreference(LAST_BG_SYNC_STATUS_PREF);
+
+  if (Platform.OS === 'web' || !TaskManager) {
+    return {
+      engine: 'unavailable',
+      isRegistered: false,
+      intervalMinutes,
+      lastAttemptAt,
+      lastSuccessAt,
+      lastStatus,
+    };
+  }
+
+  let engine: BackgroundSyncDiagnostics['engine'] = 'unavailable';
+  if (BackgroundTask) {
+    try {
+      if (typeof BackgroundTask.getStatusAsync === 'function') {
+        const status = await BackgroundTask.getStatusAsync();
+        engine =
+          status === BackgroundTask.BackgroundTaskStatus?.Restricted
+            ? 'restricted'
+            : 'workmanager';
+      } else {
+        engine = 'workmanager';
+      }
+    } catch {
+      engine = 'workmanager';
+    }
+  } else if (BackgroundFetch) {
+    engine = 'legacy_fetch';
+  }
+
+  let isRegistered = false;
+  try {
+    isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_SYNC_TASK);
+  } catch {
+    isRegistered = false;
+  }
+
+  return {
+    engine,
+    isRegistered,
+    intervalMinutes,
+    lastAttemptAt,
+    lastSuccessAt,
+    lastStatus,
+  };
 }

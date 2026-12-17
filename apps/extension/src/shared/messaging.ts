@@ -1,4 +1,10 @@
-import type { SyncResult, CourseStaffMember, SyncScope } from '@tautracker/moodle-client';
+import {
+  createDefaultSessionKeepAliveState,
+  type SyncResult,
+  type CourseStaffMember,
+  type SyncScope,
+  type SessionKeepAliveState,
+} from '@tautracker/moodle-client';
 import type { StoreVersionCheckResult } from './versionChecker.js';
 import browser from 'webextension-polyfill';
 
@@ -151,4 +157,81 @@ export async function checkStoreUpdateOnBackground(force = false): Promise<{
   error?: string;
 }> {
   return sendMessageToBackground({ type: 'CHECK_STORE_UPDATE', force });
+}
+
+export async function ensureAuthAndOpenUrlOnBackground(
+  url: string,
+  options?: { active?: boolean }
+): Promise<{
+  success: boolean;
+  opened: boolean;
+  reauthenticated?: boolean;
+  credentialsInvalidated?: boolean;
+  error?: string;
+}> {
+  const res = await sendMessageToBackground({
+    type: 'ENSURE_AUTH_AND_OPEN_URL',
+    url,
+    active: options?.active,
+  });
+  return {
+    success: Boolean(res?.success),
+    opened: Boolean(res?.opened),
+    reauthenticated: res?.reauthenticated,
+    credentialsInvalidated: res?.credentialsInvalidated,
+    error: res?.error,
+  };
+}
+
+export async function keepSessionsAliveNowOnBackground(force = false): Promise<{
+  success: boolean;
+  moodleAlive: boolean;
+  panoptoAlive: boolean;
+  credentialsInvalidated?: boolean;
+}> {
+  const res = await sendMessageToBackground({
+    type: 'KEEP_SESSIONS_ALIVE_NOW',
+    force: Boolean(force),
+  });
+  return {
+    success: Boolean(res?.success),
+    moodleAlive: Boolean(res?.moodleAlive),
+    panoptoAlive: Boolean(res?.panoptoAlive),
+    credentialsInvalidated: res?.credentialsInvalidated,
+  };
+}
+
+export async function getSessionKeepAliveStatusOnBackground(): Promise<{
+  enabled: boolean;
+  hasCredentials: boolean;
+  state: SessionKeepAliveState;
+}> {
+  const res = await sendMessageToBackground({ type: 'GET_SESSION_KEEP_ALIVE_STATUS' });
+  return {
+    enabled: Boolean(res?.enabled),
+    hasCredentials: Boolean(res?.hasCredentials),
+    state: res?.state || createDefaultSessionKeepAliveState(),
+  };
+}
+
+export async function updateSavedCredentialsOnBackground(
+  username: string,
+  idNumber: string,
+  password: string
+): Promise<{ success: boolean; error?: string }> {
+  const res = await sendMessageToBackground({
+    type: 'UPDATE_SAVED_CREDENTIALS',
+    username,
+    idNumber,
+    password,
+  });
+  return {
+    success: Boolean(res?.success),
+    error: res?.error,
+  };
+}
+
+export async function clearSavedCredentialsOnBackground(): Promise<{ success: boolean }> {
+  const res = await sendMessageToBackground({ type: 'CLEAR_SAVED_CREDENTIALS' });
+  return { success: Boolean(res?.success) };
 }

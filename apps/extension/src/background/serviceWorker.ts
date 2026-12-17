@@ -14,6 +14,18 @@ import {
   isActivityHidden,
   isActivityCompleted,
   decodeHTMLEntities,
+  classifyAuthTarget,
+  extractMoodleInstanceBaseUrl,
+  touchMoodleWebSession,
+  type SessionKeepAliveState,
+  isSessionRecentlyVerified,
+  canAttemptAutoReauth,
+  recordAutoReauthSuccess,
+  recordAutoReauthFailure,
+  clearSessionCircuitBreaker,
+  classifySsoLoginErrorCategory,
+  ensureMoodleWebSessionWithCreds,
+  ensurePanoptoAuthenticated,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -29,6 +41,11 @@ import {
   getCachedCourseStaff,
   mergeCachedCourseStaff,
   getMoodleCredentials,
+  setMoodleCredentials,
+  resolveKeepSessionsAliveEnabled,
+  getSessionKeepAliveState,
+  setSessionKeepAliveState,
+  clearSessionKeepAliveState,
   getGoogleOAuthRedirectUrl,
   getLocalFsStatus,
   getStoreUpdateStatus,
@@ -57,7 +74,556 @@ import {
 } from './localFsSync.js';
 
 const STORE_UPDATE_ALARM = 'storeUpdateCheck';
+export const SESSION_KEEP_ALIVE_ALARM = 'sessionKeepAlive';
+export const SESSION_KEEP_ALIVE_PERIOD_MINUTES = 15;
+export const SESSION_VERIFY_TTL_MS = 3 * 60 * 1000;
+export const PREOPEN_AUTH_TIMEOUT_MS = 8000;
+
+let sessionEpoch = 0;
+
+export interface SessionEnsureResult {
+  alive: boolean;
+  reauthenticated: boolean;
+  credentialsInvalidated: boolean;
+  error?: string;
+}
+
 let activeStoreUpdateCheckPromise: Promise<StoreVersionCheckResult> | null = null;
+let activeMoodleEnsurePromise: Promise<SessionEnsureResult> | null = null;
+let activePanoptoEnsurePromise: Promise<SessionEnsureResult> | null = null;
+
+async function notifyCredentialsInvalidated(): Promise<void> {
+  try {
+    const settings = await getSettings();
+    const isHe = settings.language !== 'en';
+    await browser.notifications?.create('noodle_tau_creds_invalidated', {
+      type: 'basic',
+      iconUrl: browser.runtime.getURL('icon-128.png'),
+      title: isHe ? 'נדרש עדכון סיסמת אוניברסיטה' : 'TAU Password Update Required',
+      message: isHe
+        ? 'התחברות אוטומטית נדחתה (ייתכן ששינית סיסמה). פתח את הגדרות Noodle כדי לעדכן את הפרטים.'
+        : 'Auto-login was rejected (your TAU password may have changed). Open Noodle Settings to update your credentials.',
+    });
+  } catch {
+    // Notifications permission or API may be unavailable
+  }
+}
+
+async function hasMoodleSessionCookie(): Promise<boolean> {
+  try {
+    const cookies = await browser.cookies.getAll({ domain: 'moodle.tau.ac.il' });
+    const nowSec = Date.now() / 1000;
+    return cookies.some(
+      (c) =>
+        c.name.startsWith('MoodleSession') &&
+        Boolean(c.value) &&
+        (!c.expirationDate || c.expirationDate > nowSec + 30)
+    );
+  } catch {
+    return false;
+  }
+}
+
+type CookieWithPartitionKey = browser.Cookies.Cookie & { partitionKey?: unknown };
+
+async function hasUnpartitionedPanoptoAuthCookie(): Promise<boolean> {
+  try {
+    const cookies = await getPanoptoCookies();
+    const nowSec = Date.now() / 1000;
+    return cookies.some(
+      (c) =>
+        c.name.toUpperCase().includes('ASPXAUTH') &&
+        Boolean(c.value) &&
+        !(c as CookieWithPartitionKey).partitionKey &&
+        (!c.expirationDate || c.expirationDate > nowSec + 30)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function promotePartitionedPanoptoCookieIfNeeded(): Promise<boolean> {
+  try {
+    const cookies = await getPanoptoCookies();
+    const nowSec = Date.now() / 1000;
+    const isValidAspx = (c: browser.Cookies.Cookie) =>
+      c.name.toUpperCase().includes('ASPXAUTH') &&
+      Boolean(c.value) &&
+      (!c.expirationDate || c.expirationDate > nowSec + 30);
+
+    if (cookies.some((c) => isValidAspx(c) && !(c as CookieWithPartitionKey).partitionKey)) {
+      return true;
+    }
+
+    const partitioned = cookies.find(
+      (c) => isValidAspx(c) && Boolean((c as CookieWithPartitionKey).partitionKey)
+    );
+    if (!partitioned) {
+      return false;
+    }
+
+    const cleanDomain = partitioned.domain.startsWith('.')
+      ? partitioned.domain.substring(1)
+      : partitioned.domain;
+    const url = `https://${cleanDomain}${partitioned.path || '/'}`;
+    await browser.cookies.set({
+      url,
+      name: partitioned.name,
+      value: partitioned.value,
+      domain: partitioned.domain,
+      path: partitioned.path || '/',
+      secure: true,
+      sameSite: 'no_restriction',
+      ...(partitioned.expirationDate ? { expirationDate: partitioned.expirationDate } : {}),
+    });
+    return true;
+  } catch (err) {
+    console.warn('[Panopto] Failed to promote partitioned .ASPXAUTH cookie:', err);
+    return false;
+  }
+}
+
+export async function ensureMoodleWebSessionAlive(options?: {
+  baseUrl?: string;
+  force?: boolean;
+}): Promise<SessionEnsureResult> {
+  if (activeMoodleEnsurePromise) {
+    return await activeMoodleEnsurePromise;
+  }
+
+  activeMoodleEnsurePromise = (async (): Promise<SessionEnsureResult> => {
+    const epoch = sessionEpoch;
+    const cleanBase = extractMoodleInstanceBaseUrl(options?.baseUrl || 'https://moodle.tau.ac.il');
+
+    const [state, hasCookie] = await Promise.all([
+      getSessionKeepAliveState(),
+      hasMoodleSessionCookie(),
+    ]);
+
+    if (
+      !options?.force &&
+      isSessionRecentlyVerified(state.moodleLastVerifiedAt, SESSION_VERIFY_TTL_MS) &&
+      hasCookie
+    ) {
+      return { alive: true, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    const sesskey = await getStoredSesskey();
+    const probe = await touchMoodleWebSession({ baseUrl: cleanBase, sesskey });
+    if (epoch !== sessionEpoch) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    if (probe.alive) {
+      if (probe.sesskey && probe.sesskey !== sesskey && epoch === sessionEpoch) {
+        await setStoredSesskey(probe.sesskey);
+      }
+      if (epoch === sessionEpoch) {
+        const latest = await getSessionKeepAliveState();
+        await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+      }
+      return { alive: true, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    if (probe.reason !== 'expired') {
+      return {
+        alive: false,
+        reauthenticated: false,
+        credentialsInvalidated: false,
+        error: 'network_error',
+      };
+    }
+
+    const creds = await getMoodleCredentials();
+    if (!creds?.username || !creds?.idNumber || !creds?.password) {
+      return {
+        alive: false,
+        reauthenticated: false,
+        credentialsInvalidated: Boolean(state.credentialsInvalidatedAt),
+      };
+    }
+
+    const currentState = await getSessionKeepAliveState();
+    const gate = canAttemptAutoReauth(currentState);
+    if (!gate.allowed) {
+      return {
+        alive: false,
+        reauthenticated: false,
+        credentialsInvalidated: gate.reason === 'credentials_invalidated',
+      };
+    }
+
+    if (typeof browser !== 'undefined' && browser.permissions?.contains) {
+      try {
+        const hasHostPerms = await browser.permissions.contains({
+          origins: ['https://nidp.tau.ac.il/*', 'https://moodle.tau.ac.il/*'],
+        });
+        if (!hasHostPerms) {
+          console.warn('[SessionKeepAlive] Missing nidp/moodle host permissions; skipping auto-reauth.');
+          return {
+            alive: false,
+            reauthenticated: false,
+            credentialsInvalidated: false,
+            error: 'missing_permission',
+          };
+        }
+      } catch {
+        // Ignore if permissions API is unavailable
+      }
+    }
+
+    let invalidCredsTriggered = false;
+    let extractedSesskey: string | null = null;
+    const ok = await ensureMoodleWebSessionWithCreds(
+      cleanBase,
+      {
+        username: creds.username,
+        idNumber: creds.idNumber,
+        password: creds.password,
+      },
+      null,
+      {
+        onInvalidCredentials: () => {
+          invalidCredsTriggered = true;
+        },
+        onSesskeyExtracted: (sk) => {
+          if (sk) extractedSesskey = sk;
+        },
+      }
+    );
+
+    if (epoch !== sessionEpoch) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    if (ok) {
+      if (extractedSesskey) {
+        await setStoredSesskey(extractedSesskey);
+      }
+      const latest = await getSessionKeepAliveState();
+      await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+      return { alive: true, reauthenticated: true, credentialsInvalidated: false };
+    }
+
+    const latest = await getSessionKeepAliveState();
+    if (invalidCredsTriggered) {
+      const wasInvalidated = latest.credentialsInvalidatedAt !== null;
+      await setSessionKeepAliveState(recordAutoReauthFailure(latest, 'invalid_credentials'));
+      if (!wasInvalidated) {
+        await notifyCredentialsInvalidated();
+      }
+      return { alive: false, reauthenticated: false, credentialsInvalidated: true };
+    }
+
+    await setSessionKeepAliveState(recordAutoReauthFailure(latest, 'network_timeout'));
+    return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+  })().finally(() => {
+    activeMoodleEnsurePromise = null;
+  });
+
+  return await activeMoodleEnsurePromise;
+}
+
+export async function ensurePanoptoWebSessionAlive(options?: {
+  force?: boolean;
+  allowHiddenTab?: boolean;
+}): Promise<SessionEnsureResult> {
+  if (activePanoptoEnsurePromise) {
+    const existing = await activePanoptoEnsurePromise;
+    if (existing.alive || existing.credentialsInvalidated || !options?.allowHiddenTab) {
+      return existing;
+    }
+  }
+
+  activePanoptoEnsurePromise = (async (): Promise<SessionEnsureResult> => {
+    const epoch = sessionEpoch;
+
+    if (typeof browser !== 'undefined' && browser.permissions?.contains) {
+      try {
+        const hasPanoptoPerm = await browser.permissions.contains({
+          origins: ['https://*.panopto.eu/*'],
+        });
+        if (!hasPanoptoPerm) {
+          return {
+            alive: false,
+            reauthenticated: false,
+            credentialsInvalidated: false,
+            error: 'missing_panopto_permission',
+          };
+        }
+      } catch {
+        // Ignore if permissions API is unavailable
+      }
+    }
+
+    await promotePartitionedPanoptoCookieIfNeeded();
+    const [hasUnpartitioned, state] = await Promise.all([
+      hasUnpartitionedPanoptoAuthCookie(),
+      getSessionKeepAliveState(),
+    ]);
+
+    if (
+      !options?.force &&
+      isSessionRecentlyVerified(state.panoptoLastVerifiedAt, SESSION_VERIFY_TTL_MS) &&
+      hasUnpartitioned
+    ) {
+      return { alive: true, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    const serverAlive = await isPanoptoServerSessionAuthenticated();
+    if (epoch !== sessionEpoch) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+    }
+    if (serverAlive && hasUnpartitioned) {
+      const latest = await getSessionKeepAliveState();
+      await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'panopto'));
+      return { alive: true, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    const creds = await getMoodleCredentials();
+    if (!creds?.username || !creds?.idNumber || !creds?.password) {
+      return {
+        alive: false,
+        reauthenticated: false,
+        credentialsInvalidated: Boolean(state.credentialsInvalidatedAt),
+      };
+    }
+
+    const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+    if (!gate.allowed) {
+      return {
+        alive: false,
+        reauthenticated: false,
+        credentialsInvalidated: gate.reason === 'credentials_invalidated',
+      };
+    }
+
+    const moodleRes = await ensureMoodleWebSessionAlive();
+    if (epoch !== sessionEpoch) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+    }
+    if (moodleRes.credentialsInvalidated) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: true };
+    }
+
+    let invalidCredsTriggered = false;
+    let extractedSesskey: string | null = null;
+    const pureOk = await ensurePanoptoAuthenticated(
+      'https://tau.cloud.panopto.eu',
+      'https://moodle.tau.ac.il',
+      null,
+      {
+        username: creds.username,
+        idNumber: creds.idNumber,
+        password: creds.password,
+      },
+      {
+        onInvalidCredentials: () => {
+          invalidCredsTriggered = true;
+        },
+        onSesskeyExtracted: (sk) => {
+          if (sk) extractedSesskey = sk;
+        },
+      }
+    );
+
+    if (epoch !== sessionEpoch) {
+      return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+    }
+
+    if (extractedSesskey) {
+      await setStoredSesskey(extractedSesskey);
+    }
+
+    if (invalidCredsTriggered) {
+      const latest = await getSessionKeepAliveState();
+      const wasInvalidated = latest.credentialsInvalidatedAt !== null;
+      await setSessionKeepAliveState(recordAutoReauthFailure(latest, 'invalid_credentials'));
+      if (!wasInvalidated) {
+        await notifyCredentialsInvalidated();
+      }
+      return { alive: false, reauthenticated: false, credentialsInvalidated: true };
+    }
+
+    if (pureOk) {
+      await syncPanoptoCookieToDnr();
+      await promotePartitionedPanoptoCookieIfNeeded();
+      const [serverOkAfter, unpartAfter] = await Promise.all([
+        isPanoptoServerSessionAuthenticated(),
+        hasUnpartitionedPanoptoAuthCookie(),
+      ]);
+      if (epoch !== sessionEpoch) {
+        return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+      }
+      if (serverOkAfter && unpartAfter) {
+        const latest = await getSessionKeepAliveState();
+        await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'panopto'));
+        return { alive: true, reauthenticated: true, credentialsInvalidated: false };
+      }
+    }
+
+    if (options?.allowHiddenTab === true && canAttemptAutoReauth(await getSessionKeepAliveState()).allowed) {
+      const hiddenOk = await ensurePanoptoAuthViaHiddenTab(
+        {
+          username: creds.username,
+          idNumber: creds.idNumber,
+          password: creds.password,
+        },
+        false
+      );
+      if (epoch !== sessionEpoch) {
+        return { alive: false, reauthenticated: false, credentialsInvalidated: false };
+      }
+      const afterHiddenState = await getSessionKeepAliveState();
+      if (afterHiddenState.credentialsInvalidatedAt) {
+        return { alive: false, reauthenticated: false, credentialsInvalidated: true };
+      }
+      if (hiddenOk) {
+        await promotePartitionedPanoptoCookieIfNeeded();
+        const latest = await getSessionKeepAliveState();
+        await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'panopto'));
+        return { alive: true, reauthenticated: true, credentialsInvalidated: false };
+      }
+    }
+
+    const latest = await getSessionKeepAliveState();
+    if (!latest.credentialsInvalidatedAt) {
+      await setSessionKeepAliveState(recordAutoReauthFailure(latest, 'network_timeout'));
+    }
+    return {
+      alive: false,
+      reauthenticated: false,
+      credentialsInvalidated: Boolean(latest.credentialsInvalidatedAt),
+    };
+  })().finally(() => {
+    activePanoptoEnsurePromise = null;
+  });
+
+  return await activePanoptoEnsurePromise;
+}
+
+export async function keepSessionsAliveNow(options?: {
+  force?: boolean;
+  allowHiddenTab?: boolean;
+}): Promise<{
+  success: boolean;
+  moodleAlive: boolean;
+  panoptoAlive: boolean;
+  credentialsInvalidated?: boolean;
+}> {
+  const [token, settings, creds] = await Promise.all([
+    getStoredToken(),
+    getSettings(),
+    getMoodleCredentials(),
+  ]);
+  const hasCreds = Boolean(creds?.username && creds?.idNumber && creds?.password);
+  const enabled = resolveKeepSessionsAliveEnabled(settings, hasCreds);
+
+  if (!token || (!enabled && !options?.force)) {
+    const state = await getSessionKeepAliveState();
+    return {
+      success: false,
+      moodleAlive: false,
+      panoptoAlive: false,
+      credentialsInvalidated: Boolean(state.credentialsInvalidatedAt),
+    };
+  }
+
+  const moodleRes = await ensureMoodleWebSessionAlive({ force: options?.force });
+  const panoptoEnabled = settings.panoptoEnabled ?? true;
+  let panoptoRes: SessionEnsureResult = {
+    alive: false,
+    reauthenticated: false,
+    credentialsInvalidated: false,
+  };
+  if (panoptoEnabled && !moodleRes.credentialsInvalidated) {
+    panoptoRes = await ensurePanoptoWebSessionAlive({
+      force: options?.force,
+      allowHiddenTab: options?.allowHiddenTab ?? false,
+    });
+  }
+
+  const credentialsInvalidated =
+    moodleRes.credentialsInvalidated || panoptoRes.credentialsInvalidated;
+  const success = moodleRes.alive && (!panoptoEnabled || panoptoRes.alive);
+
+  return {
+    success,
+    moodleAlive: moodleRes.alive,
+    panoptoAlive: panoptoRes.alive,
+    ...(credentialsInvalidated ? { credentialsInvalidated: true } : {}),
+  };
+}
+
+async function ensureAuthAndOpenUrl(
+  url: string,
+  options?: { active?: boolean }
+): Promise<{
+  success: boolean;
+  opened: boolean;
+  reauthenticated?: boolean;
+  credentialsInvalidated?: boolean;
+  error?: string;
+}> {
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) {
+    return { success: false, opened: false, error: 'Missing URL' };
+  }
+
+  const targetKind = classifyAuthTarget(cleanUrl);
+  const [settings, creds, state] = await Promise.all([
+    getSettings(),
+    getMoodleCredentials(),
+    getSessionKeepAliveState(),
+  ]);
+  const hasCreds = Boolean(creds?.username && creds?.idNumber && creds?.password);
+  const keepAliveEnabled = resolveKeepSessionsAliveEnabled(settings, hasCreds);
+
+  let reauthenticated = false;
+  let credentialsInvalidated = Boolean(state.credentialsInvalidatedAt);
+
+  if ((targetKind === 'moodle' || targetKind === 'panopto') && keepAliveEnabled) {
+    const shouldCheck =
+      hasCreds ||
+      (targetKind === 'moodle' ? await hasMoodleSessionCookie() : await hasPanoptoAuthCookie());
+
+    if (shouldCheck) {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const authPromise =
+          targetKind === 'moodle'
+            ? ensureMoodleWebSessionAlive({ baseUrl: extractMoodleInstanceBaseUrl(cleanUrl) })
+            : ensurePanoptoWebSessionAlive({ allowHiddenTab: true });
+
+        const result = await Promise.race<SessionEnsureResult | null>([
+          authPromise,
+          new Promise<null>((resolve) => {
+            timeoutId = setTimeout(() => resolve(null), PREOPEN_AUTH_TIMEOUT_MS);
+          }),
+        ]);
+
+        if (result) {
+          reauthenticated = result.reauthenticated;
+          credentialsInvalidated = result.credentialsInvalidated;
+        }
+      } catch (err) {
+        console.warn('[SessionKeepAlive] Pre-open auth check failed:', err);
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+        }
+      }
+    }
+  }
+
+  await browser.tabs.create({ url: cleanUrl, active: options?.active ?? true });
+  return {
+    success: true,
+    opened: true,
+    reauthenticated,
+    credentialsInvalidated,
+  };
+}
 
 async function checkForStoreUpdate(force = false): Promise<StoreVersionCheckResult> {
   if (activeStoreUpdateCheckPromise) {
@@ -108,11 +674,227 @@ async function checkForStoreUpdate(force = false): Promise<StoreVersionCheckResu
 }
 
 async function reauthenticateForLocalFs(): Promise<string | null> {
-  const creds = await getMoodleCredentials();
-  if (!creds?.username || !creds?.idNumber || !creds?.password) {
+  const res = await ensureMoodleWebSessionAlive({ force: true });
+  if (!res.alive) {
     return null;
   }
-  return await loginTauSso(creds.username, creds.idNumber, creds.password, false);
+  return (await getStoredToken()) || `web_session_${Date.now()}`;
+}
+
+async function handleGetSessionKeepAliveStatus(): Promise<{
+  success: boolean;
+  enabled: boolean;
+  hasCredentials: boolean;
+  state: SessionKeepAliveState;
+}> {
+  const [settings, creds, state] = await Promise.all([
+    getSettings(),
+    getMoodleCredentials(),
+    getSessionKeepAliveState(),
+  ]);
+  const hasCredentials = Boolean(creds?.username && creds?.idNumber && creds?.password);
+  const enabled = resolveKeepSessionsAliveEnabled(settings, hasCredentials);
+  return { success: true, enabled, hasCredentials, state };
+}
+
+async function handleUpdateSavedCredentials(
+  username: string,
+  idNumber: string,
+  password: string
+): Promise<{ success: boolean; error?: string }> {
+  const cleanUser = (username || '').trim();
+  const cleanId = (idNumber || '').trim();
+  if (!cleanUser || !cleanId || !password) {
+    return { success: false, error: 'Missing credentials' };
+  }
+
+  await setMoodleCredentials({
+    username: cleanUser,
+    idNumber: cleanId,
+    password,
+  });
+  await setSessionKeepAliveState(clearSessionCircuitBreaker(await getSessionKeepAliveState()));
+
+  const moodleRes = await ensureMoodleWebSessionAlive({ force: true });
+  if (moodleRes.credentialsInvalidated) {
+    await setupSessionKeepAliveAlarm();
+    return { success: false, error: 'Invalid TAU username, ID number, or password' };
+  }
+
+  const settings = await getSettings();
+  if (settings.panoptoEnabled ?? true) {
+    const panoptoRes = await ensurePanoptoWebSessionAlive({
+      force: true,
+      allowHiddenTab: true,
+    });
+    if (panoptoRes.credentialsInvalidated) {
+      await setupSessionKeepAliveAlarm();
+      return { success: false, error: 'Invalid TAU username, ID number, or password' };
+    }
+  }
+
+  await setupSessionKeepAliveAlarm();
+  if (!moodleRes.alive) {
+    return {
+      success: false,
+      error: moodleRes.error || 'Could not verify credentials against TAU Moodle',
+    };
+  }
+  return { success: true };
+}
+
+async function handleClearSavedCredentials(): Promise<{ success: boolean }> {
+  await setMoodleCredentials(null);
+  await browser.alarms?.clear?.(SESSION_KEEP_ALIVE_ALARM).catch(() => {});
+  await clearSessionKeepAliveState();
+  await setupSessionKeepAliveAlarm();
+  return { success: true };
+}
+
+export async function dispatchServiceWorkerMessage(
+  message: Record<string, unknown>
+): Promise<Record<string, unknown> | undefined> {
+  if (!message || typeof message !== 'object') return undefined;
+
+  if (message.type === 'LOGIN_TAU_SSO') {
+    const token = await loginTauSso(
+      String(message.username || ''),
+      String(message.idNumber || ''),
+      String(message.pass || ''),
+      Boolean(message.skipInvalidate)
+    );
+    const cleared = clearSessionCircuitBreaker(await getSessionKeepAliveState());
+    await setSessionKeepAliveState(recordAutoReauthSuccess(cleared, 'moodle'));
+    await setupSessionKeepAliveAlarm();
+    return { success: true, token };
+  }
+  if (message.type === 'VALIDATE_TOKEN') {
+    const info = await validateToken(String(message.token || ''));
+    return { success: true, info };
+  }
+  if (message.type === 'FETCH_ENROLLED_COURSES') {
+    try {
+      const courses = await fetchEnrolledCourses(String(message.token || ''));
+      console.log('[serviceWorker] Responding to FETCH_ENROLLED_COURSES with', courses.length, 'courses');
+      return { success: true, courses };
+    } catch (err: unknown) {
+      const errObj = err as { message?: string; errorcode?: string };
+      console.error('[serviceWorker] Error in fetchEnrolledCourses:', err);
+      return { success: false, error: errObj?.message || String(err), errorcode: errObj?.errorcode };
+    }
+  }
+  if (message.type === 'SYNC_NOW') {
+    const scope: SyncScope =
+      message.scope === 'assignments' || message.scope === 'recordings' ? message.scope : 'all';
+    const result = await performBackgroundSync(true, scope);
+    return { success: true, result };
+  }
+  if (message.type === 'GET_SYNC_STATUS') {
+    return {
+      success: true,
+      isSyncing: activeBackgroundSyncPromise !== null,
+      progressPercent: activeSyncProgressPercent,
+      syncState: activeSyncState,
+    };
+  }
+  if (message.type === 'SYNC_SETTINGS') {
+    await performSettingsSync();
+    return { success: true };
+  }
+  if (message.type === 'SYNC_GOOGLE_TASKS') {
+    try {
+      const res = await triggerGoogleTasksSync(Boolean(message.interactive));
+      await browser.storage.local.set({ googleTasksAuthError: null, googleTasksLastSync: Date.now(), lastGoogleAuthAlertTime: 0 });
+      return { success: true, status: res };
+    } catch (err: unknown) {
+      const errObj = err as { message?: string };
+      const errMsg = errObj?.message || String(err);
+      await browser.storage.local.set({ googleTasksAuthError: errMsg });
+      return { success: false, error: errMsg };
+    }
+  }
+  if (message.type === 'LOGOUT') {
+    await clearUserSession();
+    return { success: true };
+  }
+  if (message.type === 'LOCAL_FS_GET_STATE') {
+    const status = await getLocalFsStatus();
+    return { success: true, status };
+  }
+  if (message.type === 'LOCAL_FS_START_SYNC') {
+    const status = await enqueueLocalFsSync({
+      forceRescan: Boolean(message.forceRescan),
+      reauthenticate: reauthenticateForLocalFs,
+    });
+    return { success: true, status };
+  }
+  if (message.type === 'LOCAL_FS_PAUSE') {
+    const status = await pauseLocalFsSync();
+    return { success: true, status };
+  }
+  if (message.type === 'LOCAL_FS_RESUME') {
+    const status = await resumeLocalFsSync(reauthenticateForLocalFs);
+    return { success: true, status };
+  }
+  if (message.type === 'LOCAL_FS_RETRY_FAILED') {
+    const status = await enqueueLocalFsSync({
+      retryFailed: true,
+      reauthenticate: reauthenticateForLocalFs,
+    });
+    return { success: true, status };
+  }
+  if (message.type === 'LOCAL_FS_RESET_FOLDER') {
+    await resetLocalFsState(false);
+    return { success: true };
+  }
+  if (message.type === 'LOCAL_FS_ADOPT_SCANNED') {
+    const res = await adoptScannedDiskFiles(Array.isArray(message.files) ? message.files : []);
+    return { success: true, ...res };
+  }
+  if (message.type === 'LOCAL_FS_RECONCILE') {
+    const report = await reconcileLocalFsManifest();
+    return { success: true, ...report };
+  }
+  if (message.type === 'FETCH_COURSE_STAFF') {
+    const byCourseId = await fetchCourseStaffHandler(
+      Array.isArray(message.courseIds) ? message.courseIds : [],
+      message.courseBaseUrls && typeof message.courseBaseUrls === 'object'
+        ? (message.courseBaseUrls as Record<number, string>)
+        : undefined,
+      Boolean(message.forceRefresh)
+    );
+    return { success: true, byCourseId };
+  }
+  if (message.type === 'CHECK_STORE_UPDATE') {
+    const result = await checkForStoreUpdate(Boolean(message.force));
+    return { success: true, result };
+  }
+  if (message.type === 'ENSURE_AUTH_AND_OPEN_URL') {
+    return await ensureAuthAndOpenUrl(String(message.url || ''), {
+      active: typeof message.active === 'boolean' ? message.active : true,
+    });
+  }
+  if (message.type === 'KEEP_SESSIONS_ALIVE_NOW') {
+    const force = Boolean(message.force);
+    const res = await keepSessionsAliveNow({ force, allowHiddenTab: force });
+    await setupSessionKeepAliveAlarm();
+    return res;
+  }
+  if (message.type === 'GET_SESSION_KEEP_ALIVE_STATUS') {
+    return await handleGetSessionKeepAliveStatus();
+  }
+  if (message.type === 'UPDATE_SAVED_CREDENTIALS') {
+    return await handleUpdateSavedCredentials(
+      String(message.username || ''),
+      String(message.idNumber || ''),
+      String(message.password || '')
+    );
+  }
+  if (message.type === 'CLEAR_SAVED_CREDENTIALS') {
+    return await handleClearSavedCredentials();
+  }
+
+  return undefined;
 }
 
 
@@ -122,130 +904,52 @@ async function reauthenticateForLocalFs(): Promise<string | null> {
 const messageHandler = (message: any, _sender: any, sendResponse?: (res?: any) => void) => {
   if (!message || typeof message !== 'object') return false;
 
-  let promise: Promise<any> | null = null;
+  const knownTypes = new Set([
+    'LOGIN_TAU_SSO',
+    'VALIDATE_TOKEN',
+    'FETCH_ENROLLED_COURSES',
+    'SYNC_NOW',
+    'GET_SYNC_STATUS',
+    'SYNC_SETTINGS',
+    'SYNC_GOOGLE_TASKS',
+    'LOGOUT',
+    'LOCAL_FS_GET_STATE',
+    'LOCAL_FS_START_SYNC',
+    'LOCAL_FS_PAUSE',
+    'LOCAL_FS_RESUME',
+    'LOCAL_FS_RETRY_FAILED',
+    'LOCAL_FS_RESET_FOLDER',
+    'LOCAL_FS_ADOPT_SCANNED',
+    'LOCAL_FS_RECONCILE',
+    'FETCH_COURSE_STAFF',
+    'CHECK_STORE_UPDATE',
+    'ENSURE_AUTH_AND_OPEN_URL',
+    'KEEP_SESSIONS_ALIVE_NOW',
+    'GET_SESSION_KEEP_ALIVE_STATUS',
+    'UPDATE_SAVED_CREDENTIALS',
+    'CLEAR_SAVED_CREDENTIALS',
+  ]);
+  if (!knownTypes.has(message.type)) return false;
 
-  if (message.type === 'LOGIN_TAU_SSO') {
-    promise = loginTauSso(message.username, message.idNumber, message.pass, message.skipInvalidate)
-      .then((token) => ({ success: true, token }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'VALIDATE_TOKEN') {
-    promise = validateToken(message.token)
-      .then((info) => ({ success: true, info }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'FETCH_ENROLLED_COURSES') {
-    promise = fetchEnrolledCourses(message.token)
-      .then((courses) => {
-        console.log('[serviceWorker] Responding to FETCH_ENROLLED_COURSES with', courses.length, 'courses');
-        return { success: true, courses };
-      })
-      .catch((err) => {
-        console.error('[serviceWorker] Error in fetchEnrolledCourses:', err);
-        return { success: false, error: err?.message || String(err), errorcode: err?.errorcode };
-      });
-  } else if (message.type === 'SYNC_NOW') {
-    const scope: SyncScope =
-      message.scope === 'assignments' || message.scope === 'recordings' ? message.scope : 'all';
-    promise = performBackgroundSync(true, scope)
-      .then((result) => ({ success: true, result }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'GET_SYNC_STATUS') {
-    // Authoritative in-memory sync state (storage `isSyncing` can go stale if the
-    // worker/event page was reloaded or terminated mid-sync).
-    promise = Promise.resolve({
-      success: true,
-      isSyncing: activeBackgroundSyncPromise !== null,
-      progressPercent: activeSyncProgressPercent,
-      syncState: activeSyncState,
+  const promise = dispatchServiceWorkerMessage(message).catch((err) => ({
+    success: false,
+    error: err?.message || String(err),
+  }));
+
+  if (typeof sendResponse === 'function') {
+    promise.then(sendResponse).catch((err) => {
+      sendResponse({ success: false, error: err?.message || String(err) });
     });
-  } else if (message.type === 'SYNC_SETTINGS') {
-    promise = performSettingsSync()
-      .then(() => ({ success: true }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'SYNC_GOOGLE_TASKS') {
-    promise = triggerGoogleTasksSync(message.interactive || false)
-      .then(async (res) => {
-        await browser.storage.local.set({ googleTasksAuthError: null, googleTasksLastSync: Date.now(), lastGoogleAuthAlertTime: 0 });
-        return { success: true, status: res };
-      })
-      .catch(async (err) => {
-        const errMsg = err?.message || String(err);
-        await browser.storage.local.set({ googleTasksAuthError: errMsg });
-        return { success: false, error: errMsg };
-      });
-  } else if (message.type === 'LOGOUT') {
-    promise = clearUserSession()
-      .then(() => ({ success: true }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_GET_STATE') {
-    promise = getLocalFsStatus()
-      .then((status) => ({ success: true, status }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_START_SYNC') {
-    promise = enqueueLocalFsSync({
-      forceRescan: Boolean(message.forceRescan),
-      reauthenticate: reauthenticateForLocalFs,
-    })
-      .then((status) => ({ success: true, status }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_PAUSE') {
-    promise = pauseLocalFsSync()
-      .then((status) => ({ success: true, status }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_RESUME') {
-    promise = resumeLocalFsSync(reauthenticateForLocalFs)
-      .then((status) => ({ success: true, status }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_RETRY_FAILED') {
-    promise = enqueueLocalFsSync({
-      retryFailed: true,
-      reauthenticate: reauthenticateForLocalFs,
-    })
-      .then((status) => ({ success: true, status }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_RESET_FOLDER') {
-    promise = resetLocalFsState(false)
-      .then(() => ({ success: true }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_ADOPT_SCANNED') {
-    promise = adoptScannedDiskFiles(Array.isArray(message.files) ? message.files : [])
-      .then((res) => ({ success: true, ...res }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'LOCAL_FS_RECONCILE') {
-    promise = reconcileLocalFsManifest()
-      .then((report) => ({ success: true, ...report }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'FETCH_COURSE_STAFF') {
-    promise = fetchCourseStaffHandler(
-      Array.isArray(message.courseIds) ? message.courseIds : [],
-      message.courseBaseUrls && typeof message.courseBaseUrls === 'object' ? message.courseBaseUrls : undefined,
-      Boolean(message.forceRefresh)
-    )
-      .then((byCourseId) => ({ success: true, byCourseId }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
-  } else if (message.type === 'CHECK_STORE_UPDATE') {
-    promise = checkForStoreUpdate(Boolean(message.force))
-      .then((result) => ({ success: true, result }))
-      .catch((err) => ({ success: false, error: err?.message || String(err) }));
   }
-
-  if (promise) {
-    if (typeof sendResponse === 'function') {
-      promise.then(sendResponse).catch((err) => {
-        sendResponse({ success: false, error: err?.message || String(err) });
-      });
-    }
-    // Return true synchronously to keep the message port open in Chromium MV3
-    return true;
-  }
-
-  return false;
+  // Return true synchronously to keep the message port open in Chromium MV3
+  return true;
 };
 
 // Register synchronously on the active extension runtime
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener(messageHandler);
 } else {
-  browser.runtime.onMessage.addListener(messageHandler);
+  browser.runtime?.onMessage?.addListener(messageHandler);
 }
 
 async function getSyncIntervalMinutes(): Promise<number> {
@@ -261,37 +965,65 @@ async function getSyncIntervalMinutes(): Promise<number> {
   return 60;
 }
 
+export async function setupSessionKeepAliveAlarm(): Promise<void> {
+  try {
+    const [token, settings, creds] = await Promise.all([
+      getStoredToken(),
+      getSettings(),
+      getMoodleCredentials(),
+    ]);
+    const hasCreds = Boolean(creds?.username && creds?.idNumber && creds?.password);
+    const shouldSchedule = Boolean(
+      token && settings.keepSessionsAlive !== false && hasCreds
+    );
+    const existing = await browser.alarms?.get?.(SESSION_KEEP_ALIVE_ALARM);
+    if (shouldSchedule) {
+      if (!existing || existing.periodInMinutes !== SESSION_KEEP_ALIVE_PERIOD_MINUTES) {
+        await browser.alarms?.create?.(SESSION_KEEP_ALIVE_ALARM, {
+          periodInMinutes: SESSION_KEEP_ALIVE_PERIOD_MINUTES,
+        });
+      }
+    } else if (existing) {
+      await browser.alarms?.clear?.(SESSION_KEEP_ALIVE_ALARM);
+    }
+  } catch (e) {
+    console.warn('[SessionKeepAlive] Non-fatal: Failed to configure keep-alive alarm:', e);
+  }
+}
+
 // Setup alarm checking function to register the alarm on startup without resetting it if it already exists
-async function setupAlarm(forceRecreate = false) {
+export async function setupAlarm(forceRecreate = false) {
   try {
     const periodInMinutes = await getSyncIntervalMinutes();
-    const alarm = await browser.alarms.get('periodicSync');
+    const alarm = await browser.alarms?.get?.('periodicSync');
     if (forceRecreate || !alarm || alarm.periodInMinutes !== periodInMinutes) {
-      await browser.alarms.create('periodicSync', { periodInMinutes });
+      await browser.alarms?.create?.('periodicSync', { periodInMinutes });
       console.log(`Created periodicSync alarm for ${periodInMinutes} minutes`);
     } else {
       console.log(`periodicSync alarm already exists with ${periodInMinutes} minutes`);
     }
-    const updateAlarm = await browser.alarms.get(STORE_UPDATE_ALARM);
+    const updateAlarm = await browser.alarms?.get?.(STORE_UPDATE_ALARM);
     if (!updateAlarm) {
-      await browser.alarms.create(STORE_UPDATE_ALARM, { periodInMinutes: 360 });
+      await browser.alarms?.create?.(STORE_UPDATE_ALARM, { periodInMinutes: 360 });
     }
+    await setupSessionKeepAliveAlarm();
   } catch (e) {
     console.warn('Non-fatal: Failed to check/create periodicSync alarm:', e);
   }
 }
 
 // Setup periodic alarms on install / startup
-browser.runtime.onInstalled.addListener(async (details) => {
+browser.runtime?.onInstalled?.addListener(async (details) => {
   console.log('TauTracker Extension Installed');
   if (details.reason === 'install') {
     browser.runtime.openOptionsPage().catch(() => {});
   }
   try {
     const periodInMinutes = await getSyncIntervalMinutes();
-    await browser.alarms.create('periodicSync', { periodInMinutes });
+    await browser.alarms?.create?.('periodicSync', { periodInMinutes });
     console.log(`Forced creation of periodicSync alarm for ${periodInMinutes} minutes onInstalled`);
-    await browser.alarms.create(STORE_UPDATE_ALARM, { periodInMinutes: 360 });
+    await browser.alarms?.create?.(STORE_UPDATE_ALARM, { periodInMinutes: 360 });
+    await setupSessionKeepAliveAlarm();
   } catch (e) {
     console.warn('Non-fatal: Failed to create periodicSync alarm onInstalled:', e);
   }
@@ -299,19 +1031,23 @@ browser.runtime.onInstalled.addListener(async (details) => {
   checkForStoreUpdate(true).catch(() => {});
 });
 
-browser.runtime.onStartup.addListener(() => {
+browser.runtime?.onStartup?.addListener(() => {
   setupAlarm().catch(() => {});
   updateActionBadge().catch(() => {});
   checkForStoreUpdate(false).catch(() => {});
+  keepSessionsAliveNow({ force: false, allowHiddenTab: false }).catch(() => {});
 });
 
 // Update toolbar badge and re-arm alarm whenever cachedSyncResult or settings change
-browser.storage.onChanged.addListener((changes, areaName) => {
+browser.storage?.onChanged?.addListener((changes, areaName) => {
   if (
     (areaName === 'local' && (changes.cachedSyncResult || changes.wstoken || changes.settings_local)) ||
     (areaName === 'sync' && changes.settings)
   ) {
     updateActionBadge().catch(() => {});
+  }
+  if (areaName === 'local' && (changes.wstoken || changes.moodleCredentials || changes.settings_local)) {
+    setupSessionKeepAliveAlarm().catch(() => {});
   }
   const changedSettings =
     (areaName === 'sync' ? changes.settings : undefined) ||
@@ -389,7 +1125,7 @@ async function updateActionBadge() {
   }
 }
 
-browser.alarms.onAlarm.addListener(async (alarm: any) => {
+browser.alarms?.onAlarm?.addListener(async (alarm: any) => {
   if (alarm.name === 'periodicSync') {
     console.log('Periodic sync alarm fired');
     try {
@@ -405,6 +1141,10 @@ browser.alarms.onAlarm.addListener(async (alarm: any) => {
     }
   } else if (alarm.name === STORE_UPDATE_ALARM) {
     checkForStoreUpdate(false).catch(() => {});
+  } else if (alarm.name === SESSION_KEEP_ALIVE_ALARM) {
+    keepSessionsAliveNow({ force: false, allowHiddenTab: false }).catch((e) => {
+      console.warn('[SessionKeepAlive] Keep-alive alarm failed:', e);
+    });
   }
 });
 
@@ -483,7 +1223,11 @@ async function invalidateSsoSession(): Promise<void> {
  * removes every user-specific storage key while leaving general UI
  * preferences (theme, language, sidebar) intact.
  */
-async function clearUserSession(): Promise<void> {
+export async function clearUserSession(): Promise<void> {
+  sessionEpoch++;
+  await browser.alarms?.clear?.(SESSION_KEEP_ALIVE_ALARM).catch(() => {});
+  await clearSessionKeepAliveState().catch(() => {});
+
   // 1. Invalidate the SSO/Moodle server-side session (no cookies permission needed)
   await invalidateSsoSession();
 
@@ -570,10 +1314,12 @@ async function fetchEnrolledCourses(token: string) {
         if ((err.message && err.message.toLowerCase().includes('invalidtoken')) || err.errorcode === 'invalidtoken') {
           console.log('Token invalid/expired during fetchEnrolledCourses. Attempting automatic background re-login...');
           const creds = await getMoodleCredentials();
-          if (creds && creds.username && creds.idNumber && creds.password) {
+          const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+          if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
             try {
               const newToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
               console.log('Automatic re-login successful! Retrying fetchEnrolledCourses...');
+              await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
               const newSesskey = await getStoredSesskey();
               const newClient = new MoodleClient(newToken, undefined, {
                 sesskey: newSesskey || undefined,
@@ -584,6 +1330,12 @@ async function fetchEnrolledCourses(token: string) {
               return await newClient.getEnrolledCourses(newInfo.userid);
             } catch (loginErr: any) {
               console.error('Automatic background re-login failed during fetch:', loginErr);
+              const category = classifySsoLoginErrorCategory(loginErr?.message);
+              const prevState = await getSessionKeepAliveState();
+              await setSessionKeepAliveState(recordAutoReauthFailure(prevState, category));
+              if (category === 'invalid_credentials' && prevState.credentialsInvalidatedAt === null) {
+                await notifyCredentialsInvalidated();
+              }
             }
           }
           console.warn('[serviceWorker] fetchEnrolledCourses: Moodle token is invalid. Aborting to trigger re-auth.');
@@ -602,7 +1354,7 @@ async function fetchEnrolledCourses(token: string) {
   return await activeFetchEnrolledCoursesPromise;
 }
 
-async function performSettingsSync() {
+export async function performSettingsSync() {
   const token = await getStoredToken();
   if (!token) {
     console.log('[SettingsSync] No token, skipping.');
@@ -623,9 +1375,9 @@ async function performSettingsSync() {
 
   const localShared: Record<string, any> = {};
 
-  // Package settings (strictly skip machine-local localFs keys)
+  // Package settings (strictly skip machine-local keys)
   for (const [key, value] of Object.entries(settings)) {
-    if (key.startsWith('localFs')) continue;
+    if (key.startsWith('localFs') || key === 'keepSessionsAlive') continue;
     if (value !== undefined) {
       const ts = timestamps[key] || 0;
       // Only send default values if they were explicitly set (ts > 0)
@@ -658,8 +1410,13 @@ async function performSettingsSync() {
 
   for (const [key, tracked] of Object.entries(merged)) {
     if (!tracked) continue;
-    // Preserve local Google Tasks and machine-local FS integration toggles/config
-    if (key === 'googleTasksEnabled' || key === 'googleClientId' || key.startsWith('localFs')) {
+    // Preserve local Google Tasks and machine-local integration toggles/config
+    if (
+      key === 'googleTasksEnabled' ||
+      key === 'googleClientId' ||
+      key.startsWith('localFs') ||
+      key === 'keepSessionsAlive'
+    ) {
       continue;
     }
     newTimestamps[key] = tracked.updatedAt;
@@ -926,10 +1683,12 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
       if ((err.message && err.message.toLowerCase().includes('invalidtoken')) || err.name === 'MoodleApiError') {
         console.log('Token invalid/expired. Attempting automatic background re-login...');
         const creds = await getMoodleCredentials();
-        if (creds && creds.username && creds.idNumber && creds.password) {
+        const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+        if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
           try {
             const newToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
             console.log('Automatic re-login successful! Retrying sync...');
+            await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
             const newSesskey = await getStoredSesskey();
             
             result = await runSync(
@@ -982,6 +1741,12 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
             retrySuccessful = true;
           } catch (loginErr: any) {
             console.error('Automatic background re-login failed:', loginErr);
+            const category = classifySsoLoginErrorCategory(loginErr?.message);
+            const prevState = await getSessionKeepAliveState();
+            await setSessionKeepAliveState(recordAutoReauthFailure(prevState, category));
+            if (category === 'invalid_credentials' && prevState.credentialsInvalidatedAt === null) {
+              await notifyCredentialsInvalidated();
+            }
           }
         }
         
@@ -1578,14 +2343,23 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
 // Hidden-Tab Panopto SSO Auto-Login
 // --------------------------------------------------------------------------
 
+export interface PanoptoStepResult {
+  status: string;
+  detail?: string;
+}
+
 /**
  * Self-contained DOM script injected into the hidden Panopto/SSO tab.
  * Mirrors the Playwright login flow from `legacy/clients/panopto_client.py`:
  * 1. Clicks `#PageContentPlaceholder_loginControl_externalLoginButton` on `tau.cloud.panopto.eu`
- * 2. Fills `#Ecom_User_ID`, `#Ecom_User_Pid`, and `#Ecom_Password` on `nidp.tau.ac.il` and submits
+ * 2. Detects NIDP invalid-credential errors immediately and submits credentials at most once
  * 3. Waits for redirect back to `/Panopto/Pages/**`
  */
-function injectedPanoptoLoginStep(username: string, idNumber: string, password: string): string {
+export function injectedPanoptoLoginStep(
+  username: string,
+  idNumber: string,
+  password: string
+): PanoptoStepResult {
   try {
     const win = window as any;
     const now = Date.now();
@@ -1606,9 +2380,9 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
             win.__noodleAuthedRedirectAt = now;
             window.location.href = 'https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx';
           }
-          return `PANOPTO_ALREADY_AUTHENTICATED_REDIRECTING (${href})`;
+          return { status: 'panopto_already_authenticated_redirecting', detail: href };
         }
-        return `PANOPTO_ALREADY_AUTHENTICATED (${href})`;
+        return { status: 'panopto_already_authenticated', detail: href };
       }
 
       const providerSelect = document.querySelector<HTMLSelectElement>(
@@ -1633,7 +2407,7 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
         if (!win.__noodleExtLoginClickedAt) {
           win.__noodleExtLoginClickedAt = now;
           extBtn.click();
-          return `CLICKED_EXTERNAL_LOGIN (${href})`;
+          return { status: 'clicked_external_login', detail: href };
         }
         // Fallback for Brave hidden tabs where Panopto.Login.checkStorageAccess() stalls onclick navigation
         if (now - win.__noodleExtLoginClickedAt > 2500 && href.includes('/Auth/Login.aspx')) {
@@ -1644,9 +2418,9 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
               : '') || `Moodle${new Date().getFullYear()}`;
           const sep = window.location.search.indexOf('?') === -1 ? '?' : '&';
           window.location.search += `${sep}instance=${encodeURIComponent(selectedInstance)}&AllowBounce=true`;
-          return `REDIRECTED_EXTERNAL_LOGIN_FALLBACK (${href})`;
+          return { status: 'redirected_external_login_fallback', detail: href };
         }
-        return `WAITING_AFTER_EXTERNAL_LOGIN_CLICK (${href})`;
+        return { status: 'waiting_after_external_login_click', detail: href };
       }
 
       // If landed on Home.aspx in guest/unauthenticated mode with a Sign-In button, click it
@@ -1655,11 +2429,11 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
         if (!win.__noodleSignInClickedAt || now - win.__noodleSignInClickedAt > 4000) {
           win.__noodleSignInClickedAt = now;
           signInBtn.click();
-          return `CLICKED_HOME_SIGN_IN (${href})`;
+          return { status: 'clicked_home_sign_in', detail: href };
         }
       }
 
-      return `ON_PANOPTO_PAGE (${href})`;
+      return { status: 'on_panopto_page', detail: href };
     }
 
     // 2. On Moodle login page (if Panopto SSO bounces via Moodle): click SAML login button
@@ -1670,71 +2444,97 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
       if (samlBtn && (!win.__noodleMoodleSamlClickedAt || now - win.__noodleMoodleSamlClickedAt > 4000)) {
         win.__noodleMoodleSamlClickedAt = now;
         samlBtn.click();
-        return `CLICKED_MOODLE_SAML_BTN (${href})`;
+        return { status: 'clicked_moodle_saml_btn', detail: href };
       }
-      return `ON_MOODLE_LOGIN (${href})`;
+      return { status: 'on_moodle_login', detail: href };
     }
 
-    // 3. On TAU NIDP portal (nidp.tau.ac.il): fill #Ecom_User_ID, #Ecom_User_Pid, #Ecom_Password and submit
+    // 3. On TAU NIDP portal (nidp.tau.ac.il): check for invalid credentials errors FIRST before submitting
+    if (host.includes('nidp.tau.ac.il')) {
+      const errNodes = Array.from(
+        document.querySelectorAll<HTMLElement>('.error, .alert-danger, [role="alert"]')
+      );
+      const visibleBannerText = errNodes
+        .filter((el) => {
+          const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+          return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+        })
+        .map((el) => (el.textContent || '').trim())
+        .filter(Boolean)
+        .join(' ');
+      const bodyText = document.body?.innerText || document.body?.textContent || '';
+      const combinedText = `${visibleBannerText}\n${bodyText}`;
+      if (
+        visibleBannerText.length > 0 ||
+        /WRONG_USERNAME_OR_PASSWORD/i.test(combinedText) ||
+        /Invalid username or password/i.test(combinedText) ||
+        combinedText.includes('שגוי') ||
+        combinedText.includes('לא תקינים')
+      ) {
+        return { status: 'invalid_credentials', detail: visibleBannerText || href };
+      }
+    }
+
     const userEl = document.querySelector<HTMLInputElement>('#Ecom_User_ID, input[name="Ecom_User_ID"]');
     const pidEl = document.querySelector<HTMLInputElement>('#Ecom_User_Pid, input[name="Ecom_User_Pid"]');
     const passEl = document.querySelector<HTMLInputElement>('#Ecom_Password, input[name="Ecom_Password"]');
 
     if (userEl && pidEl && passEl) {
       if (!username || !idNumber || !password) {
-        return 'NIDP_FORM_VISIBLE_NO_CREDS';
+        return { status: 'nidp_form_visible_no_creds', detail: href };
       }
-      if (!win.__noodleNidpSubmittedAt || now - win.__noodleNidpSubmittedAt > 6000) {
-        win.__noodleNidpSubmittedAt = now;
+      // Submit credentials AT MOST ONCE per hidden tab to avoid NIDP lockout
+      if (win.__noodleNidpSubmittedOnce) {
+        return { status: 'waiting_after_nidp_submit', detail: href };
+      }
+      win.__noodleNidpSubmittedOnce = true;
 
-        const setField = (el: HTMLInputElement, val: string) => {
-          el.focus();
-          const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-          if (descriptor && descriptor.set) {
-            descriptor.set.call(el, val);
-          } else {
-            el.value = val;
-          }
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        };
-
-        setField(userEl, username);
-        setField(pidEl, idNumber);
-        setField(passEl, password);
-
-        const form = passEl.closest('form') || document.querySelector('form');
-        const submitBtn =
-          document.querySelector<HTMLElement>(
-            '#loginButton2, button[type="submit"], input[type="submit"], input[type="image"], [onclick*="submit" i], [onclick*="login" i]'
-          ) || (form ? form.querySelector<HTMLElement>('button, input[type="button"]') : null);
-
-        if (submitBtn) {
-          submitBtn.click();
+      const setField = (el: HTMLInputElement, val: string) => {
+        el.focus();
+        const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (descriptor && descriptor.set) {
+          descriptor.set.call(el, val);
         } else {
-          const enterOpts = {
-            key: 'Enter',
-            code: 'Enter',
-            keyCode: 13,
-            which: 13,
-            bubbles: true,
-            cancelable: true,
-          };
-          passEl.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
-          passEl.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
-          passEl.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
-          if (form) {
-            if (typeof (form as any).requestSubmit === 'function') {
-              (form as any).requestSubmit();
-            } else {
-              form.submit();
-            }
+          el.value = val;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+
+      setField(userEl, username);
+      setField(pidEl, idNumber);
+      setField(passEl, password);
+
+      const form = passEl.closest('form') || document.querySelector('form');
+      const submitBtn =
+        document.querySelector<HTMLElement>(
+          '#loginButton2, button[type="submit"], input[type="submit"], input[type="image"], [onclick*="submit" i], [onclick*="login" i]'
+        ) || (form ? form.querySelector<HTMLElement>('button, input[type="button"]') : null);
+
+      if (submitBtn) {
+        submitBtn.click();
+      } else {
+        const enterOpts = {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        };
+        passEl.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
+        passEl.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
+        passEl.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+        if (form) {
+          if (typeof (form as any).requestSubmit === 'function') {
+            (form as any).requestSubmit();
+          } else {
+            form.submit();
           }
         }
-
-        return `SUBMITTED_NIDP_CREDENTIALS (${href})`;
       }
-      return `WAITING_AFTER_NIDP_SUBMIT (${href})`;
+
+      return { status: 'submitted_nidp_credentials', detail: href };
     }
 
     // 4. SAML auto-post relay form fallback if background tab throttling delayed onload submit
@@ -1744,13 +2544,13 @@ function injectedPanoptoLoginStep(username: string, idNumber: string, password: 
       if (form && (!win.__noodleSamlFormSubmittedAt || now - win.__noodleSamlFormSubmittedAt > 3000)) {
         win.__noodleSamlFormSubmittedAt = now;
         form.submit();
-        return `SUBMITTED_SAML_RELAY_FORM (${href})`;
+        return { status: 'submitted_saml_relay_form', detail: href };
       }
     }
 
-    return `IDLE (${href})`;
+    return { status: 'idle', detail: href };
   } catch (err: any) {
-    return `ERR: ${err?.message || String(err)}`;
+    return { status: 'error', detail: err?.message || String(err) };
   }
 }
 
@@ -1938,7 +2738,7 @@ async function isPanoptoServerSessionAuthenticated(): Promise<boolean> {
 
 let activePanoptoHiddenTabPromise: Promise<boolean> | null = null;
 
-async function ensurePanoptoAuthViaHiddenTab(
+export async function ensurePanoptoAuthViaHiddenTab(
   creds?: { username: string; idNumber: string; password: string },
   forceRefresh = false
 ): Promise<boolean> {
@@ -1955,6 +2755,12 @@ async function ensurePanoptoAuthViaHiddenTab(
     console.log(
       '[Panopto][HiddenTab] Verified existing .ASPXAUTH session is active on Data.svc (course folder is simply empty); skipping hidden-tab login.'
     );
+    return false;
+  }
+
+  const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+  if (!gate.allowed) {
+    console.warn(`[Panopto][HiddenTab] Auto-reauth blocked (${gate.reason}); skipping hidden-tab login.`);
     return false;
   }
 
@@ -1998,7 +2804,21 @@ async function ensurePanoptoAuthViaHiddenTab(
       const scriptingApi: any =
         (typeof chrome !== 'undefined' && (chrome as any).scripting) || (browser as any).scripting;
 
-      const executeStepInTab = async (targetTabId: number): Promise<string[]> => {
+      const normalizeStepResults = (rawRes: any): PanoptoStepResult[] => {
+        if (!Array.isArray(rawRes)) return [];
+        return rawRes
+          .map((r: any): PanoptoStepResult | null => {
+            const val = r?.result;
+            if (!val) return null;
+            if (typeof val === 'object' && typeof val.status === 'string') {
+              return { status: val.status, detail: typeof val.detail === 'string' ? val.detail : undefined };
+            }
+            return { status: String(val) };
+          })
+          .filter((x): x is PanoptoStepResult => x !== null);
+      };
+
+      const executeStepInTab = async (targetTabId: number): Promise<PanoptoStepResult[]> => {
         const argList = [
           resolvedCreds?.username || '',
           resolvedCreds?.idNumber || '',
@@ -2012,15 +2832,15 @@ async function ensurePanoptoAuthViaHiddenTab(
               func: injectedPanoptoLoginStep,
               args: argList,
             });
-            return Array.isArray(res) ? res.map((r: any) => String(r?.result || '')) : [];
-          } catch (e1) {
+            return normalizeStepResults(res);
+          } catch {
             try {
               const res = await scriptingApi.executeScript({
                 target: { tabId: targetTabId, allFrames: true },
                 func: injectedPanoptoLoginStep,
                 args: argList,
               });
-              return Array.isArray(res) ? res.map((r: any) => String(r?.result || '')) : [];
+              return normalizeStepResults(res);
             } catch (e2) {
               console.warn('[Panopto][HiddenTab] executeScript failed in tab:', e2);
               return [];
@@ -2076,12 +2896,26 @@ async function ensurePanoptoAuthViaHiddenTab(
         if (currentUrl.startsWith('http')) {
           try {
             const stepStates = await executeStepInTab(tabId);
-            const summary = stepStates.filter(Boolean).join(' | ');
+            const summary = stepStates
+              .map((s) => (s.detail ? `${s.status} (${s.detail})` : s.status))
+              .join(' | ');
             if (summary && summary !== lastLoggedStatus) {
               lastLoggedStatus = summary;
               console.log(`[Panopto][HiddenTab] Step: ${summary}`);
             }
-            if (stepStates.some((s) => s.startsWith('PANOPTO_ALREADY_AUTHENTICATED ('))) {
+
+            if (stepStates.some((s) => s.status === 'invalid_credentials')) {
+              console.warn('[Panopto][HiddenTab] NIDP returned invalid credentials; tripping circuit breaker and closing hidden tab.');
+              const prevState = await getSessionKeepAliveState();
+              const wasInvalidated = prevState.credentialsInvalidatedAt !== null;
+              await setSessionKeepAliveState(recordAutoReauthFailure(prevState, 'invalid_credentials'));
+              if (!wasInvalidated) {
+                await notifyCredentialsInvalidated();
+              }
+              return false;
+            }
+
+            if (stepStates.some((s) => s.status === 'panopto_already_authenticated')) {
               const serverOk = await isPanoptoServerSessionAuthenticated();
               console.log(
                 `[Panopto][HiddenTab] Tab confirmed authenticated Panopto session (serverOk=${serverOk}, hasAuthCookie=${hasAuthCookie}). Closing hidden tab.`

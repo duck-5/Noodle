@@ -13,7 +13,7 @@
       "icon": "./assets/images/icon.png",
       "bundleIdentifier": "com.noodle.tau",
       "infoPlist": {
-        "UIBackgroundModes": ["fetch"]
+        "UIBackgroundModes": ["fetch", "processing"]
       }
     },
     "android": {
@@ -32,10 +32,17 @@
     },
     "plugins": [
       "expo-router",
-      "expo-notifications",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/notification-icon.png",
+          "color": "#C47D4E",
+          "defaultChannel": "sync-updates"
+        }
+      ],
       "expo-sqlite",
       "expo-secure-store",
-      "expo-background-fetch",
+      "expo-background-task",
       [
         "expo-splash-screen",
         {

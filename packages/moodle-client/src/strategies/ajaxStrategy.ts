@@ -224,7 +224,7 @@ export class AjaxMoodleStrategy implements IMoodleStrategy {
     throw new UnsupportedStrategyError('AJAX', 'submitForGrading', 'Not supported via AJAX service');
   }
 
-  public async getAutoLoginKey(): Promise<{ key: string; autologinurl: string }> {
+  public async getAutoLoginKey(_privateToken?: string): Promise<{ key: string; autologinurl: string }> {
     throw new UnsupportedStrategyError('AJAX', 'getAutoLoginKey', 'Not supported via AJAX service');
   }
 

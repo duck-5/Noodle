@@ -66,7 +66,16 @@ import {
   setGoogleAccessToken,
 } from '@/services/googleTasks';
 import { openMoodleUrl } from '@/services/moodleLink';
-import { requestNotificationPermissions } from '@/services/notifications';
+import {
+  BackgroundSyncDiagnostics,
+  getBackgroundSyncDiagnostics,
+} from '@/services/backgroundSync';
+import {
+  getNotificationPermissionStatus,
+  NotificationPermissionState,
+  requestNotificationPermissions,
+  sendTestNotification,
+} from '@/services/notifications';
 import {
   exportConfigBackupJson,
   importConfigBackupJson,
@@ -78,6 +87,11 @@ import {
   MobileUpdateCheckResult,
   openUpdateDownloadUrl,
 } from '@/services/updateChecker';
+import {
+  getMobileSessionKeepAliveState,
+  keepMobileSessionsAlive,
+} from '@/services/sessionKeepAlive';
+import type { SessionKeepAliveState } from '@tautracker/moodle-client';
 
 const SYNC_INTERVAL_OPTIONS = [15, 30, 60, 120] as const;
 
@@ -293,7 +307,51 @@ export default function SettingsScreen() {
   const [updateCheckBusy, setUpdateCheckBusy] = useState<boolean>(false);
   const [updateCheckInfo, setUpdateCheckInfo] = useState<MobileUpdateCheckResult | null>(null);
   const [updateStatusNotice, setUpdateStatusNotice] = useState<string | null>(null);
+  const [keepAliveState, setKeepAliveState] = useState<SessionKeepAliveState>(() =>
+    getMobileSessionKeepAliveState()
+  );
+  const [keepAliveBusy, setKeepAliveBusy] = useState<boolean>(false);
+  const [keepAliveNotice, setKeepAliveNotice] = useState<{ text: string; isError: boolean } | null>(
+    null
+  );
+  const [bgSyncInfo, setBgSyncInfo] = useState<BackgroundSyncDiagnostics | null>(null);
+  const [notifPermStatus, setNotifPermStatus] =
+    useState<NotificationPermissionState>('undetermined');
+  const [testNotifSent, setTestNotifSent] = useState<boolean>(false);
+  const testNotifTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const installedVersion = useMemo(() => getInstalledAppVersion(), []);
+
+  const refreshSystemDiagnostics = useCallback(() => {
+    let active = true;
+    void getBackgroundSyncDiagnostics()
+      .then((info) => {
+        if (active) setBgSyncInfo(info);
+      })
+      .catch(() => {});
+    void getNotificationPermissionStatus()
+      .then((status) => {
+        if (active) setNotifPermStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const cancel = refreshSystemDiagnostics();
+    return () => {
+      cancel();
+    };
+  }, [refreshSystemDiagnostics, settings.syncIntervalMinutes, settings.notificationsEnabled]);
+
+  useEffect(() => {
+    return () => {
+      if (testNotifTimerRef.current) {
+        clearTimeout(testNotifTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -366,16 +424,66 @@ export default function SettingsScreen() {
     [settings.dueDateGreenDays, updateSetting]
   );
 
+  const handleRefreshSessionsNow = useCallback(async () => {
+    setKeepAliveBusy(true);
+    setKeepAliveNotice(null);
+    try {
+      const res = await keepMobileSessionsAlive({ force: true });
+      setKeepAliveState(getMobileSessionKeepAliveState());
+      if (res.credentialsInvalidated) {
+        setKeepAliveNotice({
+          text: t('keep_sessions_status_paused'),
+          isError: true,
+        });
+      } else if (res.moodleAlive && (!settings.panoptoEnabled || res.panoptoAlive)) {
+        setKeepAliveNotice({
+          text: t('keep_sessions_refreshed_ok'),
+          isError: false,
+        });
+      } else {
+        setKeepAliveNotice({
+          text: t('keep_sessions_refreshed_partial'),
+          isError: true,
+        });
+      }
+    } catch {
+      setKeepAliveNotice({
+        text: t('keep_sessions_refreshed_partial'),
+        isError: true,
+      });
+    } finally {
+      setKeepAliveBusy(false);
+    }
+  }, [settings.panoptoEnabled, t]);
+
+  const formatVerifiedTimestamp = useCallback(
+    (ts: number | null): string => {
+      if (!ts || !Number.isFinite(ts)) {
+        return t('keep_sessions_not_verified_yet');
+      }
+      try {
+        return new Date(ts).toLocaleTimeString(language === 'he' ? 'he-IL' : 'en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+      } catch {
+        return new Date(ts).toISOString();
+      }
+    },
+    [language, t]
+  );
+
   const handleToggleNotifications = useCallback(
     async (nextVal: boolean) => {
       if (nextVal) {
         const granted = await requestNotificationPermissions();
+        setNotifPermStatus(granted ? 'granted' : 'denied');
         if (!granted && Platform.OS !== 'web') {
           Alert.alert(
             isRtl ? 'נדרשת הרשאה' : 'Permission Required',
             isRtl
-              ? 'יש לאשר הרשאת התראות בהגדרות המכשיר כדי לקבל תזכורות הגשה.'
-              : 'Please allow notification permissions in device settings to receive deadline reminders.'
+              ? 'יש לאשר הרשאת התראות בהגדרות המכשיר כדי לקבל התראות.'
+              : 'Please allow notification permissions in device settings to receive Noodle notifications.'
           );
           return;
         }
@@ -384,6 +492,32 @@ export default function SettingsScreen() {
     },
     [isRtl, updateSetting]
   );
+
+  const handleSendTestNotification = useCallback(async () => {
+    const ok = await sendTestNotification();
+    refreshSystemDiagnostics();
+    if (!ok) {
+      if (Platform.OS !== 'web') {
+        Alert.alert(
+          isRtl ? 'נדרשת הרשאה' : 'Permission Required',
+          t('notif_permission_blocked'),
+          [
+            { text: t('cancel'), style: 'cancel' },
+            { text: t('open_device_settings_btn'), onPress: () => void Linking.openSettings() },
+          ]
+        );
+      }
+      return;
+    }
+    setTestNotifSent(true);
+    if (testNotifTimerRef.current) {
+      clearTimeout(testNotifTimerRef.current);
+    }
+    testNotifTimerRef.current = setTimeout(() => {
+      testNotifTimerRef.current = null;
+      setTestNotifSent(false);
+    }, 3000);
+  }, [isRtl, refreshSystemDiagnostics, t]);
 
   const activePanoptoPreset = useMemo(
     () => resolvePanoptoStartPreset(settings.panoptoSyncFromDate),
@@ -1114,6 +1248,48 @@ export default function SettingsScreen() {
             })}
           </View>
 
+          {/* Background sync schedule status */}
+          {Platform.OS !== 'web' && bgSyncInfo && (
+            <View
+              testID="background-sync-status-box"
+              style={[
+                styles.subBox,
+                { backgroundColor: theme.background, borderColor: theme.border, paddingVertical: 8 },
+              ]}
+            >
+              <View style={[styles.cardHeaderBetween, { flexDirection: rowDir }]}>
+                <Text
+                  style={[
+                    styles.switchHint,
+                    {
+                      color:
+                        bgSyncInfo.engine === 'restricted'
+                          ? theme.warning
+                          : bgSyncInfo.isRegistered
+                            ? theme.secondary
+                            : theme.textSecondary,
+                      fontWeight: '600',
+                      textAlign,
+                    },
+                  ]}
+                >
+                  {bgSyncInfo.engine === 'restricted'
+                    ? t('bg_sync_status_restricted')
+                    : bgSyncInfo.isRegistered
+                      ? `${t('bg_sync_status_active')} (${bgSyncInfo.intervalMinutes}m)`
+                      : t('bg_sync_status_inactive')}
+                </Text>
+                <Text style={[styles.switchHint, { color: theme.textSecondary }]}>
+                  {bgSyncInfo.lastSuccessAt
+                    ? `${t('bg_sync_last_run')}: ${formatVerifiedTimestamp(
+                        new Date(bgSyncInfo.lastSuccessAt).getTime()
+                      )}`
+                    : t('bg_sync_never_run')}
+                </Text>
+              </View>
+            </View>
+          )}
+
           {/* Notifications Switch */}
           <View style={[styles.switchRow, { flexDirection: rowDir }]}>
             <View style={{ flex: 1 }}>
@@ -1121,18 +1297,150 @@ export default function SettingsScreen() {
                 {t('notifications_label')}
               </Text>
               <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
-                {isRtl
-                  ? 'תזכורות 24 שעות ושעה לפני מועדי הגשה'
-                  : 'Reminders 24h and 1h before assignment deadlines'}
+                {t('notifications_desc')}
               </Text>
             </View>
             <Switch
+              testID="notifications-master-switch"
               value={settings.notificationsEnabled}
               onValueChange={(v) => handleToggleNotifications(v).catch(() => {})}
               trackColor={{ false: theme.border, true: theme.primary }}
               thumbColor="#ffffff"
             />
           </View>
+
+          {settings.notificationsEnabled && (
+            <View
+              testID="notification-preferences-box"
+              style={[
+                styles.subBox,
+                { backgroundColor: theme.background, borderColor: theme.border },
+              ]}
+            >
+              <View style={[styles.switchRow, { flexDirection: rowDir }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.switchLabel, { color: theme.text, textAlign, fontSize: 13 }]}>
+                    {t('notify_new_assignments_label')}
+                  </Text>
+                  <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
+                    {t('notify_new_assignments_desc')}
+                  </Text>
+                </View>
+                <Switch
+                  testID="notify-new-assignments-switch"
+                  value={settings.notifyNewAssignments}
+                  onValueChange={(v) => updateSetting('notifyNewAssignments', v).catch(() => {})}
+                  trackColor={{ false: theme.border, true: theme.primary }}
+                  thumbColor="#ffffff"
+                />
+              </View>
+
+              <Text style={[styles.subLabel, { color: theme.textSecondary, textAlign }]}>
+                {t('notify_deadlines_label')}
+              </Text>
+              <View style={[styles.pillGroup, { flexDirection: rowDir }]}>
+                {(
+                  [
+                    { id: 'all', label: t('notify_deadlines_all') },
+                    { id: 'urgent_only', label: t('notify_deadlines_urgent') },
+                    { id: 'off', label: t('notify_deadlines_off') },
+                  ] as const
+                ).map((opt) => {
+                  const active = settings.deadlineNotificationMode === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      testID={`deadline-notif-mode-${opt.id}`}
+                      onPress={() => updateSetting('deadlineNotificationMode', opt.id).catch(() => {})}
+                      style={[
+                        styles.choicePill,
+                        {
+                          backgroundColor: active ? theme.primary : theme.backgroundElement,
+                          borderColor: active ? theme.primary : theme.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.choicePillText,
+                          { color: active ? theme.onPrimary : theme.text },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
+                {settings.deadlineNotificationMode === 'urgent_only'
+                  ? t('notify_deadlines_hint_urgent', { yellow: settings.dueDateYellowDays })
+                  : settings.deadlineNotificationMode === 'off'
+                    ? t('notify_deadlines_hint_off')
+                    : t('notify_deadlines_hint_all', {
+                        green: settings.dueDateGreenDays,
+                        yellow: settings.dueDateYellowDays,
+                      })}
+              </Text>
+            </View>
+          )}
+
+          {Platform.OS !== 'web' && (
+            <View style={[styles.btnRow, { flexDirection: rowDir, alignItems: 'center' }]}>
+              <Pressable
+                testID="send-test-notification-btn"
+                onPress={() => void handleSendTestNotification()}
+                style={({ pressed }) => [
+                  styles.secondaryActionBtn,
+                  {
+                    backgroundColor: theme.background,
+                    borderColor: testNotifSent ? theme.secondary : theme.border,
+                    flexDirection: rowDir,
+                    opacity: pressed ? 0.75 : 1,
+                    paddingVertical: 7,
+                    paddingHorizontal: 12,
+                  },
+                ]}
+              >
+                {testNotifSent ? (
+                  <CheckIcon size={14} color={theme.secondary} />
+                ) : (
+                  <SparklesIcon size={14} color={theme.primary} />
+                )}
+                <Text
+                  style={[
+                    styles.secondaryActionText,
+                    { color: testNotifSent ? theme.secondary : theme.text, fontSize: 12 },
+                  ]}
+                >
+                  {testNotifSent ? t('test_notification_sent') : t('test_notification_btn')}
+                </Text>
+              </Pressable>
+
+              {notifPermStatus === 'denied' && (
+                <Pressable
+                  testID="open-notification-settings-btn"
+                  onPress={() => void Linking.openSettings()}
+                  style={({ pressed }) => [
+                    styles.secondaryActionBtn,
+                    {
+                      backgroundColor: `${theme.warning}1a`,
+                      borderColor: `${theme.warning}66`,
+                      flexDirection: rowDir,
+                      opacity: pressed ? 0.75 : 1,
+                      paddingVertical: 7,
+                      paddingHorizontal: 12,
+                    },
+                  ]}
+                >
+                  <ShieldIcon size={14} color={theme.warning} />
+                  <Text style={[styles.secondaryActionText, { color: theme.warning, fontSize: 12 }]}>
+                    {t('open_device_settings_btn')}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          )}
 
           {/* Show empty sections Switch */}
           <View style={[styles.switchRow, { flexDirection: rowDir }]}>
@@ -1152,6 +1460,153 @@ export default function SettingsScreen() {
               trackColor={{ false: theme.border, true: theme.primary }}
               thumbColor="#ffffff"
             />
+          </View>
+
+          {/* Always Stay Logged In (Moodle & Panopto) */}
+          <View style={[styles.divider, { backgroundColor: theme.border }]} />
+          <View testID="keep-sessions-alive-section" style={{ gap: 10 }}>
+            <View style={[styles.cardHeaderBetween, { flexDirection: rowDir }]}>
+              <View style={[styles.cardTitleRow, { flexDirection: rowDir, flex: 1 }]}>
+                <ShieldIcon size={16} color={theme.primary} />
+                <Text style={[styles.switchLabel, { color: theme.text, textAlign, flex: 1 }]}>
+                  {t('keep_sessions_alive_title')}
+                </Text>
+              </View>
+              <View
+                testID="keep-sessions-status-badge"
+                style={[
+                  styles.statusBadge,
+                  {
+                    backgroundColor: !settings.keepSessionsAlive
+                      ? theme.background
+                      : keepAliveState.credentialsInvalidatedAt
+                        ? `${theme.warning}1f`
+                        : `${theme.secondary}1f`,
+                    borderColor: !settings.keepSessionsAlive
+                      ? theme.border
+                      : keepAliveState.credentialsInvalidatedAt
+                        ? `${theme.warning}55`
+                        : `${theme.secondary}55`,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    {
+                      color: !settings.keepSessionsAlive
+                        ? theme.textSecondary
+                        : keepAliveState.credentialsInvalidatedAt
+                          ? effectiveThemeName === 'light'
+                            ? '#b45309'
+                            : theme.warning
+                          : effectiveThemeName === 'light'
+                            ? '#047857'
+                            : theme.secondary,
+                    },
+                  ]}
+                >
+                  {!settings.keepSessionsAlive
+                    ? t('keep_sessions_status_disabled')
+                    : keepAliveState.credentialsInvalidatedAt
+                      ? t('keep_sessions_status_paused')
+                      : t('keep_sessions_status_active')}
+                </Text>
+              </View>
+            </View>
+
+            <View style={[styles.switchRow, { flexDirection: rowDir }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
+                  {t('keep_sessions_alive_desc')}
+                </Text>
+              </View>
+              <Switch
+                testID="keep-sessions-alive-switch"
+                value={settings.keepSessionsAlive}
+                onValueChange={(v) => updateSetting('keepSessionsAlive', v).catch(() => {})}
+                trackColor={{ false: theme.border, true: theme.primary }}
+                thumbColor="#ffffff"
+              />
+            </View>
+
+            <View
+              style={[
+                styles.subBox,
+                { backgroundColor: theme.background, borderColor: theme.border },
+              ]}
+            >
+              <View style={[styles.cardHeaderBetween, { flexDirection: rowDir }]}>
+                <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
+                  {t('keep_sessions_moodle_verified')}
+                </Text>
+                <Text style={[styles.switchHint, { color: theme.text, fontWeight: '600' }]}>
+                  {formatVerifiedTimestamp(keepAliveState.moodleLastVerifiedAt)}
+                </Text>
+              </View>
+              {settings.panoptoEnabled ? (
+                <View style={[styles.cardHeaderBetween, { flexDirection: rowDir }]}>
+                  <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign }]}>
+                    {t('keep_sessions_panopto_verified')}
+                  </Text>
+                  <Text style={[styles.switchHint, { color: theme.text, fontWeight: '600' }]}>
+                    {formatVerifiedTimestamp(keepAliveState.panoptoLastVerifiedAt)}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <Pressable
+              testID="refresh-sessions-now-btn"
+              disabled={keepAliveBusy}
+              onPress={() => handleRefreshSessionsNow().catch(() => {})}
+              style={({ pressed }) => [
+                styles.secondaryActionBtn,
+                {
+                  backgroundColor: theme.background,
+                  borderColor: theme.border,
+                  flexDirection: rowDir,
+                  opacity: pressed || keepAliveBusy ? 0.75 : 1,
+                },
+              ]}
+            >
+              {keepAliveBusy ? (
+                <ActivityIndicator size="small" color={theme.primary} />
+              ) : (
+                <RefreshIcon size={15} color={theme.primary} />
+              )}
+              <Text style={[styles.secondaryActionText, { color: theme.text }]}>
+                {keepAliveBusy ? t('keep_sessions_refreshing') : t('keep_sessions_refresh_btn')}
+              </Text>
+            </Pressable>
+
+            {keepAliveNotice ? (
+              <Text
+                testID="keep-sessions-notice"
+                style={[
+                  styles.statusNote,
+                  {
+                    color: keepAliveNotice.isError
+                      ? effectiveThemeName === 'light'
+                        ? '#b45309'
+                        : theme.warning
+                      : effectiveThemeName === 'light'
+                        ? '#047857'
+                        : theme.secondary,
+                    textAlign,
+                  },
+                ]}
+              >
+                {keepAliveNotice.text}
+              </Text>
+            ) : null}
+
+            <View style={[styles.bulletRow, { flexDirection: rowDir }]}>
+              <InfoIcon size={13} color={theme.textSecondary} />
+              <Text style={[styles.switchHint, { color: theme.textSecondary, textAlign, flex: 1 }]}>
+                {t('keep_sessions_privacy_note')}
+              </Text>
+            </View>
           </View>
         </View>
 

@@ -1,21 +1,59 @@
-import { Linking } from 'react-native';
-import { MoodleClient } from '@tautracker/moodle-client';
-import { getStoredSesskey, getStoredToken } from './auth';
+import { Linking, Platform } from 'react-native';
+import { MoodleClient, classifyAuthTarget } from '@tautracker/moodle-client';
+import { getStoredPrivateToken, getStoredSesskey, getStoredToken } from './auth';
+import { getPreference } from './database';
 
 const DEFAULT_MOODLE_BASE_URL = 'https://moodle.tau.ac.il';
-const ALLOWED_SCHEMES = new Set(['https:', 'http:', 'zoomus:', 'mailto:']);
-const AUTOLOGIN_CACHE_TTL_MS = 5 * 60 * 1000;
+const ALLOWED_SCHEMES = new Set(['https:', 'http:', 'zoomus:', 'mailto:', 'tel:']);
 const AUTOLOGIN_TIMEOUT_MS = 2500;
 
-interface CachedAutoLogin {
-  token: string;
-  userid: number;
-  key: string;
-  autologinurl: string;
-  expiresAt: number;
+export interface InAppBrowserRequest {
+  url: string;
+  title?: string;
+  targetKind: 'moodle' | 'panopto';
+  courseId?: number;
 }
 
-let cachedAutoLogin: CachedAutoLogin | null = null;
+export type InAppBrowserHandler = (request: InAppBrowserRequest) => void | Promise<void>;
+
+export interface OpenMoodleUrlOptions {
+  forceExternal?: boolean;
+  title?: string;
+  courseId?: number;
+}
+
+let registeredHandler: InAppBrowserHandler | null = null;
+let registeredEnabledCheck: (() => boolean) | null = null;
+
+export function registerInAppBrowserHandler(
+  handler: InAppBrowserHandler,
+  isEnabled?: () => boolean
+): void {
+  registeredHandler = handler;
+  registeredEnabledCheck = isEnabled ?? null;
+}
+
+export function unregisterInAppBrowserHandler(handler?: InAppBrowserHandler): void {
+  if (!handler || registeredHandler === handler) {
+    registeredHandler = null;
+    registeredEnabledCheck = null;
+  }
+}
+
+function isInAppKeepAliveEnabled(): boolean {
+  try {
+    if (registeredEnabledCheck && !registeredEnabledCheck()) {
+      return false;
+    }
+  } catch {
+    // Ignore check error and fall back to preference read
+  }
+  try {
+    return getPreference('keep_sessions_alive') !== 'false';
+  } catch {
+    return true;
+  }
+}
 
 export function normalizeMoodleUrl(url: string, baseUrl: string = DEFAULT_MOODLE_BASE_URL): string {
   const trimmed = (url || '').trim();
@@ -49,33 +87,30 @@ function parseAllowedScheme(url: string): URL | null {
   }
 }
 
-function isMoodleHostUrl(parsed: URL): boolean {
-  const host = parsed.hostname.toLowerCase();
-  return host === 'moodle.tau.ac.il' || host.endsWith('.moodle.tau.ac.il');
-}
-
 function isDirectZoomUrl(parsed: URL): boolean {
   const host = parsed.hostname.toLowerCase();
   return parsed.protocol.toLowerCase() === 'zoomus:' || host === 'zoom.us' || host.endsWith('.zoom.us');
 }
 
-async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
-  const token = await getStoredToken();
-  if (!token) return targetUrl;
-
-  const now = Date.now();
-  if (
-    cachedAutoLogin &&
-    cachedAutoLogin.token === token &&
-    cachedAutoLogin.expiresAt > now
-  ) {
-    return `${cachedAutoLogin.autologinurl}?userid=${cachedAutoLogin.userid}&key=${encodeURIComponent(
-      cachedAutoLogin.key
-    )}&urltogo=${encodeURIComponent(targetUrl)}`;
+/**
+ * Generates a fresh single-use Moodle `autologin.php` URL using `wstoken` + `privatetoken`.
+ * Never caches the returned key because Moodle invalidates each key after 1 use.
+ */
+export async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
+  if (Platform.OS === 'web') {
+    return targetUrl;
   }
 
+  const token = typeof getStoredToken === 'function' ? await getStoredToken().catch(() => null) : null;
+  if (!token) return targetUrl;
+
   const fetchAutoLogin = async (): Promise<string> => {
-    const sesskey = await getStoredSesskey();
+    const [sesskey, privateToken] = await Promise.all([
+      typeof getStoredSesskey === 'function' ? getStoredSesskey().catch(() => null) : Promise.resolve(null),
+      typeof getStoredPrivateToken === 'function'
+        ? getStoredPrivateToken().catch(() => null)
+        : Promise.resolve(null),
+    ]);
     const client = new MoodleClient(token, undefined, {
       sesskey: sesskey || undefined,
       devMode: false,
@@ -83,16 +118,9 @@ async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
     });
     const [siteInfo, autoLogin] = await Promise.all([
       client.getSiteInfo(),
-      client.getAutoLoginKey(),
+      client.getAutoLoginKey(privateToken || undefined),
     ]);
     if (siteInfo?.userid && autoLogin?.key && autoLogin?.autologinurl) {
-      cachedAutoLogin = {
-        token,
-        userid: siteInfo.userid,
-        key: autoLogin.key,
-        autologinurl: autoLogin.autologinurl,
-        expiresAt: Date.now() + AUTOLOGIN_CACHE_TTL_MS,
-      };
       return `${autoLogin.autologinurl}?userid=${siteInfo.userid}&key=${encodeURIComponent(
         autoLogin.key
       )}&urltogo=${encodeURIComponent(targetUrl)}`;
@@ -115,7 +143,10 @@ async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
   }
 }
 
-export async function openMoodleUrl(url: string, baseUrl?: string): Promise<boolean> {
+export async function openUrlExternallyWithAuth(
+  url: string,
+  baseUrl?: string
+): Promise<boolean> {
   const targetUrl = normalizeMoodleUrl(url, baseUrl);
   if (!targetUrl) return false;
 
@@ -125,8 +156,9 @@ export async function openMoodleUrl(url: string, baseUrl?: string): Promise<bool
     return false;
   }
 
+  const kind = classifyAuthTarget(targetUrl);
   let urlToOpen = targetUrl;
-  if (isMoodleHostUrl(parsed) && !isDirectZoomUrl(parsed)) {
+  if (kind === 'moodle' && !isDirectZoomUrl(parsed)) {
     try {
       urlToOpen = await resolveAutoLoginUrl(targetUrl);
     } catch {
@@ -150,6 +182,46 @@ export async function openMoodleUrl(url: string, baseUrl?: string): Promise<bool
     console.error('Failed to open URL', err);
     return false;
   }
+}
+
+export async function openMoodleUrl(
+  url: string,
+  baseUrl?: string,
+  options?: OpenMoodleUrlOptions
+): Promise<boolean> {
+  const targetUrl = normalizeMoodleUrl(url, baseUrl);
+  if (!targetUrl) return false;
+
+  const parsed = parseAllowedScheme(targetUrl);
+  if (!parsed) {
+    console.warn('[moodleLink] Blocked URL with disallowed scheme:', targetUrl);
+    return false;
+  }
+
+  const kind = classifyAuthTarget(targetUrl);
+  const canRouteInApp =
+    (kind === 'moodle' || kind === 'panopto') &&
+    !isDirectZoomUrl(parsed) &&
+    Platform.OS !== 'web' &&
+    options?.forceExternal !== true &&
+    registeredHandler !== null &&
+    isInAppKeepAliveEnabled();
+
+  if (canRouteInApp && registeredHandler) {
+    try {
+      await registeredHandler({
+        url: targetUrl,
+        title: options?.title,
+        targetKind: kind,
+        courseId: options?.courseId,
+      });
+      return true;
+    } catch (err) {
+      console.warn('[moodleLink] In-app WebView handler failed, falling back externally:', err);
+    }
+  }
+
+  return await openUrlExternallyWithAuth(targetUrl, baseUrl);
 }
 
 export const openMoodleLink = openMoodleUrl;
