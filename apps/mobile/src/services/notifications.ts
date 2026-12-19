@@ -154,80 +154,86 @@ export async function getNotificationPermissionStatus(): Promise<NotificationPer
   }
 }
 
+let scheduleNotificationsChain: Promise<void> = Promise.resolve();
+
 export async function scheduleDeadlineNotifications(assignments: Assignment[]): Promise<void> {
   if (Platform.OS === 'web' || !Notifications) return;
+  const run = async () => {
+    try {
+      await ensureNotificationChannel();
+      await Notifications.cancelAllScheduledNotificationsAsync();
 
-  try {
-    await ensureNotificationChannel();
-    await Notifications.cancelAllScheduledNotificationsAsync();
-
-    const mode = resolveDeadlineMode();
-    if (getPreference('notifications_enabled') === 'false' || mode === 'off') {
-      return;
-    }
-
-    const lang = resolveNotificationLanguage();
-    const greenDays = parseThresholdDays('due_date_green_days', 7, 1, 90);
-    const yellowDays = parseThresholdDays('due_date_yellow_days', 3, 1, 60);
-    const hiddenIds = parseJsonPref<(string | number)[]>('hidden_assignments', []);
-    const completedIds = parseJsonPref<(string | number)[]>('completed_assignments', []);
-    const uncompletedIds = parseJsonPref<(string | number)[]>('uncompleted_assignments', []);
-
-    const reminders: { kind: 'yellow' | 'red' | '24h' | '1h'; days: number; hours: number }[] = [];
-    if (mode === 'all' && greenDays > yellowDays && greenDays > 1) {
-      reminders.push({ kind: 'yellow', days: greenDays, hours: greenDays * 24 });
-    }
-    if (yellowDays > 1) {
-      reminders.push({ kind: 'red', days: yellowDays, hours: yellowDays * 24 });
-    }
-    reminders.push({ kind: '24h', days: 1, hours: 24 });
-    reminders.push({ kind: '1h', days: 0, hours: 1 });
-
-    const nowMs = Date.now();
-    const triggerType = Notifications.SchedulableTriggerInputTypes?.DATE ?? ('date' as any);
-    const pending: Promise<unknown>[] = [];
-
-    for (const assignment of assignments) {
-      if (!assignment.deadline) continue;
-      if (isActivityHidden(assignment, hiddenIds)) continue;
-      if (isActivityCompleted(assignment, completedIds, uncompletedIds)) continue;
-
-      const deadlineMs = new Date(assignment.deadline).getTime();
-      if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
-
-      const uid = assignment.uid || getActivityUid(assignment);
-      const assignName = decodeHTMLEntities(assignment.name || '');
-      const courseName = decodeHTMLEntities(assignment.courseName || '');
-      const body = courseName ? `${assignName} - ${courseName}` : assignName;
-
-      for (const spec of reminders) {
-        const triggerMs = deadlineMs - spec.hours * 60 * 60 * 1000;
-        if (triggerMs <= nowMs + 5000) continue;
-
-        pending.push(
-          Notifications.scheduleNotificationAsync({
-            identifier: `deadline_${spec.kind}_${uid}`,
-            content: {
-              title: formatDeadlineTitle(spec.kind, spec.days, lang),
-              body,
-              data: { assignmentId: assignment.id, uid, link: assignment.link, kind: `deadline_${spec.kind}` },
-            },
-            trigger: {
-              type: triggerType,
-              date: new Date(triggerMs),
-              ...(Platform.OS === 'android' ? { channelId: DEADLINE_CHANNEL_ID } : {}),
-            } as any,
-          })
-        );
+      const mode = resolveDeadlineMode();
+      if (getPreference('notifications_enabled') === 'false' || mode === 'off') {
+        return;
       }
-    }
 
-    if (pending.length > 0) {
-      await Promise.allSettled(pending);
+      const lang = resolveNotificationLanguage();
+      const greenDays = parseThresholdDays('due_date_green_days', 7, 1, 90);
+      const yellowDays = parseThresholdDays('due_date_yellow_days', 3, 1, 60);
+      const hiddenIds = parseJsonPref<(string | number)[]>('hidden_assignments', []);
+      const completedIds = parseJsonPref<(string | number)[]>('completed_assignments', []);
+      const uncompletedIds = parseJsonPref<(string | number)[]>('uncompleted_assignments', []);
+
+      const reminders: { kind: 'yellow' | 'red' | '24h' | '1h'; days: number; hours: number }[] = [];
+      if (mode === 'all' && greenDays > yellowDays && greenDays > 1) {
+        reminders.push({ kind: 'yellow', days: greenDays, hours: greenDays * 24 });
+      }
+      if (yellowDays > 1) {
+        reminders.push({ kind: 'red', days: yellowDays, hours: yellowDays * 24 });
+      }
+      reminders.push({ kind: '24h', days: 1, hours: 24 });
+      reminders.push({ kind: '1h', days: 0, hours: 1 });
+
+      const nowMs = Date.now();
+      const triggerType = Notifications.SchedulableTriggerInputTypes?.DATE ?? ('date' as any);
+      const pending: Promise<unknown>[] = [];
+
+      for (const assignment of assignments) {
+        if (!assignment.deadline) continue;
+        if (isActivityHidden(assignment, hiddenIds)) continue;
+        if (isActivityCompleted(assignment, completedIds, uncompletedIds)) continue;
+
+        const deadlineMs = new Date(assignment.deadline).getTime();
+        if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
+
+        const uid = assignment.uid || getActivityUid(assignment);
+        const assignName = decodeHTMLEntities(assignment.name || '');
+        const courseName = decodeHTMLEntities(assignment.courseName || '');
+        const body = courseName ? `${assignName} - ${courseName}` : assignName;
+
+        for (const spec of reminders) {
+          const triggerMs = deadlineMs - spec.hours * 60 * 60 * 1000;
+          if (triggerMs <= nowMs + 5000) continue;
+
+          pending.push(
+            Notifications.scheduleNotificationAsync({
+              identifier: `deadline_${spec.kind}_${uid}`,
+              content: {
+                title: formatDeadlineTitle(spec.kind, spec.days, lang),
+                body,
+                data: { assignmentId: assignment.id, uid, link: assignment.link, kind: `deadline_${spec.kind}` },
+              },
+              trigger: {
+                type: triggerType,
+                date: new Date(triggerMs),
+                ...(Platform.OS === 'android' ? { channelId: DEADLINE_CHANNEL_ID } : {}),
+              } as any,
+            })
+          );
+        }
+      }
+
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+      }
+    } catch (e) {
+      console.error('Failed to schedule notifications:', e);
     }
-  } catch (e) {
-    console.error('Failed to schedule notifications:', e);
-  }
+  };
+  const next = scheduleNotificationsChain.then(run, run);
+  scheduleNotificationsChain = next;
+  return next;
 }
 
 export async function notifyNewAssignments(input: NewAssignmentNotificationInput): Promise<number> {

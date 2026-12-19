@@ -274,4 +274,123 @@ describe('Scoped Partial Sync (C1)', () => {
     expect(res.assignments).toHaveLength(1);
     expect(res.recordings).toHaveLength(1);
   });
+
+  it('preserves hidden/completion metadata during scope="assignments" and hides gradeishidden items', async () => {
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      const hasFn = (fn: string) => body.includes(`wsfunction=${fn}`) || urlStr.includes(`wsfunction=${fn}`);
+      if (hasFn('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (hasFn('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 101, shortname: '0368-1111-01', fullname: 'Algorithms', idnumber: '0368111101' }],
+        };
+      }
+      if (hasFn('mod_assign_get_assignments')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            courses: [
+              {
+                id: 101,
+                assignments: [
+                  { id: 601, cmid: 1601, name: 'Restricted Task', duedate: 1790000000 },
+                  { id: 602, cmid: 1602, name: 'Manual Checkbox Task', duedate: 1790000000 },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (hasFn('mod_quiz_get_quizzes_by_courses')) {
+        return { ok: true, status: 200, json: async () => ({ quizzes: [] }) };
+      }
+      if (hasFn('gradereport_user_get_grade_items')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            usergrades: [
+              {
+                courseid: 101,
+                gradeitems: [
+                  {
+                    itemtype: 'mod',
+                    itemmodule: 'assign',
+                    cmid: 1601,
+                    itemname: 'Restricted Task',
+                    gradeformatted: '88',
+                    graderaw: 88,
+                    grademax: 100,
+                    gradeishidden: true,
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (hasFn('mod_assign_get_submission_status')) {
+        return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'new' } } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const cachedAssignments: Assignment[] = [
+      {
+        id: 601,
+        cmid: 1601,
+        courseId: 101,
+        courseName: 'Algorithms',
+        name: 'Restricted Task',
+        status: 'Assigned',
+        deadline: null,
+        opened: null,
+        grade: null,
+        gradeMax: 100,
+        link: 'https://moodle.tau.ac.il/mod/assign/view.php?id=1601',
+        isHidden: true,
+      },
+      {
+        id: 602,
+        cmid: 1602,
+        courseId: 101,
+        courseName: 'Algorithms',
+        name: 'Manual Checkbox Task',
+        status: 'Submitted',
+        deadline: null,
+        opened: null,
+        grade: null,
+        gradeMax: 100,
+        link: 'https://moodle.tau.ac.il/mod/assign/view.php?id=1602',
+        requiresManualCompletion: true,
+        isManualCompletionDone: true,
+        completionTracking: 1,
+      },
+    ];
+
+    const res = await runSync(
+      'tok',
+      [101],
+      () => {},
+      'https://moodle.tau.ac.il',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { scope: 'assignments', cachedAssignments }
+    );
+
+    const restricted = res.assignments.find((a) => a.id === 601);
+    const manual = res.assignments.find((a) => a.id === 602);
+    expect(restricted?.isHidden).toBe(true);
+    expect(manual?.isManualCompletionDone).toBe(true);
+    expect(manual?.status).toBe('Submitted');
+    expect(res.gradeSummaries?.[101]?.items).toHaveLength(0);
+  });
 });

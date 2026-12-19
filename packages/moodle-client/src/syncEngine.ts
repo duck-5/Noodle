@@ -270,17 +270,23 @@ export async function runSync(
   };
 
   let didForcePanoptoReauth = false;
+  let panoptoForcedAuthPromise: Promise<boolean> | null = null;
   let panoptoSessionVerified = false;
 
   const ensurePanoptoSession = async (jar: CookieJar | null, forceRefresh = false): Promise<boolean> => {
     if (options?.onEnsurePanoptoAuth) {
       if (forceRefresh) {
-        if (didForcePanoptoReauth && panoptoAuthPromise) {
-          return panoptoAuthPromise;
+        if (panoptoForcedAuthPromise) {
+          return panoptoForcedAuthPromise;
         }
         didForcePanoptoReauth = true;
-        panoptoAuthPromise = options.onEnsurePanoptoAuth(true).catch(() => false);
-      } else if (!panoptoAuthPromise) {
+        panoptoForcedAuthPromise = options.onEnsurePanoptoAuth(true).catch(() => false);
+        panoptoAuthPromise = panoptoForcedAuthPromise;
+        const ok = await panoptoForcedAuthPromise;
+        if (ok) panoptoSessionVerified = true;
+        return ok;
+      }
+      if (!panoptoAuthPromise) {
         panoptoAuthPromise = options.onEnsurePanoptoAuth(false).catch(() => false);
       }
       return panoptoAuthPromise;
@@ -359,6 +365,11 @@ export async function runSync(
       files: [],
       meetings: [],
       recordings: [],
+      sections: [],
+      folders: [],
+      links: [],
+      announcements: [],
+      gradeSummaries: {},
       errors: [],
       syncedAt: new Date().toISOString(),
     };
@@ -440,6 +451,7 @@ export async function runSync(
   const rawOrderMap = new Map<string, number>();
   let nextOrderIndex = 0;
   const gradesByCmid = new Map<number, RawGradeItem>();
+  const gradesByCourseCmid = new Map<string, RawGradeItem>();
   const moduleCompletionMap = new Map<number, { completion?: number; completiondata?: any }>();
   const isBrowserEnv = isBrowserEnvironment();
 
@@ -448,13 +460,13 @@ export async function runSync(
     (async () => {
       try {
         const assignmentsResp = await client.getAssignments(trackedCourseIds);
-        for (const courseObj of assignmentsResp.courses) {
+        for (const courseObj of assignmentsResp?.courses || []) {
           if (trackedCourseIds.includes(courseObj.id)) {
-            for (const assign of courseObj.assignments) {
+            for (const assign of courseObj.assignments || []) {
               const alreadyHas = rawAssignments.some(
                 (a) =>
                   (assign.id && a.id === assign.id && a.course === courseObj.id) ||
-                  (assign.cmid && a.cmid && a.cmid === assign.cmid)
+                  (assign.cmid && a.cmid && a.cmid === assign.cmid && a.course === courseObj.id)
               );
               if (!alreadyHas) {
                 rawAssignments.push(assign);
@@ -502,6 +514,7 @@ export async function runSync(
           const items: CourseGradeItem[] = [];
 
           for (const item of userGrade.gradeitems) {
+            if (item.gradeishidden) continue;
             if (item.itemtype === 'course') {
               hasCourseTotal = true;
               courseTotalFormatted = item.gradeformatted || null;
@@ -512,7 +525,9 @@ export async function runSync(
             const isBonus = /בונוס|bonus/i.test(item.itemname || '');
 
             if (item.itemtype === 'mod' && item.cmid !== null) {
-              gradesByCmid.set(Number(item.cmid), item);
+              const cmidNum = Number(item.cmid);
+              gradesByCourseCmid.set(`${cId}:${cmidNum}`, item);
+              gradesByCmid.set(cmidNum, item);
             }
 
             items.push({
@@ -549,17 +564,40 @@ export async function runSync(
   }
   const cmidToSectionMap = new Map<number, string>();
   const cmidToSectionIdMap = new Map<number, number>();
+  const lockedCmids = new Set<number>();
+  const lockedActivityUids = new Set<string>();
   if (!runStage1Courses && runStage2Activities && Array.isArray(options?.cachedAssignments)) {
     for (const cachedAssign of options.cachedAssignments) {
+      const uid = cachedAssign.uid || `${cachedAssign.activityType || 'assign'}:${cachedAssign.id}`;
+      if (cachedAssign.isHidden) {
+        lockedActivityUids.add(uid);
+      }
       if (cachedAssign.cmid) {
-        if (cachedAssign.sectionName && !cmidToSectionMap.has(Number(cachedAssign.cmid))) {
-          cmidToSectionMap.set(Number(cachedAssign.cmid), cachedAssign.sectionName);
+        const cmidNum = Number(cachedAssign.cmid);
+        if (cachedAssign.sectionName && !cmidToSectionMap.has(cmidNum)) {
+          cmidToSectionMap.set(cmidNum, cachedAssign.sectionName);
         }
         if (
           typeof cachedAssign.sectionId === 'number' &&
-          !cmidToSectionIdMap.has(Number(cachedAssign.cmid))
+          !cmidToSectionIdMap.has(cmidNum)
         ) {
-          cmidToSectionIdMap.set(Number(cachedAssign.cmid), cachedAssign.sectionId);
+          cmidToSectionIdMap.set(cmidNum, cachedAssign.sectionId);
+        }
+        if (cachedAssign.isHidden) {
+          lockedCmids.add(cmidNum);
+        }
+        if (
+          (cachedAssign.completionTracking !== undefined ||
+            cachedAssign.requiresManualCompletion !== undefined ||
+            cachedAssign.isManualCompletionDone !== undefined) &&
+          !moduleCompletionMap.has(cmidNum)
+        ) {
+          moduleCompletionMap.set(cmidNum, {
+            completion:
+              cachedAssign.completionTracking ??
+              (cachedAssign.requiresManualCompletion ? 1 : undefined),
+            completiondata: cachedAssign.isManualCompletionDone ? { state: 1 } : undefined,
+          });
         }
       }
     }
@@ -567,8 +605,6 @@ export async function runSync(
   if (runStage1Courses) {
     progress.setTotalCourses(trackedCourseIds.length);
   }
-  const lockedCmids = new Set<number>();
-  const lockedActivityUids = new Set<string>();
   const now = new Date();
   const seenProcessedAssignKeys = new Set<string>();
   const seenProcessedQuizKeys = new Set<string>();
@@ -579,10 +615,10 @@ export async function runSync(
   };
 
   const processAssignment = async (assign: RawMoodleAssignment, sectionName?: string) => {
-    const key = assign.cmid ? `cmid:${assign.cmid}` : `id:${assign.course}:${assign.id}`;
+    const key = assign.cmid ? `cmid:${assign.course}:${assign.cmid}` : `id:${assign.course}:${assign.id}`;
     if (seenProcessedAssignKeys.has(key)) return;
     seenProcessedAssignKeys.add(key);
-    if (assign.cmid) seenProcessedAssignKeys.add(`cmid:${assign.cmid}`);
+    if (assign.cmid) seenProcessedAssignKeys.add(`cmid:${assign.course}:${assign.cmid}`);
     if (assign.id) seenProcessedAssignKeys.add(`id:${assign.course}:${assign.id}`);
     let subStatus = 'new';
     let extensionDueDate = 0;
@@ -642,7 +678,9 @@ export async function runSync(
       effectiveCompletion === 2 &&
       (effectiveCompletionData?.state === 1 || effectiveCompletionData?.state === 2);
 
-    const gradeInfo = gradesByCmid.get(Number(assign.cmid));
+    const gradeInfo =
+      gradesByCourseCmid.get(`${assign.course}:${Number(assign.cmid)}`) ??
+      gradesByCmid.get(Number(assign.cmid));
     let grade: number | null = null;
     let gradeMax: number | null = null;
     let feedback: string | undefined = undefined;
@@ -715,12 +753,13 @@ export async function runSync(
       }
     }
 
+    const fallbackRootUrl = normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il');
     const courseInfo = courseMap.get(assign.course);
     const assignBaseUrl = courseInfo?.instanceUrl
       ? courseInfo.instanceUrl
       : courseInfo?.year && courseInfo.year !== String(new Date().getFullYear())
-        ? `https://moodle.tau.ac.il/${courseInfo.year}`
-        : 'https://moodle.tau.ac.il';
+        ? `${new URL(fallbackRootUrl).origin}/${courseInfo.year}`
+        : fallbackRootUrl;
 
     const processedAssign: Assignment = {
       id: assign.id,
@@ -755,10 +794,10 @@ export async function runSync(
   };
 
   const processQuiz = async (quiz: RawMoodleQuiz, sectionName?: string) => {
-    const key = quiz.coursemodule ? `cmid:${quiz.coursemodule}` : `id:${quiz.course}:${quiz.id}`;
+    const key = quiz.coursemodule ? `cmid:${quiz.course}:${quiz.coursemodule}` : `id:${quiz.course}:${quiz.id}`;
     if (seenProcessedQuizKeys.has(key)) return;
     seenProcessedQuizKeys.add(key);
-    if (quiz.coursemodule) seenProcessedQuizKeys.add(`cmid:${quiz.coursemodule}`);
+    if (quiz.coursemodule) seenProcessedQuizKeys.add(`cmid:${quiz.course}:${quiz.coursemodule}`);
     if (quiz.id) seenProcessedQuizKeys.add(`id:${quiz.course}:${quiz.id}`);
 
     const uid = `quiz:${quiz.id}`;
@@ -796,7 +835,9 @@ export async function runSync(
       effectiveCompletion === 2 &&
       (effectiveCompletionData?.state === 1 || effectiveCompletionData?.state === 2);
 
-    const gradeInfo = gradesByCmid.get(Number(cmid));
+    const gradeInfo =
+      gradesByCourseCmid.get(`${quiz.course}:${Number(cmid)}`) ??
+      gradesByCmid.get(Number(cmid));
     let grade: number | null = null;
     let gradeMax: number | null = null;
     let feedback: string | undefined = undefined;
@@ -832,12 +873,13 @@ export async function runSync(
     const openTs = quiz.timeopen || 0;
     const openedIso = openTs > 0 ? new Date(openTs * 1000).toISOString() : null;
 
+    const fallbackQuizRootUrl = normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il');
     const courseInfo = courseMap.get(quiz.course);
     const quizBaseUrl = courseInfo?.instanceUrl
       ? courseInfo.instanceUrl
       : courseInfo?.year && courseInfo.year !== String(new Date().getFullYear())
-        ? `https://moodle.tau.ac.il/${courseInfo.year}`
-        : 'https://moodle.tau.ac.il';
+        ? `${new URL(fallbackQuizRootUrl).origin}/${courseInfo.year}`
+        : fallbackQuizRootUrl;
 
     const processedQuiz: Assignment = {
       id: quiz.id,
@@ -1126,8 +1168,8 @@ export async function runSync(
                 (d) => d.dataid === 'timeclose' || d.dataid === 'duedate' || /close|due|מסתיים|נסגר/i.test(d.label || '')
               )?.timestamp || 0;
             const existingQuiz = rawQuizzes.find((q) => {
-              if (module.instance && q.id && q.id === module.instance) return true;
-              if (q.coursemodule && q.coursemodule === module.id) return true;
+              if (module.instance && q.id && q.id === module.instance && q.course === courseId) return true;
+              if (q.coursemodule && q.coursemodule === module.id && q.course === courseId) return true;
               if (!q.coursemodule && (!module.instance || !q.id)) {
                 return q.course === courseId && q.name === name;
               }
@@ -1195,8 +1237,8 @@ export async function runSync(
                 (d) => d.dataid === 'allowsubmissionsfromdate' || /open|נפתח/i.test(d.label || '')
               )?.timestamp || 0;
             const existingAssign = rawAssignments.find((a) => {
-              if (module.instance && a.id && a.id === module.instance) return true;
-              if (a.cmid && a.cmid === module.id) return true;
+              if (module.instance && a.id && a.id === module.instance && a.course === courseId) return true;
+              if (a.cmid && a.cmid === module.id && a.course === courseId) return true;
               if (!a.cmid && (!module.instance || !a.id)) {
                 return a.course === courseId && a.name === name;
               }
@@ -1555,7 +1597,16 @@ export async function runSync(
     });
 
     // Level 1 Complete: Emit all course contents, files, folders, links, sections, and direct meetings atomically
-    if (onPartialSync) {
+    // (Skip emitting completely empty arrays if Stage 1 failed with errors, so transient errors don't wipe UI cache)
+    const stage1HasAnyData =
+      files.length > 0 ||
+      folders.length > 0 ||
+      links.length > 0 ||
+      meetings.length > 0 ||
+      sections.length > 0 ||
+      announcements.length > 0;
+    const stage1HadCourseError = errors.some((e) => e.context.startsWith('Fetching contents for course'));
+    if (onPartialSync && (stage1HasAnyData || !stage1HadCourseError)) {
       onPartialSync({
         files: [...files],
         folders: [...folders],
@@ -1593,8 +1644,75 @@ export async function runSync(
       }
     }
 
+    // Late Submission Box Auto-Suppression & deterministic Moodle ordering BEFORE emitting Level 2 partial sync
+    const LATE_BOX_REGEX_STAGE2 = /הגשה\s+באיחור|תיבת\s+הגשה\s+באיחור|הגשה\s+מאוחרת|מועד\s+מיוחד|late\s+submission/i;
+    const normalizeTitleStage2 = (title: string): string =>
+      title
+        .replace(LATE_BOX_REGEX_STAGE2, '')
+        .replace(/[-–—:()\[\]]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+    const isWordBoundaryMatchStage2 = (full: string, sub: string): boolean => {
+      if (!full || !sub || sub.length < 2) return false;
+      if (full === sub) return true;
+      const escaped = sub.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(^|[^a-zA-Z0-9\\u0590-\\u05FF])${escaped}($|[^a-zA-Z0-9\\u0590-\\u05FF])`).test(full);
+    };
+    const extractNumericTokensStage2 = (title: string): string[] => title.match(/\d+/g) || [];
+    const sameNumericTokensStage2 = (a: string, b: string): boolean => {
+      const numsA = extractNumericTokensStage2(a);
+      const numsB = extractNumericTokensStage2(b);
+      return numsA.length === numsB.length && numsA.every((n, i) => n === numsB[i]);
+    };
+
+    for (const assign of assignments) {
+      if (LATE_BOX_REGEX_STAGE2.test(assign.name)) {
+        assign.isLateSubmissionBox = true;
+        const normalizedLate = normalizeTitleStage2(assign.name);
+        if (!normalizedLate || normalizedLate.length < 2) continue;
+        const lateNums = extractNumericTokensStage2(normalizedLate);
+
+        const regularAssign = assignments.find((other) => {
+          const assignUid = assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
+          const otherUid = other.uid || `${other.activityType || 'assign'}:${other.id}`;
+          if (other.courseId !== assign.courseId || otherUid === assignUid) return false;
+          if ((other.activityType || 'assign') !== (assign.activityType || 'assign')) return false;
+          if (LATE_BOX_REGEX_STAGE2.test(other.name)) return false;
+          const normalizedOther = normalizeTitleStage2(other.name);
+          if (!normalizedOther || normalizedOther.length < 2) return false;
+          if (!sameNumericTokensStage2(normalizedLate, normalizedOther)) return false;
+          if (lateNums.length === 0) return normalizedLate === normalizedOther;
+          return (
+            normalizedLate === normalizedOther ||
+            isWordBoundaryMatchStage2(normalizedLate, normalizedOther) ||
+            isWordBoundaryMatchStage2(normalizedOther, normalizedLate)
+          );
+        });
+
+        if (regularAssign && (regularAssign.status === 'Submitted' || regularAssign.isCompleted)) {
+          assign.isHidden = true;
+          assign.status = 'Submitted';
+        }
+      }
+    }
+
+    assignments.sort((a, b) => {
+      const uidA = a.uid || `${a.activityType || 'assign'}:${a.id}`;
+      const uidB = b.uid || `${b.activityType || 'assign'}:${b.id}`;
+      const orderA = rawOrderMap.has(uidA) ? rawOrderMap.get(uidA)! : 999999 + a.id;
+      const orderB = rawOrderMap.has(uidB) ? rawOrderMap.get(uidB)! : 999999 + b.id;
+      return orderA - orderB;
+    });
+
+    const stage2HadFetchError = errors.some((e) =>
+      e.context === 'Processing assignments' ||
+      e.context === 'Processing quizzes' ||
+      e.context.startsWith('Fetching grades for course')
+    );
+
     // Level 2 Complete: Emit all assignments, quizzes, grade summaries, and any LTI-scraped Zoom meetings atomically
-    if (onPartialSync) {
+    if (onPartialSync && (assignments.length > 0 || Object.keys(gradeSummaries).length > 0 || !stage2HadFetchError)) {
       onPartialSync({
         assignments: [...assignments],
         gradeSummaries: { ...gradeSummaries },
@@ -1795,8 +1913,10 @@ export async function runSync(
           if (discoveredPanoptoFolderIds.length > 0) {
             resolvedFolderId = discoveredPanoptoFolderIds[0];
             resolutionTier = 'Tier 2B (Moodle LTI Launch)';
-            panoptoSessionVerified = true;
-          } else if (ltiRecordings.length > 0) {
+            if (!isBrowserEnv) {
+              panoptoSessionVerified = true;
+            }
+          } else if (ltiRecordings.length > 0 && !isBrowserEnv) {
             panoptoSessionVerified = true;
           }
         }
@@ -1987,6 +2107,7 @@ export async function runSync(
             );
             const reauthed = await ensurePanoptoSession(panoptoJar, true);
             if (reauthed) {
+              panoptoSessionVerified = true;
               folderRecordings = await fetchPanoptoFolderSessions(
                 resolvedFolderId,
                 courseId,
@@ -2000,6 +2121,21 @@ export async function runSync(
               if (folderRecordings.length > 0) {
                 panoptoSessionVerified = true;
               }
+            }
+          } else if (folderRecordings.length === 0 && didForcePanoptoReauth && panoptoForcedAuthPromise) {
+            const reauthed = await panoptoForcedAuthPromise;
+            if (reauthed) {
+              panoptoSessionVerified = true;
+              folderRecordings = await fetchPanoptoFolderSessions(
+                resolvedFolderId,
+                courseId,
+                courseName,
+                PANOPTO_BASE_URL,
+                panoptoJar,
+                0,
+                classificationOptions,
+                requestOpts
+              );
             }
           }
         }
@@ -2042,7 +2178,7 @@ export async function runSync(
           ...rec,
           folderId: resolvedFolderId || rec.folderId,
           folderUrl: resolvedFolderUrl || rec.folderUrl,
-          sectionName: rec.type === 'Recitation' ? 'Recitations' : 'Lectures',
+          sectionName: rec.sectionName || (rec.type === 'Recitation' ? 'Recitations' : 'Lectures'),
         }));
 
         const finalCourseRecordings = panoptoSyncFromDate
@@ -2084,81 +2220,7 @@ export async function runSync(
     }
   }
 
-  // Late Submission Box Auto-Suppression Heuristic
-  const LATE_BOX_REGEX = /הגשה\s+באיחור|תיבת\s+הגשה\s+באיחור|הגשה\s+מאוחרת|מועד\s+מיוחד|late\s+submission/i;
-
-  const normalizeTitle = (title: string): string => {
-    return title
-      .replace(LATE_BOX_REGEX, '')
-      .replace(/[-–—:()\[\]]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-  };
-
-  const isWordBoundaryMatch = (full: string, sub: string): boolean => {
-    if (!full || !sub || sub.length < 2) return false;
-    if (full === sub) return true;
-    const escaped = sub.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`(^|[^a-zA-Z0-9\\u0590-\\u05FF])${escaped}($|[^a-zA-Z0-9\\u0590-\\u05FF])`);
-    return regex.test(full);
-  };
-
-  const extractNumericTokens = (title: string): string[] => title.match(/\d+/g) || [];
-  const sameNumericTokens = (a: string, b: string): boolean => {
-    const numsA = extractNumericTokens(a);
-    const numsB = extractNumericTokens(b);
-    if (numsA.length !== numsB.length) return false;
-    return numsA.every((n, i) => n === numsB[i]);
-  };
-
-  if (runStage2Activities) {
-    for (const assign of assignments) {
-      if (LATE_BOX_REGEX.test(assign.name)) {
-        assign.isLateSubmissionBox = true;
-        const normalizedLate = normalizeTitle(assign.name);
-        if (!normalizedLate || normalizedLate.length < 2) continue;
-        const lateNums = extractNumericTokens(normalizedLate);
-
-        const regularAssign = assignments.find((other) => {
-          const assignUid = assign.uid || `${assign.activityType || 'assign'}:${assign.id}`;
-          const otherUid = other.uid || `${other.activityType || 'assign'}:${other.id}`;
-          if (other.courseId !== assign.courseId || otherUid === assignUid) return false;
-          if ((other.activityType || 'assign') !== (assign.activityType || 'assign')) return false;
-          if (LATE_BOX_REGEX.test(other.name)) return false;
-          const normalizedOther = normalizeTitle(other.name);
-          if (!normalizedOther || normalizedOther.length < 2) return false;
-          if (!sameNumericTokens(normalizedLate, normalizedOther)) return false;
-          if (lateNums.length === 0) {
-            return normalizedLate === normalizedOther;
-          }
-          return (
-            normalizedLate === normalizedOther ||
-            isWordBoundaryMatch(normalizedLate, normalizedOther) ||
-            isWordBoundaryMatch(normalizedOther, normalizedLate)
-          );
-        });
-
-        if (regularAssign && (regularAssign.status === 'Submitted' || regularAssign.isCompleted)) {
-          assign.isHidden = true;
-          assign.status = 'Submitted';
-        }
-      }
-    }
-  }
-
   progress.finalizing('Finalizing sync results...');
-
-  // Ensure assignments are deterministically ordered matching raw Moodle discovery sequence
-  if (runStage2Activities) {
-    assignments.sort((a, b) => {
-      const uidA = a.uid || `${a.activityType || 'assign'}:${a.id}`;
-      const uidB = b.uid || `${b.activityType || 'assign'}:${b.id}`;
-      const orderA = rawOrderMap.has(uidA) ? rawOrderMap.get(uidA)! : 999999 + a.id;
-      const orderB = rawOrderMap.has(uidB) ? rawOrderMap.get(uidB)! : 999999 + b.id;
-      return orderA - orderB;
-    });
-  }
 
   progress.complete('Sync completed.');
   return {

@@ -60,6 +60,14 @@ const DISCOVERED_PANOPTO_FOLDERS_PREF = 'discovered_panopto_folders_cache';
 const PANOPTO_DISCOVERED_MIGRATED_PREF = 'panopto_discovered_cache_migrated_v1';
 
 let activeForegroundSyncPromise: Promise<SyncResult> | null = null;
+let activeForegroundSyncScope: SyncScope | null = null;
+let activeForegroundSyncPanoptoEnabled: boolean | null = null;
+let activeForegroundSyncFromDate: string | null | undefined = undefined;
+let activeForegroundSyncEpoch = 0;
+
+export function invalidateActiveSyncSession(): void {
+  activeForegroundSyncEpoch += 1;
+}
 
 function getBackgroundModules(): {
   BackgroundTask: typeof import('expo-background-task') | null;
@@ -279,6 +287,25 @@ export async function triggerForegroundSync(
   scope: SyncScope = 'all',
   executionOptions?: ForegroundSyncExecutionOptions
 ): Promise<SyncResult> {
+  while (activeForegroundSyncPromise) {
+    const snap = typeof getLocalSettingsSnapshot === 'function' ? getLocalSettingsSnapshot() : null;
+    const activeScope = activeForegroundSyncScope || 'all';
+    const scopeCovers =
+      activeScope === scope ||
+      (activeScope === 'all' &&
+        (scope === 'assignments' || (scope === 'recordings' && Boolean(activeForegroundSyncPanoptoEnabled))));
+    const configUnchanged =
+      snap === null ||
+      (activeForegroundSyncPanoptoEnabled === snap.panoptoEnabled &&
+        activeForegroundSyncFromDate === (snap.panoptoSyncFromDate ?? null));
+
+    if (scopeCovers && configUnchanged) {
+      return await activeForegroundSyncPromise;
+    }
+    await activeForegroundSyncPromise.catch(() => {});
+  }
+
+  const snapAtStart = typeof getLocalSettingsSnapshot === 'function' ? getLocalSettingsSnapshot() : null;
   const run = runForegroundSyncInternal(
     onProgressState,
     onPartialResult,
@@ -286,11 +313,17 @@ export async function triggerForegroundSync(
     executionOptions
   );
   activeForegroundSyncPromise = run;
+  activeForegroundSyncScope = scope;
+  activeForegroundSyncPanoptoEnabled = snapAtStart ? snapAtStart.panoptoEnabled : null;
+  activeForegroundSyncFromDate = snapAtStart ? (snapAtStart.panoptoSyncFromDate ?? null) : undefined;
   try {
     return await run;
   } finally {
     if (activeForegroundSyncPromise === run) {
       activeForegroundSyncPromise = null;
+      activeForegroundSyncScope = null;
+      activeForegroundSyncPanoptoEnabled = null;
+      activeForegroundSyncFromDate = undefined;
     }
   }
 }
@@ -301,6 +334,13 @@ async function runForegroundSyncInternal(
   scope: SyncScope = 'all',
   executionOptions?: ForegroundSyncExecutionOptions
 ): Promise<SyncResult> {
+  const startSyncEpoch = activeForegroundSyncEpoch;
+  const assertSessionActive = () => {
+    if (activeForegroundSyncEpoch !== startSyncEpoch) {
+      throw new Error('Sync cancelled due to account logout.');
+    }
+  };
+
   let token: string | null = executionOptions?.initialToken?.trim() || (await getMoodleToken());
   if (!token) {
     const renewed = extractTokenValue(await renewTokenSilently());
@@ -474,6 +514,7 @@ async function runForegroundSyncInternal(
       undefined,
       sesskey || undefined,
       (partial) => {
+        if (activeForegroundSyncEpoch !== startSyncEpoch) return;
         saveSyncResultToDatabase(partial as SyncResult, {
           panoptoEnabled: settings.panoptoEnabled,
           activeCourseIds: trackedIds,
@@ -512,6 +553,8 @@ async function runForegroundSyncInternal(
     }
   }
 
+  assertSessionActive();
+
   saveSyncResultToDatabase(result, {
     panoptoEnabled: settings.panoptoEnabled,
     activeCourseIds: trackedIds,
@@ -521,6 +564,10 @@ async function runForegroundSyncInternal(
   if (scope !== 'assignments') {
     persistDiscoveredPanoptoFolders(result.discoveredPanoptoFolders);
   }
+
+  // Re-read latest settings after sync in case user edited overrides/hidden flags mid-sync
+  const latestSettings =
+    typeof getLocalSettingsSnapshot === 'function' ? getLocalSettingsSnapshot() : settings;
 
   progressCalc.complete('Sync completed.');
   emitMonotonic({
@@ -537,10 +584,10 @@ async function runForegroundSyncInternal(
       notifyNewAssignments({
         prevAssignments: prevAssignmentsSnapshot,
         nextAssignments: result.assignments,
-        hiddenAssignments: settings.hiddenAssignments,
-        completedAssignments: settings.completedAssignments,
-        uncompletedAssignments: settings.uncompletedAssignments,
-        coursesCustomNames: settings.coursesCustomNames,
+        hiddenAssignments: latestSettings.hiddenAssignments,
+        completedAssignments: latestSettings.completedAssignments,
+        uncompletedAssignments: latestSettings.uncompletedAssignments,
+        coursesCustomNames: latestSettings.coursesCustomNames,
       }).catch((err) => {
         console.warn('Non-fatal: New assignment notifications failed:', err);
         return 0;
@@ -550,7 +597,7 @@ async function runForegroundSyncInternal(
       })
     );
 
-    if (settings.googleTasksEnabled) {
+    if (latestSettings.googleTasksEnabled) {
       sideEffects.push(
         performGoogleTasksSync(result.assignments).catch((err) => {
           console.warn('Non-fatal: Google Tasks sync failed:', err);

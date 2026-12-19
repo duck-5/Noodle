@@ -10,6 +10,7 @@ import {
   SyncResult,
   UnifiedCourse,
   aggregateUnifiedCourseItems,
+  filterPanoptoRecordingsByStartDate,
   formatSafeCourseDisplayName,
   isActivityCompleted,
   isActivityHidden,
@@ -53,7 +54,8 @@ export interface UnifiedCourseSummary {
 
 export function getDeadlineSortBucket(
   deadline: string | null,
-  nowMs: number
+  nowMs: number,
+  cutoffDate?: string | null
 ): {
   bucket: 0 | 1 | 2;
   ts: number;
@@ -68,6 +70,10 @@ export function getDeadlineSortBucket(
   if (ts > nowMs) {
     return { bucket: 0, ts };
   }
+  const cutoffMs = cutoffDate ? new Date(cutoffDate).getTime() : NaN;
+  if (Number.isFinite(cutoffMs) && cutoffMs > nowMs) {
+    return { bucket: 0, ts };
+  }
   return { bucket: 2, ts };
 }
 
@@ -76,8 +82,8 @@ export function sortUpcomingTodoQueue(
   nowMs: number
 ): Assignment[] {
   return [...assignments].sort((a, b) => {
-    const infoA = getDeadlineSortBucket(a.deadline, nowMs);
-    const infoB = getDeadlineSortBucket(b.deadline, nowMs);
+    const infoA = getDeadlineSortBucket(a.deadline, nowMs, a.cutoffDate);
+    const infoB = getDeadlineSortBucket(b.deadline, nowMs, b.cutoffDate);
 
     if (infoA.bucket !== infoB.bucket) {
       return infoA.bucket - infoB.bucket;
@@ -263,7 +269,10 @@ export function useTrackedCourseSummaries(skip: boolean = false): UnifiedCourseS
 
       const visibleRecs: PanoptoRecording[] = panoptoEnabled
         ? partitionPanoptoRecordingsByTrackedHosts(
-            aggregated.recordings,
+            filterPanoptoRecordingsByStartDate(
+              aggregated.recordings,
+              settings.panoptoSyncFromDate
+            ),
             courseStaffEntries,
             hiddenRecordings
           ).visible
@@ -327,6 +336,7 @@ export function useTrackedCourseSummaries(skip: boolean = false): UnifiedCourseS
     uncompletedAssignments,
     coursesPanoptoStaff,
     panoptoEnabled,
+    settings.panoptoSyncFromDate,
     hiddenRecordings,
     watchedRecordings,
   ]);
@@ -518,7 +528,7 @@ export function TrackedCoursesSection({
                   settings.dueDateGreenDays,
                   settings.dueDateYellowDays,
                   true,
-                  item.nextTask.status
+                  undefined
                 )
               : null;
             const nextDueColors = nextDue
@@ -758,7 +768,7 @@ export function TrackedCoursesSection({
                   settings.dueDateGreenDays,
                   settings.dueDateYellowDays,
                   true,
-                  item.nextTask.status
+                  undefined
                 )
               : null;
             const nextDueColors = nextDue

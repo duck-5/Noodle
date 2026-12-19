@@ -415,74 +415,83 @@ function loadCourseNicknameMap(): Map<number, string> {
   return courseNameMap;
 }
 
+let googleTasksSyncChain: Promise<{ success: boolean; message?: string }> = Promise.resolve({
+  success: true,
+});
+
 export async function performGoogleTasksSync(
   assignments: Assignment[]
 ): Promise<{ success: boolean; message?: string }> {
-  try {
-    const isEnabled = getPreference('google_tasks_enabled') === 'true';
-    if (!isEnabled) {
-      return { success: false, message: 'Google Tasks integration is disabled.' };
-    }
-
-    let accessToken = await getGoogleAccessToken();
-    if (!accessToken) {
-      accessToken = await refreshGoogleAccessToken();
-    }
-    if (!accessToken) {
-      return { success: false, message: 'Google account is not connected.' };
-    }
-
-    const courseNameMap = loadCourseNicknameMap();
-    const safeAssignments = Array.isArray(assignments) ? assignments : [];
-    const mappedAssignments = safeAssignments.map((a) => {
-      const nickname = courseNameMap.get(a.courseId);
-      return nickname && nickname.trim() ? { ...a, courseName: nickname.trim() } : a;
-    });
-
-    const listName =
-      getPreference('google_tasks_list_name') ||
-      (getPreference('google_tasks_enabled') === 'true' ? 'University' : 'Noodle');
-    const syncErrors: string[] = [];
-    let listId = '';
+  const run = async (): Promise<{ success: boolean; message?: string }> => {
     try {
-      listId = await getOrCreateTaskList(accessToken, listName, (err: string) => {
-        syncErrors.push(err);
+      const isEnabled = getPreference('google_tasks_enabled') === 'true';
+      if (!isEnabled) {
+        return { success: false, message: 'Google Tasks integration is disabled.' };
+      }
+
+      let accessToken = await getGoogleAccessToken();
+      if (!accessToken) {
+        accessToken = await refreshGoogleAccessToken();
+      }
+      if (!accessToken) {
+        return { success: false, message: 'Google account is not connected.' };
+      }
+
+      const courseNameMap = loadCourseNicknameMap();
+      const safeAssignments = Array.isArray(assignments) ? assignments : [];
+      const mappedAssignments = safeAssignments.map((a) => {
+        const nickname = courseNameMap.get(a.courseId);
+        return nickname && nickname.trim() ? { ...a, courseName: nickname.trim() } : a;
       });
-    } catch (err: any) {
-      if (err?.message && (err.message.includes('401') || err.message.toLowerCase().includes('unauthorized'))) {
-        const refreshedToken = await refreshGoogleAccessToken();
-        if (refreshedToken) {
-          accessToken = refreshedToken;
-          listId = await getOrCreateTaskList(accessToken, listName, (e: string) => {
-            syncErrors.push(e);
-          });
+
+      const listName =
+        getPreference('google_tasks_list_name') ||
+        (getPreference('google_tasks_enabled') === 'true' ? 'University' : 'Noodle');
+      const syncErrors: string[] = [];
+      let listId = '';
+      try {
+        listId = await getOrCreateTaskList(accessToken, listName, (err: string) => {
+          syncErrors.push(err);
+        });
+      } catch (err: any) {
+        if (err?.message && (err.message.includes('401') || err.message.toLowerCase().includes('unauthorized'))) {
+          const refreshedToken = await refreshGoogleAccessToken();
+          if (refreshedToken) {
+            accessToken = refreshedToken;
+            listId = await getOrCreateTaskList(accessToken, listName, (e: string) => {
+              syncErrors.push(e);
+            });
+          } else {
+            throw err;
+          }
         } else {
           throw err;
         }
-      } else {
-        throw err;
       }
+
+      const hiddenAssignments = parseAssignmentIdList(getPreference('hidden_assignments'));
+      const completedAssignments = parseAssignmentIdList(getPreference('completed_assignments'));
+      const uncompletedAssignments = parseAssignmentIdList(getPreference('uncompleted_assignments'));
+      const syncWithoutDeadline = getPreference('sync_without_deadline') === 'true';
+
+      const { syncedCount, errors } = await syncAssignmentsToGoogleTasks(accessToken, listId, mappedAssignments, {
+        hiddenAssignmentIds: hiddenAssignments,
+        completedAssignmentIds: completedAssignments,
+        uncompletedAssignmentIds: uncompletedAssignments,
+        syncWithoutDeadline,
+      });
+      const allErrors = [...syncErrors, ...errors];
+
+      if (allErrors.length > 0) {
+        return { success: true, message: `Synced ${syncedCount} tasks with ${allErrors.length} errors.` };
+      }
+      return { success: true, message: `Synced ${syncedCount} tasks successfully.` };
+    } catch (e: any) {
+      console.error('performGoogleTasksSync error:', e);
+      return { success: false, message: e?.message || 'Google Tasks sync failed' };
     }
-
-    const hiddenAssignments = parseAssignmentIdList(getPreference('hidden_assignments'));
-    const completedAssignments = parseAssignmentIdList(getPreference('completed_assignments'));
-    const uncompletedAssignments = parseAssignmentIdList(getPreference('uncompleted_assignments'));
-    const syncWithoutDeadline = getPreference('sync_without_deadline') === 'true';
-
-    const { syncedCount, errors } = await syncAssignmentsToGoogleTasks(accessToken, listId, mappedAssignments, {
-      hiddenAssignmentIds: hiddenAssignments,
-      completedAssignmentIds: completedAssignments,
-      uncompletedAssignmentIds: uncompletedAssignments,
-      syncWithoutDeadline,
-    });
-    const allErrors = [...syncErrors, ...errors];
-
-    if (allErrors.length > 0) {
-      return { success: true, message: `Synced ${syncedCount} tasks with ${allErrors.length} errors.` };
-    }
-    return { success: true, message: `Synced ${syncedCount} tasks successfully.` };
-  } catch (e: any) {
-    console.error('performGoogleTasksSync error:', e);
-    return { success: false, message: e?.message || 'Google Tasks sync failed' };
-  }
+  };
+  const next = googleTasksSyncChain.then(run, run);
+  googleTasksSyncChain = next;
+  return next;
 }

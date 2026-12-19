@@ -238,7 +238,12 @@ export default function AssignmentsScreen() {
     const hasTrackedFilter = trackedCourseIds.length > 0;
 
     const multiPortalGroups = groupedCourses.academicCourses
-      .filter((u) => u.subCourses.length > 1 && (!hasTrackedFilter || trackedSet.has(u.id)))
+      .filter(
+        (u) =>
+          u.subCourses.length > 1 &&
+          (!hasTrackedFilter ||
+            u.subCourses.some((s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)))
+      )
       .map((u) => ({
         ...u,
         subCourses: hasTrackedFilter
@@ -1562,7 +1567,13 @@ export default function AssignmentsScreen() {
 
       <AssignmentDetailSheet
         visible={sheetAssignment !== null}
-        assignment={sheetAssignment}
+        assignment={
+          sheetAssignment
+            ? mergedAssignments.find(
+                (a) => (a.uid || getActivityUid(a)) === (sheetAssignment.uid || getActivityUid(sheetAssignment))
+              ) || sheetAssignment
+            : null
+        }
         courseColor={
           sheetAssignment
             ? resolveCourseColor(sheetAssignment.courseId)

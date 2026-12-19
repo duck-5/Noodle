@@ -1647,7 +1647,12 @@ export async function recoverStaleLocalFsStateOnBoot(reauthenticate?: ReauthCall
         return false;
       }
 
-      if (queue.length > 0 && status.state !== 'paused') {
+      if (
+        queue.length > 0 &&
+        status.state !== 'paused' &&
+        status.state !== 'needs_auth' &&
+        status.state !== 'needs_permission'
+      ) {
         await ensureResumeAlarm();
         return true;
       }

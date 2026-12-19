@@ -46,6 +46,7 @@ import {
   saveToken,
 } from '@/services/auth';
 import {
+  invalidateActiveSyncSession,
   isTokenAuthError,
   migrateLegacyDiscoveredPanoptoFolders,
   registerBackgroundSyncTask,
@@ -415,6 +416,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const activeSyncPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
   const activeSyncScopeRef = useRef<SyncScope | null>(null);
   const activeSyncPanoptoEnabledRef = useRef<boolean>(false);
+  const activeSyncPanoptoFromDateRef = useRef<string | null>(null);
+  const activeSyncTrackedKeyRef = useRef<string>('');
   const pendingSyncScopeRef = useRef<SyncScope | null>(null);
   const pendingFollowUpPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
   const tourAutoStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -679,11 +682,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const activePanoptoEnabled = activeSyncPanoptoEnabledRef.current;
       const nowPanoptoEnabled = settingsRef.current.panoptoEnabled;
       const panoptoJustEnabled = nowPanoptoEnabled && !activePanoptoEnabled;
+      const currentFromDate = settingsRef.current.panoptoSyncFromDate ?? null;
+      const panoptoDateChanged = currentFromDate !== activeSyncPanoptoFromDateRef.current;
+      const currentTrackedKey = [...(settingsRef.current.trackedCourseIds || [])].sort((a, b) => a - b).join(',');
+      const trackedCoursesChanged = currentTrackedKey !== activeSyncTrackedKeyRef.current;
       const recordingsActuallyRan =
         activeScope === 'recordings' || (activeScope === 'all' && activePanoptoEnabled);
-      const recordingsCovered = !panoptoJustEnabled && recordingsActuallyRan;
-      const assignmentsCovered = activeScope === 'all' || activeScope === 'assignments';
-      const allCovered = activeScope === 'all' && !panoptoJustEnabled;
+      const recordingsCovered = !panoptoJustEnabled && !panoptoDateChanged && !trackedCoursesChanged && recordingsActuallyRan;
+      const assignmentsCovered = !trackedCoursesChanged && (activeScope === 'all' || activeScope === 'assignments');
+      const allCovered = activeScope === 'all' && !panoptoJustEnabled && !panoptoDateChanged && !trackedCoursesChanged;
 
       const isCovered =
         requestedScope === 'recordings'
@@ -733,6 +740,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     lastProgressEmitRef.current = { ts: 0, stage: '', percent: -1 };
     activeSyncScopeRef.current = scope;
     activeSyncPanoptoEnabledRef.current = settingsRef.current.panoptoEnabled;
+    activeSyncPanoptoFromDateRef.current = settingsRef.current.panoptoSyncFromDate ?? null;
+    activeSyncTrackedKeyRef.current = [...(settingsRef.current.trackedCourseIds || [])].sort((a, b) => a - b).join(',');
 
     const runPromise = (async () => {
       setIsSyncing(true);
@@ -884,7 +893,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           }
           if (syncedSettings.keepSessionsAlive) {
             lastKeepAliveRunRef.current = Date.now();
-            void keepMobileSessionsAlive({ target: 'all' }).catch(() => {});
+            void keepMobileSessionsAlive({
+              target: 'all',
+              sampleCourseId: syncedSettings.trackedCourseIds?.[0],
+            }).catch(() => {});
           }
           registerBackgroundSyncTask().catch(() => {});
           triggerSync({ manual: false }).catch(() => {});
@@ -1696,6 +1708,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const disconnectAccount = useCallback(async (): Promise<void> => {
     // Invalidate any in-flight sync so it discards stale results upon resolving
     sessionGenerationRef.current += 1;
+    invalidateActiveSyncSession();
     activeSyncPromiseRef.current = null;
     activeSyncScopeRef.current = null;
     pendingSyncScopeRef.current = null;

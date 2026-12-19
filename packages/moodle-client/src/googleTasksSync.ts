@@ -114,7 +114,7 @@ export async function syncAssignmentsToGoogleTasks(
     do {
       let url = `https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks?showHidden=true&maxResults=100`;
       if (pageToken) {
-        url += `&pageToken=${pageToken}`;
+        url += `&pageToken=${encodeURIComponent(pageToken)}`;
       }
       const response = await fetch(url, {
         headers: {
@@ -336,7 +336,7 @@ export async function syncAssignmentsToGoogleTasks(
           Boolean(matchedTask.notes) &&
           (matchedTask.notes!.includes(`Noodle:uid:${assignUid}`) ||
             matchedTask.notes!.includes(tag) ||
-            matchedTask.notes!.includes(`tautracker:assignId:${assign.id}`));
+            (assign.activityType !== 'quiz' && matchedTask.notes!.includes(`tautracker:assignId:${assign.id}`)));
 
         if (!hasMatchingTag) {
           patchBody.notes = notes;

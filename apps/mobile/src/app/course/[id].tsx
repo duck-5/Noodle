@@ -31,9 +31,11 @@ import {
   collapseRecurringMeetings,
   doesRecordingMatchStaffEntries,
   extractPanoptoFolderId,
+  filterPanoptoRecordingsByStartDate,
   formatFileSize,
   formatRecordingDuration,
   formatSafeCourseDisplayName,
+  getActivityUid,
   getZoomMeetingKey,
   hasGracePeriod,
   isActivityCompleted,
@@ -666,22 +668,27 @@ export default function CourseDetailScreen() {
     [collapsedMeetings, hiddenZoomMeetings]
   );
 
-  // Panopto recordings partitioned by tracked staff hosts & manual hidden list
+  // Panopto recordings filtered by panoptoSyncFromDate and partitioned by tracked staff hosts & manual hidden list
+  const dateFilteredRecordings = useMemo(
+    () => filterPanoptoRecordingsByStartDate(aggregated.recordings, settings.panoptoSyncFromDate),
+    [aggregated.recordings, settings.panoptoSyncFromDate]
+  );
+
   const partitionedRecordings = useMemo(
     () =>
       partitionPanoptoRecordingsByTrackedHosts(
-        aggregated.recordings,
+        dateFilteredRecordings,
         courseStaffEntries,
         hiddenRecordings
       ),
-    [aggregated.recordings, courseStaffEntries, hiddenRecordings]
+    [dateFilteredRecordings, courseStaffEntries, hiddenRecordings]
   );
 
   const watchedRecSet = useMemo(() => new Set(watchedRecordings), [watchedRecordings]);
   const hiddenRecSet = useMemo(() => new Set(hiddenRecordings), [hiddenRecordings]);
   const watchedCountTarget = partitionedRecordings.isFilteringActive
     ? partitionedRecordings.visible
-    : aggregated.recordings;
+    : dateFilteredRecordings;
   const watchedRecordingsCount = watchedCountTarget.filter((r) => watchedRecSet.has(r.id)).length;
 
   const panoptoCourseUrl = useMemo(() => {
@@ -1725,6 +1732,7 @@ export default function CourseDetailScreen() {
                           backgroundColor: theme.background,
                           borderColor: theme.border,
                           flexDirection: rowDir,
+                          alignSelf: isRtl ? 'flex-end' : 'flex-start',
                           opacity: pressed ? 0.75 : 1,
                         },
                       ]}
@@ -2319,7 +2327,7 @@ export default function CourseDetailScreen() {
             ) : null}
 
             {/* Recordings List */}
-            {aggregated.recordings.length === 0 ? (
+            {dateFilteredRecordings.length === 0 ? (
               <Text style={[styles.emptyMiniText, { color: theme.textSecondary, textAlign }]}>
                 {isRtl
                   ? 'לא נמצאו הקלטות Panopto עבור קורס זה.'
@@ -2338,6 +2346,7 @@ export default function CourseDetailScreen() {
                           backgroundColor: theme.background,
                           borderColor: theme.border,
                           flexDirection: rowDir,
+                          alignSelf: isRtl ? 'flex-end' : 'flex-start',
                           opacity: pressed ? 0.75 : 1,
                         },
                       ]}
@@ -3275,7 +3284,13 @@ export default function CourseDetailScreen() {
 
       <AssignmentDetailSheet
         visible={Boolean(selectedAssignment)}
-        assignment={selectedAssignment}
+        assignment={
+          selectedAssignment
+            ? aggregated.assignments.find(
+                (a) => (a.uid || getActivityUid(a)) === (selectedAssignment.uid || getActivityUid(selectedAssignment))
+              ) || selectedAssignment
+            : null
+        }
         courseColor={courseColor}
         courseDisplayName={courseDisplayName}
         onClose={() => setSelectedAssignment(null)}
@@ -3754,7 +3769,6 @@ const styles = StyleSheet.create({
   drawerToggleBtn: {
     alignItems: 'center',
     gap: 6,
-    alignSelf: 'flex-start',
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 8,

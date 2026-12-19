@@ -190,6 +190,7 @@ export async function getTrackedCourseIds(): Promise<number[]> {
 }
 
 let settingsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let settingsWriteChain: Promise<void> = Promise.resolve();
 
 function scheduleSettingsSyncBroadcast() {
   if (settingsSyncTimer) {
@@ -197,7 +198,10 @@ function scheduleSettingsSyncBroadcast() {
   }
   settingsSyncTimer = setTimeout(() => {
     settingsSyncTimer = null;
-    browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(() => {});
+    browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+      browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(() => {});
+    });
   }, 600);
 }
 
@@ -316,41 +320,46 @@ export async function getSettings(): Promise<ExtensionSettings> {
   return merged;
 }
 
-export async function setSettings(settings: Partial<ExtensionSettings>, skipSync = false): Promise<void> {
-  const current = await getSettings();
-  const merged = { ...current, ...settings };
-  await browser.storage.local.set({ settings_local: merged }).catch(() => {});
-  const syncPayload: Partial<ExtensionSettings> = { ...merged };
-  delete syncPayload.keepSessionsAlive;
-  try {
-    await browser.storage.sync.set({ settings: syncPayload });
-  } catch (e) {
-    // storage.sync has a small per-item quota (8 KB in Chromium). Growing lists such as
-    // watchedRecordings / completedAssignments can exceed it. If the write fails, drop the
-    // stale sync copy so it can't shadow the fresh local copy in getSettings(); cross-device
-    // sync still happens through the Moodle NOODLE_SYNC_DATA store.
-    console.warn('[storage] storage.sync settings write failed (quota?); using local copy only.', e);
-    await browser.storage.sync.remove('settings').catch(() => {});
-  }
-  
-  if (!skipSync) {
-    // Only update timestamps for keys whose value actually changed (skip machine-local keys)
-    const timestamps = await getSettingsTimestamps();
-    const now = Date.now();
-    let changed = false;
-    for (const [key, val] of Object.entries(settings)) {
-      if (key === 'keepSessionsAlive') continue;
-      const prevVal = (current as unknown as Record<string, unknown>)[key];
-      if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
-        timestamps[key] = now;
-        changed = true;
+export function setSettings(settings: Partial<ExtensionSettings>, skipSync = false): Promise<void> {
+  const run = async () => {
+    const current = await getSettings();
+    const merged = { ...current, ...settings };
+    await browser.storage.local.set({ settings_local: merged }).catch(() => {});
+    const syncPayload: Partial<ExtensionSettings> = { ...merged };
+    delete syncPayload.keepSessionsAlive;
+    try {
+      await browser.storage.sync.set({ settings: syncPayload });
+    } catch (e) {
+      // storage.sync has a small per-item quota (8 KB in Chromium). Growing lists such as
+      // watchedRecordings / completedAssignments can exceed it. If the write fails, drop the
+      // stale sync copy so it can't shadow the fresh local copy in getSettings(); cross-device
+      // sync still happens through the Moodle NOODLE_SYNC_DATA store.
+      console.warn('[storage] storage.sync settings write failed (quota?); using local copy only.', e);
+      await browser.storage.sync.remove('settings').catch(() => {});
+    }
+
+    if (!skipSync) {
+      // Only update timestamps for keys whose value actually changed (skip machine-local keys)
+      const timestamps = await getSettingsTimestamps();
+      const now = Date.now();
+      let changed = false;
+      for (const [key, val] of Object.entries(settings)) {
+        if (key === 'keepSessionsAlive') continue;
+        const prevVal = (current as unknown as Record<string, unknown>)[key];
+        if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
+          timestamps[key] = now;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await setSettingsTimestamps(timestamps);
+        scheduleSettingsSyncBroadcast();
       }
     }
-    if (changed) {
-      await setSettingsTimestamps(timestamps);
-      scheduleSettingsSyncBroadcast();
-    }
-  }
+  };
+  const next = settingsWriteChain.then(run, run);
+  settingsWriteChain = next;
+  return next;
 }
 
 export function getGoogleOAuthRedirectUrl(): string {

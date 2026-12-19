@@ -471,8 +471,9 @@ export function CourseStaffHostColumnCell({
 
     const existingIdx = entries.findIndex(
       (e) =>
-        (norm && normalizePersonName(e.panoptoName) === norm) ||
-        (moodleNorm && e.moodleName && normalizePersonName(e.moodleName) === moodleNorm)
+        e.role === role &&
+        ((norm && normalizePersonName(e.panoptoName) === norm) ||
+          (moodleNorm && e.moodleName && normalizePersonName(e.moodleName) === moodleNorm))
     );
 
     const nextEntry: CoursePanoptoStaffEntry = {

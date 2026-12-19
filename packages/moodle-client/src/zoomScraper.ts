@@ -574,7 +574,11 @@ export async function scrapeZoomMeetings(
     }
     const res = await fetch(`${wsBaseUrl}?${urlParams.toString()}`);
     if (!res.ok) throw new Error(`Moodle WS API failed: ${res.statusText}`);
-    return res.json();
+    const data = await res.json();
+    if (data && typeof data === 'object' && ('exception' in data || 'errorcode' in data)) {
+      throw new Error(data.message || data.errorcode || 'Moodle WS API error');
+    }
+    return data;
   };
 
   const siteInfo = await apiCall('core_webservice_get_site_info', {});
@@ -705,7 +709,13 @@ export function parseZoomHumanDateTime(rawStr: string, referenceDate: Date = new
       const meridiem = dateMatch[6]?.toLowerCase();
       if (meridiem === 'pm' && hours < 12) hours += 12;
       if (meridiem === 'am' && hours === 12) hours = 0;
-      return new Date(year, monthIdx, day, hours, minutes, 0, 0);
+      const candidate = new Date(year, monthIdx, day, hours, minutes, 0, 0);
+      if (!dateMatch[3] && monthIdx === 0 && referenceDate.getMonth() === 11) {
+        candidate.setFullYear(year + 1);
+      } else if (!dateMatch[3] && monthIdx === 11 && referenceDate.getMonth() === 0) {
+        candidate.setFullYear(year - 1);
+      }
+      return candidate;
     }
   }
 
@@ -872,7 +882,7 @@ export function normalizeZoomStartTime(
   // strip the timestamp so an old finished session doesn't show a stale hour on the room card.
   const durationMinutes = Number(m.duration) > 0 ? Number(m.duration) : 120;
   const endTimeMs = timeMs + durationMinutes * 60 * 1000;
-  if (!isUpcoming && endTimeMs + 60 * 60 * 1000 < referenceDate.getTime()) {
+  if (!isUpcoming && endTimeMs + 3 * 60 * 60 * 1000 < referenceDate.getTime()) {
     return undefined;
   }
 
@@ -959,7 +969,7 @@ export async function scrapeZoomMeetingsWithToken(
   if (targetCmid && (modname !== 'lti' || !endpoint)) {
     try {
       const viewUrl = `${cleanBaseUrl}/mod/${modname}/view.php?id=${targetCmid}`;
-      const viewRes = await mfetch(zoomJar, viewUrl, reqOpts);
+      const { response: viewRes } = await mfetchFollow(zoomJar, viewUrl, reqOpts);
       if (viewRes.ok) {
         const viewHtml = await viewRes.text();
 
@@ -1002,7 +1012,7 @@ export async function scrapeZoomMeetingsWithToken(
           try {
             const rawSrc = decodeHTMLEntities(iframeMatch[1]);
             const iframeUrl = rawSrc.startsWith('http') ? rawSrc : new URL(rawSrc, viewUrl).href;
-            const iframeRes = await mfetch(zoomJar, iframeUrl, reqOpts);
+            const { response: iframeRes } = await mfetchFollow(zoomJar, iframeUrl, reqOpts);
             if (iframeRes.ok) {
               const iframeHtml = await iframeRes.text();
 
@@ -1050,7 +1060,7 @@ export async function scrapeZoomMeetingsWithToken(
   if (!endpoint && modname === 'lti' && targetCmid) {
     try {
       const launchUrl = `${cleanBaseUrl}/mod/lti/launch.php?id=${targetCmid}&triggerview=0`;
-      const launchRes = await mfetch(zoomJar, launchUrl, reqOpts);
+      const { response: launchRes } = await mfetchFollow(zoomJar, launchUrl, reqOpts);
       if (launchRes.ok) {
         const launchHtml = await launchRes.text();
         const launchTableMeetings = extractZoomMeetingsFromHtml(launchHtml);
@@ -1072,7 +1082,7 @@ export async function scrapeZoomMeetingsWithToken(
   if (endpoint) {
     let zoomHtml = '';
     try {
-      const zoomRes = await mfetch(zoomJar, endpoint, {
+      const { response: zoomRes } = await mfetchFollow(zoomJar, endpoint, {
         ...reqOpts,
         method: 'POST',
         headers: {

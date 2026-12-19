@@ -223,8 +223,18 @@ export function extractPanoptoFromCourseHtml(
     }
   }
 
-  // Also scan raw text / attributes for folderID=... and Viewer.aspx?id=... in case they are embedded in scripts/iframes/data-attributes
-  const decodedHtml = fullyDecodeUrl(html);
+  // Also scan raw text / attributes for folderID=... and Viewer.aspx?id=... in case they are embedded in scripts/iframes/data-attributes.
+  // Decode only safe percent-encoded URL characters so unrelated literal "%" (e.g. "100%") cannot abort HTML decoding.
+  let decodedHtml = decodeHTMLEntities(html);
+  for (let pass = 0; pass < 2; pass++) {
+    decodedHtml = decodedHtml.replace(/%(?:2[0-9a-fA-F]|3[0-9a-fA-F]|5[bBdD]|7[bBdD])/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    });
+  }
   const rawFolderRegex =
     /folderID\s*=\s*(?:["']|%22)?([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})/gi;
   while ((match = rawFolderRegex.exec(decodedHtml)) !== null) {
@@ -2223,6 +2233,7 @@ export async function ensurePanoptoAuthenticated(
   };
 
   const followSsoChain = async (startUrl: string): Promise<boolean> => {
+    const initialAspxAuth = jar?.get('.ASPXAUTH');
     try {
       let { response: currentRes, finalUrl: currentUrl } = await panoptoFetchFollow(
         startUrl,
@@ -2270,7 +2281,11 @@ export async function ensurePanoptoAuthenticated(
         html = await currentRes.text();
       }
 
-      return currentRes.ok && isPanoptoUrl(currentUrl);
+      const currentAspxAuth = jar?.get('.ASPXAUTH');
+      if (currentAspxAuth && currentAspxAuth !== initialAspxAuth) {
+        return true;
+      }
+      return currentRes.ok && isPanoptoUrl(currentUrl) && !/\/Auth\/Login\.aspx/i.test(currentUrl);
     } catch {
       return false;
     }
@@ -2862,42 +2877,53 @@ export async function fetchPanoptoFolderSessions(
   const canonicalFolderUrl = buildPanoptoFolderUrl(cleanFolderId, cleanBase);
   const apiUrl = `${cleanBase}/Panopto/Services/Data.svc/GetSessions`;
 
-  const payload = {
-    queryParameters: {
-      query: null,
-      sortColumn: 1,
-      sortAscending: false,
-      maxResults: 250,
-      page: 0,
-      startDate: null,
-      endDate: null,
-      folderID: cleanFolderId,
-      bookmarked: false,
-      getFolderData: true,
-      isSharedWithMe: false,
-      includePlaylists: true,
-    },
-  };
-
   const subfolderIds: string[] = [];
+  const allRawRecordings: PanoptoRecording[] = [];
+  const PAGE_SIZE = 250;
+  const MAX_PAGES = 4;
 
   try {
-    const res = await panoptoFetch(
-      apiUrl,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json; charset=UTF-8',
-          Accept: 'application/json, text/javascript, */*; q=0.01',
-          'X-Requested-With': 'XMLHttpRequest',
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const payload = {
+        queryParameters: {
+          query: null,
+          sortColumn: 1,
+          sortAscending: false,
+          maxResults: PAGE_SIZE,
+          page,
+          startDate: null,
+          endDate: null,
+          folderID: cleanFolderId,
+          bookmarked: false,
+          getFolderData: page === 0,
+          isSharedWithMe: false,
+          includePlaylists: true,
         },
-        body: JSON.stringify(payload),
-      },
-      jar,
-      requestOptions
-    );
+      };
+      const res = await panoptoFetch(
+        apiUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            Accept: 'application/json, text/javascript, */*; q=0.01',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify(payload),
+        },
+        jar,
+        requestOptions
+      );
 
-    if (res.ok) {
+      if (!res.ok) {
+        if (page === 0) {
+          console.warn(
+            `[Panopto] Data.svc/GetSessions HTTP ${res.status} for folder ${cleanFolderId} (${courseName})`
+          );
+        }
+        break;
+      }
+
       const data = await res.json();
       const resultsList: any[] = data?.d?.Results || data?.Results || [];
       const rawSubfolders: any[] = data?.d?.Subfolders || data?.Subfolders || [];
@@ -2910,81 +2936,86 @@ export async function fetchPanoptoFolderSessions(
         }
       }
 
-      if (Array.isArray(resultsList) && resultsList.length > 0) {
-        const rawRecordings: PanoptoRecording[] = [];
-        for (let idx = 0; idx < resultsList.length; idx++) {
-          const item = resultsList[idx];
-          const title = String(item.SessionName || item.Name || '').trim();
-          const vidId =
-            String(item.DeliveryID || item.SessionID || item.Id || '').trim() ||
-            extractPanoptoDeliveryId(String(item.ViewerUrl || item.EmbedUrl || '')) ||
-            '';
-          const recordingUrl =
-            item.ViewerUrl ||
-            item.EmbedUrl ||
-            (vidId ? buildPanoptoViewerUrl(vidId, cleanBase) : buildPanoptoFolderUrl(cleanFolderId, cleanBase));
-          const rawDate = item.StartTime || item.Date || item.CreatedDate || '';
-          const publishedDate = parsePanoptoDate(rawDate);
-          const durationSeconds = typeof item.Duration === 'number' ? item.Duration : undefined;
-          const host = extractPanoptoHostFromAbstract(
-            item.Abstract ?? item.Description,
-            item.Host ?? item.HostName ?? item.Presenter ?? item.Creator
+      if (!Array.isArray(resultsList) || resultsList.length === 0) {
+        if (page === 0) {
+          console.log(
+            `[Panopto] Data.svc/GetSessions for folder ${cleanFolderId} (${courseName}) returned 0 direct sessions (subfolders: ${subfolderIds.length})`
           );
-          const classified = classifyRecordingWithSource(title, {
-            ...classificationOptions,
-            host,
-          });
-
-          rawRecordings.push({
-            id: vidId || `${cleanFolderId}:${publishedDate || idx}:${title}`,
-            title,
-            recordingUrl,
-            publishedDate,
-            type: classified.type,
-            host,
-            classificationSource: classified.source,
-            courseId,
-            courseName,
-            folderId: cleanFolderId,
-            folderUrl: canonicalFolderUrl,
-            durationSeconds,
-          });
         }
-        const filtered = filterAndDeduplicateRecordings(rawRecordings, classificationOptions);
-        console.log(
-          `[Panopto] Data.svc/GetSessions for folder ${cleanFolderId} (${courseName}): ${resultsList.length} raw (${rawRecordings.map(r => `"${r.title}"`).join(', ')}) -> ${filtered.length} valid recordings (subfolders: ${subfolderIds.length})`
-        );
-        if (filtered.length > 0 && (depth > 0 || subfolderIds.length === 0)) {
-          return filtered;
-        }
-        if (filtered.length > 0 && depth === 0 && subfolderIds.length > 0) {
-          const childBatches = await panoptoBatchPromises(
-            subfolderIds.slice(0, 8),
-            4,
-            (sfId) =>
-              fetchPanoptoFolderSessions(
-                sfId,
-                courseId,
-                courseName,
-                cleanBase,
-                jar,
-                depth + 1,
-                classificationOptions,
-                requestOptions
-              )
-          );
-          const childRecordings: PanoptoRecording[] = [...filtered, ...childBatches.flat()];
-          return filterAndDeduplicateRecordings(childRecordings, classificationOptions);
-        }
-      } else {
-        console.log(
-          `[Panopto] Data.svc/GetSessions for folder ${cleanFolderId} (${courseName}) returned 0 direct sessions (subfolders: ${subfolderIds.length})`
-        );
+        break;
       }
-    } else {
-      console.warn(
-        `[Panopto] Data.svc/GetSessions HTTP ${res.status} for folder ${cleanFolderId} (${courseName})`
+
+      for (let idx = 0; idx < resultsList.length; idx++) {
+        const item = resultsList[idx];
+        const title = String(item.SessionName || item.Name || '').trim();
+        const vidId =
+          String(item.DeliveryID || item.SessionID || item.Id || '').trim() ||
+          extractPanoptoDeliveryId(String(item.ViewerUrl || item.EmbedUrl || '')) ||
+          '';
+        const recordingUrl =
+          item.ViewerUrl ||
+          item.EmbedUrl ||
+          (vidId ? buildPanoptoViewerUrl(vidId, cleanBase) : buildPanoptoFolderUrl(cleanFolderId, cleanBase));
+        const rawDate = item.StartTime || item.Date || item.CreatedDate || '';
+        const publishedDate = parsePanoptoDate(rawDate);
+        const durationSeconds = typeof item.Duration === 'number' ? item.Duration : undefined;
+        const host = extractPanoptoHostFromAbstract(
+          item.Abstract ?? item.Description,
+          item.Host ?? item.HostName ?? item.Presenter ?? item.Creator
+        );
+        const classified = classifyRecordingWithSource(title, {
+          ...classificationOptions,
+          host,
+        });
+
+        allRawRecordings.push({
+          id: vidId || `${cleanFolderId}:${publishedDate || page * PAGE_SIZE + idx}:${title}`,
+          title,
+          recordingUrl,
+          publishedDate,
+          type: classified.type,
+          host,
+          classificationSource: classified.source,
+          courseId,
+          courseName,
+          folderId: cleanFolderId,
+          folderUrl: canonicalFolderUrl,
+          durationSeconds,
+        });
+      }
+
+      if (resultsList.length < PAGE_SIZE) {
+        break;
+      }
+    }
+
+    if (allRawRecordings.length > 0) {
+      const filtered = filterAndDeduplicateRecordings(allRawRecordings, classificationOptions);
+      console.log(
+        `[Panopto] Data.svc/GetSessions for folder ${cleanFolderId} (${courseName}): ${allRawRecordings.length} raw (${allRawRecordings.map(r => `"${r.title}"`).join(', ')}) -> ${filtered.length} valid recordings (subfolders: ${subfolderIds.length})`
       );
+      if (filtered.length > 0 && (depth > 0 || subfolderIds.length === 0)) {
+        return filtered;
+      }
+      if (filtered.length > 0 && depth === 0 && subfolderIds.length > 0) {
+        const childBatches = await panoptoBatchPromises(
+          subfolderIds.slice(0, 16),
+          4,
+          (sfId) =>
+            fetchPanoptoFolderSessions(
+              sfId,
+              courseId,
+              courseName,
+              cleanBase,
+              jar,
+              depth + 1,
+              classificationOptions,
+              requestOptions
+            )
+        );
+        const childRecordings: PanoptoRecording[] = [...filtered, ...childBatches.flat()];
+        return filterAndDeduplicateRecordings(childRecordings, classificationOptions);
+      }
     }
   } catch (err) {
     console.warn(`[Panopto] Data.svc/GetSessions error for folder ${cleanFolderId}:`, err);
@@ -2994,7 +3025,7 @@ export async function fetchPanoptoFolderSessions(
   // traverse one level of subfolders discovered via Data.svc/GetSessions
   if (depth === 0 && subfolderIds.length > 0) {
     const childBatches = await panoptoBatchPromises(
-      subfolderIds.slice(0, 8),
+      subfolderIds.slice(0, 16),
       4,
       (sfId) =>
         fetchPanoptoFolderSessions(
@@ -3150,39 +3181,47 @@ export function normalizeTauCourseIdentifiers(courseInfo: {
 } {
   let rawDigits = '';
 
-  // 1. Prefer numeric Moodle courseId directly if it is a 7-10 digit TAU course ID (e.g. 321213001 -> 0321213001)
-  const idStr = courseInfo.courseId !== undefined ? String(courseInfo.courseId).trim() : '';
-  if (/^\d{7,10}$/.test(idStr)) {
-    rawDigits = idStr;
+  // 1. Prefer explicit TAU course codes in courseCode / displayName / fullName BEFORE Moodle's internal numeric courseId
+  const candidates = [
+    courseInfo.courseCode || '',
+    courseInfo.displayName || '',
+    courseInfo.fullName || '',
+  ];
+
+  // First pass: look for a full 10-digit (0XXXXXXXXX) or dashed 8/10-digit TAU course code
+  for (const c of candidates) {
+    const dashedMatch = c.match(/(0\d{3}[-\s.]\d{4}(?:[-\s.]\d{2})?|\b\d{4}[-\s.]\d{4}(?:[-\s.]\d{2})?)/);
+    if (dashedMatch) {
+      rawDigits = dashedMatch[1].replace(/\D/g, '');
+      break;
+    }
+    const tenDigitZero = c.match(/(0\d{9})(?!\d)/);
+    if (tenDigitZero) {
+      rawDigits = tenDigitZero[1];
+      break;
+    }
   }
 
-  // 2. Otherwise extract from courseCode / displayName / fullName
+  // Second pass: 8-digit 0-prefixed code or standalone 7-10 digit numeric token
   if (!rawDigits) {
-    const candidates = [
-      courseInfo.courseCode || '',
-      courseInfo.displayName || '',
-      courseInfo.fullName || '',
-      idStr,
-    ];
-
     for (const c of candidates) {
-      // Match TAU course codes starting with 0 even if glued after a Hebrew numeral (e.g. "תוכנה 10368215799")
-      const zeroPrefixedMatch = c.match(/(0\d{3}[-\s.]?\d{4}(?:[-\s.]?\d{2})?)/);
-      if (zeroPrefixedMatch) {
-        rawDigits = zeroPrefixedMatch[1].replace(/\D/g, '');
+      const eightDigitZero = c.match(/(0\d{7})(?!\d)/);
+      if (eightDigitZero) {
+        rawDigits = eightDigitZero[1];
         break;
       }
-      const tokenMatch = c.match(/\b(\d{4}[-\s.]?\d{4}(?:[-\s.]?\d{2})?|\d{7,10})\b/);
+      const tokenMatch = c.match(/\b(\d{7,10})\b/);
       if (tokenMatch) {
-        rawDigits = tokenMatch[1].replace(/\D/g, '');
-        break;
-      }
-      const allDigits = c.replace(/\D/g, '');
-      if (allDigits.length >= 7) {
-        rawDigits = allDigits;
+        rawDigits = tokenMatch[1];
         break;
       }
     }
+  }
+
+  // 2. Fallback to Moodle's numeric courseId if it resembles a 7-10 digit TAU course ID
+  const idStr = courseInfo.courseId !== undefined ? String(courseInfo.courseId).trim() : '';
+  if (!rawDigits && /^\d{7,10}$/.test(idStr)) {
+    rawDigits = idStr;
   }
 
   if (rawDigits.length === 9 || rawDigits.length === 7) {
@@ -3246,6 +3285,12 @@ export async function discoverCourseFolderFromBrowse(
 
   const matchesCourseFolder = (folderName: string): boolean => {
     if (!folderName) return false;
+    const expectedYearMatch = String(courseInfo.year || '').match(/\b(20\d{2})\b/);
+    const folderYearMatch = folderName.match(/-\s*(20\d{2})\s*-|\b(20\d{2})\b/);
+    const folderYear = folderYearMatch ? (folderYearMatch[1] || folderYearMatch[2]) : '';
+    if (expectedYearMatch && folderYear && folderYear !== expectedYearMatch[1]) {
+      return false;
+    }
     const normFolderDigits = folderName.replace(/\D/g, '');
     if (full10Digits && normFolderDigits.includes(full10Digits)) return true;
     if (wildcard99Digits && normFolderDigits.includes(wildcard99Digits)) return true;
@@ -3299,7 +3344,7 @@ export async function discoverCourseFolderFromBrowse(
         for (const sf of rawSubfolders) {
           const id = String(sf?.ID || sf?.Id || sf?.FolderID || '').trim().toLowerCase();
           const name = String(sf?.Name || sf?.FolderName || '').trim();
-          if (EXACT_UUID_REGEX.test(id) && (isNumericCourseQuery || matchesCourseFolder(name))) {
+          if (EXACT_UUID_REGEX.test(id) && matchesCourseFolder(name)) {
             console.log(`[Panopto][Tier 3 - Data.svc Search] Matched subfolder "${name}" (${id}) for query="${q}"`);
             return id;
           }
@@ -3316,7 +3361,7 @@ export async function discoverCourseFolderFromBrowse(
           const folderName = String(
             item?.FolderName || item?.SessionGroupLongName || item?.ContextName || ''
           ).trim();
-          if (EXACT_UUID_REGEX.test(folderId) && (isNumericCourseQuery || matchesCourseFolder(folderName))) {
+          if (EXACT_UUID_REGEX.test(folderId) && (matchesCourseFolder(folderName) || (!folderName && isNumericCourseQuery))) {
             console.log(
               `[Panopto][Tier 3 - Data.svc Search] Matched session folder "${folderName || q}" (${folderId}) for query="${q}"`
             );
@@ -3325,10 +3370,14 @@ export async function discoverCourseFolderFromBrowse(
         }
 
         // If Data.svc/GetSessions returned sessions for a numeric course code query without FolderID on the row,
-        // resolve the parent folder UUID via DeliveryInfo.aspx on the first session's DeliveryID
+        // verify any present folder/context name and resolve the parent folder UUID via DeliveryInfo.aspx
         if (isNumericCourseQuery) {
+          const verifiedItem = rawResults.find((item) => {
+            const fname = String(item?.FolderName || item?.SessionGroupLongName || item?.ContextName || '').trim();
+            return !fname || matchesCourseFolder(fname);
+          });
           const firstDeliveryId = String(
-            rawResults[0]?.DeliveryID || rawResults[0]?.SessionID || rawResults[0]?.Id || ''
+            verifiedItem?.DeliveryID || verifiedItem?.SessionID || verifiedItem?.Id || ''
           ).trim();
           if (firstDeliveryId) {
             const resolvedFromDelivery = await resolveFolderIdFromDelivery(firstDeliveryId, cleanBase, jar, requestOptions);

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -312,16 +312,18 @@ export default function RecordingsScreen() {
 
   // Partition per course using partitionPanoptoRecordingsByTrackedHosts
   const { hiddenByHostSet } = useMemo(() => {
-    const byCourse = new Map<number, PanoptoRecording[]>();
+    const byCourse = new Map<string, PanoptoRecording[]>();
     for (const rec of sortedRecordings) {
-      const list = byCourse.get(rec.courseId);
+      const key = `${rec.courseId}::${rec.sourceCourseId ?? ''}`;
+      const list = byCourse.get(key);
       if (list) list.push(rec);
-      else byCourse.set(rec.courseId, [rec]);
+      else byCourse.set(key, [rec]);
     }
 
     const hostHidden = new Set<string>();
-    for (const [cid, list] of byCourse.entries()) {
-      const staffEntries = resolveStaffEntries(cid);
+    for (const [, list] of byCourse.entries()) {
+      const sample = list[0];
+      const staffEntries = resolveStaffEntries(sample.courseId, sample.sourceCourseId);
       const partitioned = partitionPanoptoRecordingsByTrackedHosts(
         list,
         staffEntries,
@@ -354,6 +356,15 @@ export default function RecordingsScreen() {
       a.displayName.localeCompare(b.displayName)
     );
   }, [sortedRecordings, resolveCourseName]);
+
+  useEffect(() => {
+    if (
+      selectedCourseId !== 'all' &&
+      !courseFilterOptions.some((opt) => opt.courseId === selectedCourseId)
+    ) {
+      setSelectedCourseId('all');
+    }
+  }, [selectedCourseId, courseFilterOptions]);
 
   const baseMatchedRecordings = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();

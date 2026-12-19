@@ -2589,6 +2589,40 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       expect(ok).toBe(true);
       expect(seenUrls.some((u) => u.includes('instance=Moodle2026') && u.includes('AllowBounce=true'))).toBe(true);
     });
+
+    it('rejects unrelated numeric-search Panopto folders whose FolderName does not match the course and handles CSS % in HTML', async () => {
+      const htmlWithCssPercent = `
+        <div style="width: 100%">
+          <script>var u = "https://tau.cloud.panopto.eu/Panopto/Pages/Sessions/List.aspx#folderID=%22aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%22";</script>
+        </div>
+      `;
+      const extracted = extractPanoptoFromCourseHtml(htmlWithCssPercent);
+      expect(extracted.folderIds).toContain('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+
+      global.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            d: {
+              Results: [
+                {
+                  DeliveryID: '99999999-9999-9999-9999-999999999999',
+                  FolderID: 'ffffffff-1111-2222-3333-444444444444',
+                  FolderName: '0368999901 - Completely Different Course',
+                  SessionName: 'Mentions 0368111801 in transcript',
+                },
+              ],
+              Subfolders: [],
+            },
+          }),
+          { status: 200 }
+        )) as any;
+
+      const wrongMatch = await discoverCourseFolderFromBrowse({
+        courseCode: '0368111801',
+        fullName: 'Algorithms',
+      });
+      expect(wrongMatch).toBeNull();
+    });
   });
 });
 

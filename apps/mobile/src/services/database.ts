@@ -1097,9 +1097,12 @@ export function saveSyncResultToDatabase(
         : getPreference('panopto_enabled') === 'true';
 
     const errorsList = Array.isArray(result.errors) ? result.errors : [];
-    const hasPanoptoError = errorsList.some((e) =>
-      /panopto/i.test(`${e?.context || ''} ${e?.message || ''}`)
-    );
+    const hasGlobalPanoptoAuthError = errorsList.some((e) => {
+      const ctx = String(e?.context || '');
+      const msg = String(e?.message || '');
+      return ctx === 'Panopto Authentication' || (/panopto/i.test(ctx) && /sign-in required/i.test(msg));
+    });
+    const failedPanoptoCourseIds = new Set<number>();
     const hasAssignmentFetchError = errorsList.some((e) =>
       /processing assignments|processing quizzes|mod_assign_get_assignments|mod_quiz_get_quizzes/i.test(
         `${e?.context || ''} ${e?.message || ''}`
@@ -1120,11 +1123,14 @@ export function saveSyncResultToDatabase(
       let errCourseId: number | undefined =
         typeof errWithCourse?.courseId === 'number' ? errWithCourse.courseId : undefined;
       if (errCourseId === undefined) {
-        const match = `${ctx} ${msg}`.match(/course[\s_:#-]*(\d+)/i);
+        const match = `${ctx} ${msg}`.match(/course[\s_:#-]*(\d+)/i) || `${ctx} ${msg}`.match(/\(id:\s*(\d+)\)/i);
         if (match && match[1]) {
           const parsed = Number(match[1]);
           if (Number.isFinite(parsed) && parsed > 0) errCourseId = parsed;
         }
+      }
+      if (errCourseId !== undefined && /panopto/i.test(`${ctx} ${msg}`)) {
+        failedPanoptoCourseIds.add(errCourseId);
       }
       if (
         errCourseId !== undefined &&
@@ -1220,7 +1226,7 @@ export function saveSyncResultToDatabase(
           if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
             memTables.files = memTables.files.filter((f) => f.course_moodle_id !== cid);
           }
-          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && !hasMeetingError) {
+          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && (!hasMeetingError || meetingCourseIds.has(cid))) {
             memTables.meetings = memTables.meetings.filter((m) => m.course_moodle_id !== cid);
           }
           if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
@@ -1268,7 +1274,8 @@ export function saveSyncResultToDatabase(
             touchRecordings &&
             Array.isArray(result.recordings) &&
             (scope === 'recordings' || isPanoptoEnabled) &&
-            !hasPanoptoError
+            !hasGlobalPanoptoAuthError &&
+            !failedPanoptoCourseIds.has(cid)
           ) {
             memTables.recordings = memTables.recordings.filter((r) => r.course_id !== cid);
           }
@@ -1394,6 +1401,9 @@ export function saveSyncResultToDatabase(
       }
 
       for (const m of touchFullCatalog ? uniqueMeetings : []) {
+        if (isFinalSync && !syncedCourseIds.has(m.courseId) && hasMeetingError) {
+          memTables.meetings = memTables.meetings.filter((x) => x.course_moodle_id !== m.courseId);
+        }
         memTables.meetings.push({
           id: nextMemId(),
           course_moodle_id: m.courseId,
@@ -1532,7 +1542,17 @@ export function saveSyncResultToDatabase(
         writeMemPref('last_synced_at', result.syncedAt);
       }
       if (Array.isArray(result.errors)) {
-        writeMemPref('last_sync_errors', JSON.stringify(result.errors));
+        const mergedErrors =
+          scope === 'all'
+            ? result.errors
+            : [
+                ...safeJsonParse<SyncError[]>(readMemPref('last_sync_errors'), []).filter((e) => {
+                  const isPan = /panopto/i.test(`${e?.context || ''} ${e?.message || ''}`);
+                  return scope === 'recordings' ? !isPan : isPan;
+                }),
+                ...result.errors,
+              ];
+        writeMemPref('last_sync_errors', JSON.stringify(mergedErrors));
       }
       return;
     }
@@ -1548,7 +1568,7 @@ export function saveSyncResultToDatabase(
           if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
             db.runSync('DELETE FROM files WHERE course_moodle_id = ?', [cid]);
           }
-          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && !hasMeetingError) {
+          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && (!hasMeetingError || meetingCourseIds.has(cid))) {
             db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
           }
           if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
@@ -1596,7 +1616,8 @@ export function saveSyncResultToDatabase(
             touchRecordings &&
             Array.isArray(result.recordings) &&
             (scope === 'recordings' || isPanoptoEnabled) &&
-            !hasPanoptoError
+            !hasGlobalPanoptoAuthError &&
+            !failedPanoptoCourseIds.has(cid)
           ) {
             db.runSync('DELETE FROM recordings WHERE course_id = ?', [cid]);
           }
@@ -1630,6 +1651,13 @@ export function saveSyncResultToDatabase(
         // Partial save: replace meetings per course so Zoom meetings never duplicate
         for (const cid of meetingCourseIds) {
           db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
+        }
+      }
+      if (isFinalSync && touchFullCatalog && hasMeetingError && meetingCourseIds.size > 0) {
+        for (const cid of meetingCourseIds) {
+          if (!syncedCourseIds.has(cid)) {
+            db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
+          }
         }
       }
 
@@ -1890,9 +1918,19 @@ export function saveSyncResultToDatabase(
         ]);
       }
       if (Array.isArray(result.errors)) {
+        const mergedErrors =
+          scope === 'all'
+            ? result.errors
+            : [
+                ...safeJsonParse<SyncError[]>(getPreference('last_sync_errors'), []).filter((e) => {
+                  const isPan = /panopto/i.test(`${e?.context || ''} ${e?.message || ''}`);
+                  return scope === 'recordings' ? !isPan : isPan;
+                }),
+                ...result.errors,
+              ];
         db.runSync('INSERT OR REPLACE INTO preferences (key, value) VALUES (?, ?)', [
           'last_sync_errors',
-          JSON.stringify(result.errors),
+          JSON.stringify(mergedErrors),
         ]);
       }
     });

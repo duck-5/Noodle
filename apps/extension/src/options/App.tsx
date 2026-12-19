@@ -74,6 +74,7 @@ import {
   mergeCachedCourseStaff,
   getSettings,
   setSettings,
+  setSettingsTimestamps,
   getMoodleCredentials,
   setMoodleCredentials,
   DEFAULT_SETTINGS,
@@ -1423,6 +1424,12 @@ export default function App() {
         }
       }
       if (msg.type === 'SYNC_COMPLETE') {
+        if (!msg.result && msg.error) {
+          setIsSyncing(false);
+          setLoading(false);
+          setSyncError(msg.error);
+          return;
+        }
         setSyncState((prev) => ({
           percent: 100,
           stage: 'complete',
@@ -1631,8 +1638,13 @@ export default function App() {
       ...(syncResult.courseStaff || {}),
     };
     const trackedSet = new Set(trackedCourseIds);
+    const applyDateCutoff = (recs: any[]) =>
+      settings?.panoptoSyncFromDate
+        ? filterPanoptoRecordingsByStartDate(recs, settings.panoptoSyncFromDate)
+        : recs;
+
     const multiPortalGroups = groupedCoursesResult.academicCourses
-      .filter((u) => u.subCourses.length > 1 && trackedSet.has(u.id))
+      .filter((u) => u.subCourses.length > 1 && u.subCourses.some((s) => trackedSet.has(s.courseId)))
       .map((u) => ({
         ...u,
         subCourses: u.subCourses.filter((s) => trackedSet.has(s.courseId)),
@@ -1643,10 +1655,12 @@ export default function App() {
         return {
           ...syncResult,
           ...(Object.keys(baseStaffMap).length > 0 ? { courseStaff: baseStaffMap } : {}),
-          recordings: reclassifyPanoptoRecordings(
-            syncResult.recordings || [],
-            settings?.coursesPanoptoStaff,
-            baseStaffMap
+          recordings: applyDateCutoff(
+            reclassifyPanoptoRecordings(
+              syncResult.recordings || [],
+              settings?.coursesPanoptoStaff,
+              baseStaffMap
+            )
           ),
         };
       }
@@ -1664,10 +1678,12 @@ export default function App() {
         return {
           ...syncResult,
           ...(Object.keys(baseStaffMap).length > 0 ? { courseStaff: baseStaffMap } : {}),
-          recordings: reclassifyPanoptoRecordings(
-            syncResult.recordings || [],
-            settings?.coursesPanoptoStaff,
-            baseStaffMap
+          recordings: applyDateCutoff(
+            reclassifyPanoptoRecordings(
+              syncResult.recordings || [],
+              settings?.coursesPanoptoStaff,
+              baseStaffMap
+            )
           ),
         };
       }
@@ -1939,8 +1955,9 @@ export default function App() {
       });
       const remoteSettings = await client.loadNoodleSettings();
       if (remoteSettings && Object.keys(remoteSettings).length > 0) {
-        // We found existing remote settings, apply them directly!
-        const updatedSettings = { ...settings } as ExtensionSettings;
+        // We found existing remote settings, apply them on top of freshly read local defaults
+        const baseLocalSettings = await getSettings();
+        const updatedSettings = { ...baseLocalSettings } as ExtensionSettings;
         let foundTrackedCourses = false;
 
         for (const [key, trackedVal] of Object.entries(remoteSettings)) {
@@ -1971,7 +1988,7 @@ export default function App() {
             remoteTimestamps[key] = (trackedVal as any).updatedAt;
           }
         }
-        await browser.storage.sync.set({ settings_timestamps: remoteTimestamps });
+        await setSettingsTimestamps(remoteTimestamps);
 
         if (foundTrackedCourses) {
           // Successfully restored, jump straight to dashboard
@@ -2644,7 +2661,7 @@ export default function App() {
   }
 
   async function handleToggleCompleted(assignmentId: number | string) {
-    if (!settings) return;
+    const latestSettings = await getSettings();
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
     const assign = rawAssignments.find(
       (x) => matchesActivityIdentifier(assignmentId, x) || x.uid === assignmentId || getActivityUid(x) === String(assignmentId) || x.id === assignmentId || x.id === Number(assignmentId)
@@ -2652,8 +2669,8 @@ export default function App() {
     const targetKey = assign ? getActivityUid(assign) : String(assignmentId);
     const isMoodleSubmitted = assign ? isMoodleActivitySubmitted(assign) : false;
 
-    const currentCompleted = settings.completedAssignments || [];
-    const currentUncompleted = settings.uncompletedAssignments || [];
+    const currentCompleted = latestSettings.completedAssignments || [];
+    const currentUncompleted = latestSettings.uncompletedAssignments || [];
 
     const isCurrentlyCompleted = isActivityCompleted(
       assign || { id: Number(assignmentId), status: 'Not submitted' },
@@ -2680,17 +2697,25 @@ export default function App() {
     }
 
     const updated = {
-      ...settings,
+      ...latestSettings,
       completedAssignments: updatedCompleted,
       uncompletedAssignments: updatedUncompleted,
     };
     setSettingsState(updated);
-    await setSettings(updated);
+    await setSettings({
+      completedAssignments: updatedCompleted,
+      uncompletedAssignments: updatedUncompleted,
+    });
 
     if (assign && assign.requiresManualCompletion && token) {
       try {
-        const instanceBaseUrl = assign.link ? new URL(assign.link).origin : undefined;
-        const client = new MoodleClient(token, instanceBaseUrl);
+        const instanceBaseUrl = assign.link
+          ? (assign.link.split('/mod/')[0] || new URL(assign.link).origin)
+          : undefined;
+        const storedSesskey = await getStoredSesskey().catch(() => null);
+        const client = new MoodleClient(token, instanceBaseUrl, {
+          sesskey: storedSesskey || undefined,
+        });
         client.updateActivityCompletionManually(assign.cmid, willBeCompleted).catch(() => { });
       } catch { }
     }
@@ -4341,6 +4366,7 @@ export default function App() {
                   <AssignmentsTab
                     assignments={assignmentsList}
                     recordings={recordingsList}
+                    trackedCourseIds={trackedCourseIds}
                     files={filesList}
                     token={token}
                     getCourseColor={getCourseColor}
@@ -4404,9 +4430,15 @@ export default function App() {
                       const updated = { ...settings, panoptoEnabled: true, panoptoSyncFromDate: normalized };
                       setSettingsState(updated);
                       await setSettings({ panoptoEnabled: true, panoptoSyncFromDate: normalized });
-                      handleManualSync(syncResult ? 'recordings' : 'all');
+                      const hasCachedFolders =
+                        Boolean(syncResult?.discoveredPanoptoFolders && Object.keys(syncResult.discoveredPanoptoFolders).length > 0);
+                      handleManualSync(syncResult && hasCachedFolders ? 'recordings' : 'all');
                     }}
-                    onRefreshRecordings={() => handleManualSync('recordings')}
+                    onRefreshRecordings={() => {
+                      const hasCachedFolders =
+                        Boolean(syncResult?.discoveredPanoptoFolders && Object.keys(syncResult.discoveredPanoptoFolders).length > 0);
+                      handleManualSync(hasCachedFolders ? 'recordings' : 'all');
+                    }}
                     isSyncing={loading || isSyncing}
                     focusedRecordingId={focusedRecordingId}
                     onClearFocusedRecording={() => setFocusedRecordingId(null)}
@@ -4549,7 +4581,9 @@ export default function App() {
                           : { panoptoEnabled: enabled }
                       );
                       if (enabled) {
-                        handleManualSync(syncResult ? 'recordings' : 'all');
+                        const hasCachedFolders =
+                          Boolean(syncResult?.discoveredPanoptoFolders && Object.keys(syncResult.discoveredPanoptoFolders).length > 0);
+                        handleManualSync(syncResult && hasCachedFolders ? 'recordings' : 'all');
                       }
                     }}
                     panoptoJustEnabled={panoptoJustEnabled}
@@ -6372,8 +6406,12 @@ function DashboardTab({
   const pendingTasks = assignments
     .filter((a) => !isActivityHidden(a, settings?.hiddenAssignments) && !a.isCompleted)
     .sort((a, b) => {
-      const aHasFuture = a.deadline && new Date(a.deadline) > now;
-      const bHasFuture = b.deadline && new Date(b.deadline) > now;
+      const aHasFuture =
+        (a.deadline && new Date(a.deadline) > now) ||
+        (a.cutoffDate && new Date(a.cutoffDate) > now);
+      const bHasFuture =
+        (b.deadline && new Date(b.deadline) > now) ||
+        (b.cutoffDate && new Date(b.cutoffDate) > now);
       if (aHasFuture && !bHasFuture) return -1;
       if (!aHasFuture && bHasFuture) return 1;
 
@@ -6383,7 +6421,13 @@ function DashboardTab({
       if (aHasNoDl && !bHasNoDl) return -1;
       if (!aHasNoDl && bHasNoDl) return 1;
 
-      const diff = new Date(a.deadline || 0).getTime() - new Date(b.deadline || 0).getTime();
+      const timeA = new Date(a.deadline || 0).getTime();
+      const timeB = new Date(b.deadline || 0).getTime();
+      // Both past due -> most recent overdue first (consistent with Course Cards & Popup)
+      if (!aHasFuture && !bHasFuture && timeA !== timeB) {
+        return timeB - timeA;
+      }
+      const diff = timeA - timeB;
       if (diff !== 0) return diff;
       return a.id - b.id;
     });
@@ -6403,7 +6447,7 @@ function DashboardTab({
       settings?.assignmentGreenDaysThreshold,
       settings?.assignmentYellowDaysThreshold,
       false,
-      selectedUpcomingTask.status
+      selectedUpcomingTask.isCompleted ? selectedUpcomingTask.status : undefined
     )
     : null;
   const selectedTaskSubjectFiles = selectedUpcomingTask
@@ -6757,12 +6801,12 @@ function DashboardTab({
                       settings?.assignmentGreenDaysThreshold,
                       settings?.assignmentYellowDaysThreshold,
                       false,
-                      task.status
+                      task.isCompleted ? task.status : undefined
                     );
 
                     return (
                       <div
-                        key={task.id}
+                        key={task.uid || getActivityUid(task)}
                         className={`queue-item ${isClosestTask ? 'closest-task-glow closest-metallic-wave' : ''} ${isExpanded ? 'is-expanded' : ''}`}
                         style={isExpanded ? { borderColor: color, boxShadow: `inset 0 0 0 1px ${color}40` } : undefined}
                         onClick={() => setExpandedUpcomingId(isExpanded ? null : task.id)}
@@ -7520,7 +7564,14 @@ function DashboardTab({
               const nextTask = pendingCourseAssigns[0];
               const nextTaskName = nextTask ? nextTask.name : t('all_caught_up');
               const nextTaskDueInfo = nextTask?.deadline
-                ? getDueTextAndClass(nextTask.deadline, lang, settings?.assignmentGreenDaysThreshold, settings?.assignmentYellowDaysThreshold, false, nextTask.status)
+                ? getDueTextAndClass(
+                    nextTask.deadline,
+                    lang,
+                    settings?.assignmentGreenDaysThreshold,
+                    settings?.assignmentYellowDaysThreshold,
+                    false,
+                    nextTask.isCompleted ? nextTask.status : undefined
+                  )
                 : null;
               const nextTaskDue = nextTaskDueInfo ? nextTaskDueInfo.deadlineText : '';
               const nextTaskColorClass = nextTaskDueInfo?.timeColorClass || '';
@@ -8125,6 +8176,7 @@ function ScheduleCalendarPane({
 function AssignmentsTab({
   assignments,
   recordings = [],
+  trackedCourseIds = [],
   files,
   token,
   getCourseColor,
@@ -8146,6 +8198,7 @@ function AssignmentsTab({
 }: {
   assignments: EnhancedAssignment[];
   recordings?: PanoptoRecording[];
+  trackedCourseIds?: number[];
   files?: CourseFile[];
   token: string | null;
   filterCourseId: number | null;
@@ -8321,9 +8374,22 @@ function AssignmentsTab({
   if (alsoShowRecordings && settings?.panoptoEnabled) {
     const watchedSet = new Set(settings?.watchedRecordings || []);
     const hiddenRecSet = new Set(settings?.hiddenRecordings || []);
-    for (const rec of recordings) {
+    const trackedRecSet = new Set(trackedCourseIds || []);
+    const dateFilteredOverlayRecs = filterPanoptoRecordingsByStartDate(
+      recordings,
+      settings?.panoptoSyncFromDate
+    );
+    for (const rec of dateFilteredOverlayRecs) {
+      if (trackedRecSet.size > 0 && !trackedRecSet.has(rec.courseId)) continue;
       if (filterCourseId && rec.courseId !== filterCourseId) continue;
       if (hiddenRecSet.has(rec.id)) continue;
+      const overlayStaff =
+        settings?.coursesPanoptoStaff?.[rec.courseId] ||
+        (rec.sourceCourseId ? settings?.coursesPanoptoStaff?.[rec.sourceCourseId] : undefined) ||
+        (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(rec.courseId)];
+      if (Array.isArray(overlayStaff) && overlayStaff.length > 0 && !doesRecordingMatchStaffEntries(rec, overlayStaff)) {
+        continue;
+      }
       const parsedDate = parseRecordingDateToKey(rec.publishedDate);
       if (!parsedDate) continue;
       const courseName = getCourseDisplayName(rec.courseId, rec.courseName);
@@ -8485,7 +8551,7 @@ function AssignmentsTab({
 
               return (
                 <div
-                  key={a.id}
+                  key={a.uid || getActivityUid(a)}
                   id={`assign-card-${a.id}`}
                   className={`assignment-card glass-panel clickable-card ${isExpanded ? 'expanded is-expanded' : ''} ${isHidden ? 'is-hidden' : ''}`}
                   style={{ borderInlineStartColor: color }}
@@ -8513,19 +8579,21 @@ function AssignmentsTab({
                     </div>
 
                     <div className="assign-right-meta">
-                      {a.status === 'Submitted' ? (
-                        <span className="badge badge-success">{lang === 'he' ? 'הוגש!' : 'Submitted!'}</span>
-                      ) : a.isCompleted ? (
-                        <span
-                          className="badge badge-success"
-                          style={{
-                            background: 'rgba(16, 185, 129, 0.15)',
-                            color: '#10b981',
-                            borderColor: 'rgba(16, 185, 129, 0.3)',
-                          }}
-                        >
-                          {t('marked_as_done')}
-                        </span>
+                      {a.isCompleted ? (
+                        a.status === 'Submitted' ? (
+                          <span className="badge badge-success">{lang === 'he' ? 'הוגש!' : 'Submitted!'}</span>
+                        ) : (
+                          <span
+                            className="badge badge-success"
+                            style={{
+                              background: 'rgba(16, 185, 129, 0.15)',
+                              color: '#10b981',
+                              borderColor: 'rgba(16, 185, 129, 0.3)',
+                            }}
+                          >
+                            {t('marked_as_done')}
+                          </span>
+                        )
                       ) : (
                         <span className={`badge ${badgeClass}`}>{deadlineText}</span>
                       )}
@@ -12654,11 +12722,11 @@ function CourseDetailView({
                           settings?.assignmentGreenDaysThreshold,
                           settings?.assignmentYellowDaysThreshold,
                           false,
-                          a.status
+                          (a as any).isCompleted ? a.status : undefined
                         );
 
                         return (
-                          <div key={a.id} className="section-assignment-item" style={isHiddenItem ? { opacity: 0.75 } : undefined}>
+                          <div key={a.uid || getActivityUid(a)} className="section-assignment-item" style={isHiddenItem ? { opacity: 0.75 } : undefined}>
                             <div className="item-meta-row">
                               <span
                                 className={`item-type-tag ${a.activityType === 'quiz' ? 'quiz-tag' : 'assign-tag'}`}
@@ -12700,19 +12768,21 @@ function CourseDetailView({
                                   <span>{lang === 'he' ? 'הגשה באיחור' : 'Late Box'}</span>
                                 </span>
                               )}
-                              {a.status === 'Submitted' ? (
-                                <span className="badge badge-success">{lang === 'he' ? 'הוגש!' : 'Submitted!'}</span>
-                              ) : (a as any).isCompleted ? (
-                                <span
-                                  className="badge badge-success"
-                                  style={{
-                                    background: 'rgba(16, 185, 129, 0.15)',
-                                    color: '#10b981',
-                                    borderColor: 'rgba(16, 185, 129, 0.3)',
-                                  }}
-                                >
-                                  {t('marked_as_done')}
-                                </span>
+                              {(a as any).isCompleted ? (
+                                a.status === 'Submitted' ? (
+                                  <span className="badge badge-success">{lang === 'he' ? 'הוגש!' : 'Submitted!'}</span>
+                                ) : (
+                                  <span
+                                    className="badge badge-success"
+                                    style={{
+                                      background: 'rgba(16, 185, 129, 0.15)',
+                                      color: '#10b981',
+                                      borderColor: 'rgba(16, 185, 129, 0.3)',
+                                    }}
+                                  >
+                                    {t('marked_as_done')}
+                                  </span>
+                                )
                               ) : (
                                 <span className={`badge ${badgeClass}`}>{deadlineText}</span>
                               )}
@@ -13288,7 +13358,7 @@ function CourseDetailView({
 
               return (
                 <div
-                  key={a.id}
+                  key={a.uid || getActivityUid(a)}
                   className="sidebar-assign-card"
                   style={{
                     borderLeft: lang !== 'he' ? `3px solid ${(a as any).isCompleted || a.status === 'Submitted' ? '#10b981' : '#f59e0b'}` : undefined,

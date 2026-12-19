@@ -3,6 +3,10 @@ import { useState, useEffect } from 'react';
 import {
   decodeHTMLEntities,
   type SyncResult,
+  getActivityUid,
+  groupEnrolledCourses,
+  aggregateUnifiedCourseItems,
+  parsePanoptoDate,
   isActivityHidden,
   isActivityCompleted,
   hasGracePeriod,
@@ -16,6 +20,7 @@ import {
 import {
   getStoredToken,
   getCachedSyncResult,
+  getTrackedCourseIds,
   getSettings,
   setSettings as saveSettings,
   getLocalFsConfig,
@@ -29,6 +34,7 @@ import {
 import {
   syncNowOnBackground,
   ensureAuthAndOpenUrlOnBackground,
+  sendMessageToBackground,
 } from '../shared/messaging.js';
 import { getDueTextAndClass, formatGracePeriodTooltip } from '../shared/dateUtils.js';
 import logoImg from '../assets/logo.png';
@@ -163,7 +169,7 @@ export default function Popup() {
     setSettingsState(updated);
     await saveSettings({ watchedRecordings: watched });
     // The popup may close before the debounced settings broadcast fires; push to Moodle now.
-    browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(() => { });
+    sendMessageToBackground({ type: 'SYNC_SETTINGS' }).catch(() => { });
   };
 
   if (loading && !syncResult) {
@@ -193,28 +199,94 @@ export default function Popup() {
     );
   }
 
+  const [trackedIdsState, setTrackedIdsState] = useState<number[]>([]);
+  const [enrolledCacheState, setEnrolledCacheState] = useState<any[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      getTrackedCourseIds().catch(() => []),
+      browser.storage.local.get('enrolledCoursesCache').catch(() => ({ enrolledCoursesCache: [] })),
+    ]).then(([tIds, ecRes]) => {
+      if (!active) return;
+      setTrackedIdsState(Array.isArray(tIds) ? tIds : []);
+      setEnrolledCacheState(Array.isArray((ecRes as any)?.enrolledCoursesCache) ? (ecRes as any).enrolledCoursesCache : []);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const trackedSet = new Set<number>(trackedIdsState);
+  const groupedCoursesPopup = enrolledCacheState.length > 0 ? groupEnrolledCourses(enrolledCacheState) : null;
+  const multiPortalPopupGroups = groupedCoursesPopup
+    ? groupedCoursesPopup.academicCourses
+        .filter((u) => u.subCourses.length > 1 && (trackedSet.size === 0 || u.subCourses.some((s) => trackedSet.has(s.courseId))))
+        .map((u) => ({
+          ...u,
+          subCourses: trackedSet.size > 0 ? u.subCourses.filter((s) => trackedSet.has(s.courseId)) : u.subCourses,
+        }))
+        .filter((u) => u.subCourses.length > 1)
+    : [];
+  const popupChildIds = new Set<number>();
+  for (const u of multiPortalPopupGroups) {
+    for (const s of u.subCourses) {
+      if (s.courseId !== u.id) popupChildIds.add(s.courseId);
+    }
+  }
+  const mergedPopupAssignments = (() => {
+    let list = (syncResult?.assignments || []).filter((a: any) => !popupChildIds.has(a.courseId));
+    if (syncResult && multiPortalPopupGroups.length > 0) {
+      for (const u of multiPortalPopupGroups) {
+        const agg = aggregateUnifiedCourseItems(u, syncResult);
+        list = list.filter((a: any) => a.courseId !== u.id).concat(agg.assignments);
+      }
+    }
+    return trackedSet.size > 0
+      ? list.filter((a: any) => trackedSet.has(a.courseId) || multiPortalPopupGroups.some((u) => u.id === a.courseId))
+      : list;
+  })();
+  const mergedPopupRecordings = (() => {
+    let list = (syncResult?.recordings || []).filter((r: any) => !popupChildIds.has(r.courseId));
+    if (syncResult && multiPortalPopupGroups.length > 0) {
+      for (const u of multiPortalPopupGroups) {
+        const agg = aggregateUnifiedCourseItems(u, syncResult);
+        list = list.filter((r: any) => r.courseId !== u.id).concat(agg.recordings);
+      }
+    }
+    return trackedSet.size > 0
+      ? list.filter((r: any) => trackedSet.has(r.courseId) || multiPortalPopupGroups.some((u) => u.id === r.courseId))
+      : list;
+  })();
+
   const watchedSet = new Set<string>(settings?.watchedRecordings || []);
   const hiddenRecordingsSet = new Set<string>(settings?.hiddenRecordings || []);
 
   const isPanoptoEnabled = settings?.panoptoEnabled ?? true;
   const unwatchedRecordings = isPanoptoEnabled
-    ? [...(syncResult?.recordings || [])]
+    ? [...mergedPopupRecordings]
       .filter((r: any) => {
         if (!r?.id || watchedSet.has(r.id) || hiddenRecordingsSet.has(r.id)) return false;
         if (!isPanoptoRecordingOnOrAfterDate(r, settings?.panoptoSyncFromDate)) return false;
         const staffEntries =
           settings?.coursesPanoptoStaff?.[r.courseId] ||
+          (r.sourceCourseId ? settings?.coursesPanoptoStaff?.[r.sourceCourseId] : undefined) ||
           (settings?.coursesPanoptoStaff as Record<string, typeof settings.coursesPanoptoStaff[number]> | undefined)?.[String(r.courseId)];
         if (Array.isArray(staffEntries) && staffEntries.length > 0) {
           return doesRecordingMatchStaffEntries(r, staffEntries);
         }
         return true;
       })
-      .sort((a: any, b: any) => (b.publishedDate || '').localeCompare(a.publishedDate || ''))
+      .sort((a: any, b: any) => {
+        const da = parsePanoptoDate(a.publishedDate);
+        const db = parsePanoptoDate(b.publishedDate);
+        if (db !== da) return db.localeCompare(da);
+        return String(b.id).localeCompare(String(a.id));
+      })
     : [];
 
   const now = Date.now();
-  const pendingAssigns = (syncResult?.assignments || [])
+  const pendingAssigns = mergedPopupAssignments
     .filter((a: any) => !isActivityHidden(a, settings?.hiddenAssignments) && !isActivityCompleted(a, settings?.completedAssignments, settings?.uncompletedAssignments))
     .sort((a: any, b: any) => {
       const aHasNoDl = !a.deadline;
@@ -362,7 +434,7 @@ export default function Popup() {
 
               return (
                 <div
-                  key={a.id}
+                  key={a.uid || getActivityUid(a)}
                   className="popup-assign-card clickable"
                   onClick={async () => {
                     if (a.link) {

@@ -39,6 +39,7 @@ jest.mock('expo-sqlite', () => ({
 import {
   clearUserTablesOnLogout,
   getAssignments,
+  loadSyncResultFromDatabase,
   removePreference,
   saveSyncResultToDatabase,
   saveTrackedCourses,
@@ -50,7 +51,7 @@ import {
   getLocalSettingsSnapshot,
   performSettingsSync,
 } from '@/services/settingsSyncService';
-import { buildTrackedUnifiedCourses } from '@/components/TrackedCoursesSection';
+import { buildTrackedUnifiedCourses, getDeadlineSortBucket } from '@/components/TrackedCoursesSection';
 
 describe('Mobile Assignment Visibility Safety', () => {
   beforeEach(() => {
@@ -186,5 +187,79 @@ describe('Mobile Assignment Visibility Safety', () => {
     const built = buildTrackedUnifiedCourses([100], grouped, emptySync, [], {});
     expect(built).toHaveLength(1);
     expect(built[0].subCourses.map((s) => s.courseId)).toEqual([100, 101]);
+  });
+
+  it('deduplicates Zoom meetings on hasMeetingError, preserves cross-scope errors, and keeps grace-period tasks urgent', () => {
+    saveTrackedCourses([{ moodle_id: 101, name: 'Algorithms', color: '#4f46e5', is_active: true }]);
+    saveSyncResultToDatabase(
+      {
+        courses: [{ id: 101, courseId: '03681111', shortname: 'Algo', fullname: 'Algorithms', semester: 'SemesterA', year: '2026' }],
+        assignments: [],
+        files: [],
+        meetings: [
+          {
+            title: 'Lecture Zoom',
+            meetingUrl: 'https://tau-ac-il.zoom.us/j/123456789',
+            sectionName: 'Zoom',
+            courseId: 101,
+            courseName: 'Algorithms',
+            meetingNumber: '123456789',
+          },
+        ],
+        recordings: [],
+        errors: [{ context: 'Panopto Authentication', message: 'Panopto sign-in required to load course recordings.' }],
+        syncedAt: '2026-12-19T10:00:00.000Z',
+      },
+      { activeCourseIds: [101], syncedCourseIds: [101], scope: 'all', panoptoEnabled: true }
+    );
+
+    saveSyncResultToDatabase(
+      {
+        courses: [{ id: 101, courseId: '03681111', shortname: 'Algo', fullname: 'Algorithms', semester: 'SemesterA', year: '2026' }],
+        assignments: [],
+        files: [],
+        meetings: [
+          {
+            title: 'Lecture Zoom',
+            meetingUrl: 'https://tau-ac-il.zoom.us/j/123456789',
+            sectionName: 'Zoom',
+            courseId: 101,
+            courseName: 'Algorithms',
+            meetingNumber: '123456789',
+          },
+        ],
+        recordings: [],
+        errors: [
+          { context: 'Scraping Zoom meetings for 101', message: 'timeout' },
+          { context: 'Panopto Authentication', message: 'Panopto sign-in required to load course recordings.' },
+        ],
+        syncedAt: '2026-12-19T10:05:00.000Z',
+      },
+      { activeCourseIds: [101], syncedCourseIds: [101], scope: 'all', panoptoEnabled: true }
+    );
+
+    const afterZoomErr = loadSyncResultFromDatabase();
+    expect(afterZoomErr.meetings).toHaveLength(1);
+
+    saveSyncResultToDatabase(
+      {
+        assignments: [],
+        files: [],
+        meetings: [],
+        errors: [],
+        syncedAt: '2026-12-19T10:06:00.000Z',
+      },
+      { activeCourseIds: [101], syncedCourseIds: [101], scope: 'assignments', panoptoEnabled: true }
+    );
+    const afterAssignScope = loadSyncResultFromDatabase();
+    expect(afterAssignScope.errors?.some((e) => e.context === 'Panopto Authentication')).toBe(true);
+
+    const nowMs = new Date('2026-12-19T12:00:00.000Z').getTime();
+    expect(
+      getDeadlineSortBucket('2026-12-19T11:00:00.000Z', nowMs, '2026-12-20T12:00:00.000Z').bucket
+    ).toBe(0);
+    expect(
+      getDeadlineSortBucket('2026-12-19T11:00:00.000Z', nowMs, null).bucket
+    ).toBe(2);
   });
 });

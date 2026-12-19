@@ -59,6 +59,7 @@ export interface KeepMobileSessionsAliveResult {
 }
 
 let activeKeepAlivePromise: Promise<KeepMobileSessionsAliveResult> | null = null;
+let activeKeepAliveOptions: KeepMobileSessionsAliveOptions | null = null;
 
 async function runKeepMobileSessionsAlive(
   options?: KeepMobileSessionsAliveOptions
@@ -339,13 +340,24 @@ export function keepMobileSessionsAlive(
   options?: KeepMobileSessionsAliveOptions
 ): Promise<KeepMobileSessionsAliveResult> {
   if (activeKeepAlivePromise) {
-    return activeKeepAlivePromise;
+    const reqTarget = options?.target ?? 'all';
+    const actTarget = activeKeepAliveOptions?.target ?? 'all';
+    const targetCovered = actTarget === 'all' || actTarget === reqTarget;
+    const forceCovered = !options?.force || Boolean(activeKeepAliveOptions?.force);
+    if (targetCovered && forceCovered) {
+      return activeKeepAlivePromise;
+    }
+    return activeKeepAlivePromise
+      .catch(() => {})
+      .then(() => keepMobileSessionsAlive(options));
   }
   const promise = runKeepMobileSessionsAlive(options).finally(() => {
     if (activeKeepAlivePromise === promise) {
       activeKeepAlivePromise = null;
+      activeKeepAliveOptions = null;
     }
   });
   activeKeepAlivePromise = promise;
+  activeKeepAliveOptions = options ?? {};
   return promise;
 }

@@ -8,6 +8,7 @@ import {
   computeLabHiddenAssignments,
 } from '../src/shared/assignmentVisibility.js';
 import { resetAllExtensionMocks } from './__mocks__/webextensionPolyfill.js';
+import { getDueTextAndClass } from '../src/shared/dateUtils.js';
 
 describe('Extension Assignment Visibility Safety', () => {
   beforeEach(() => {
@@ -74,5 +75,20 @@ describe('Extension Assignment Visibility Safety', () => {
     expect(updatedHidden).not.toContain('unhidden:assign:42');
     expect(isActivityHidden(labAssign, updatedHidden)).toBe(true);
     expect(isActivityHidden(nonLabQuiz, updatedHidden)).toBe(false);
+  });
+
+  it('serializes concurrent setSettings calls without losing updates and guards invalid dates in dateUtils', async () => {
+    await Promise.all([
+      setSettings({ watchedRecordings: ['rec-1'] }),
+      setSettings({ completedAssignments: ['assign:77'] }),
+    ]);
+
+    const loaded = await getSettings();
+    expect(loaded.watchedRecordings).toEqual(['rec-1']);
+    expect(loaded.completedAssignments).toEqual(['assign:77']);
+
+    const invalidDue = getDueTextAndClass('not-a-valid-date', 'en');
+    expect(invalidDue.badgeClass).toBe('badge-muted');
+    expect(invalidDue.deadlineText).toBe('No deadline');
   });
 });

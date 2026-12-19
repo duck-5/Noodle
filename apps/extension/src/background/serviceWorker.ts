@@ -10,7 +10,9 @@ import {
   type SyncResult,
   type SyncScope,
   type CourseStaffMember,
+  aggregateUnifiedCourseItems,
   getActivityUid,
+  groupEnrolledCourses,
   isActivityHidden,
   isActivityCompleted,
   decodeHTMLEntities,
@@ -674,6 +676,17 @@ async function checkForStoreUpdate(force = false): Promise<StoreVersionCheckResu
 }
 
 async function reauthenticateForLocalFs(): Promise<string | null> {
+  const creds = await getMoodleCredentials().catch(() => null);
+  const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+  if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
+    try {
+      const freshToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
+      await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
+      return freshToken;
+    } catch {
+      // Fallback to web session probe below
+    }
+  }
   const res = await ensureMoodleWebSessionAlive({ force: true });
   if (!res.alive) {
     return null;
@@ -1070,6 +1083,45 @@ updateActionBadge().catch(() => {});
 browser.storage.local.set({ isSyncing: false }).catch(() => {});
 recoverStaleLocalFsStateOnBoot(reauthenticateForLocalFs).catch(() => {});
 
+async function getMergedBackgroundAssignments(cached: SyncResult | null, trackedCourseIds: number[]): Promise<any[]> {
+  const raw = Array.isArray(cached?.assignments) ? cached!.assignments : [];
+  if (!cached || raw.length === 0) return raw;
+  try {
+    const ecRes = (await browser.storage.local.get('enrolledCoursesCache').catch(() => ({}))) as {
+      enrolledCoursesCache?: any[];
+    };
+    const enrolled = Array.isArray(ecRes?.enrolledCoursesCache) ? ecRes.enrolledCoursesCache : [];
+    const trackedSet = new Set(trackedCourseIds.map(Number));
+    if (enrolled.length === 0) {
+      return trackedSet.size > 0 ? raw.filter((a: any) => trackedSet.has(a.courseId)) : raw;
+    }
+    const grouped = groupEnrolledCourses(enrolled);
+    const multiGroups = grouped.academicCourses
+      .filter((u) => u.subCourses.length > 1 && (trackedSet.size === 0 || u.subCourses.some((s) => trackedSet.has(s.courseId))))
+      .map((u) => ({
+        ...u,
+        subCourses: trackedSet.size > 0 ? u.subCourses.filter((s) => trackedSet.has(s.courseId)) : u.subCourses,
+      }))
+      .filter((u) => u.subCourses.length > 1);
+    const childIds = new Set<number>();
+    for (const u of multiGroups) {
+      for (const s of u.subCourses) {
+        if (s.courseId !== u.id) childIds.add(s.courseId);
+      }
+    }
+    let list = raw.filter((a: any) => !childIds.has(a.courseId));
+    for (const u of multiGroups) {
+      const agg = aggregateUnifiedCourseItems(u, cached);
+      list = list.filter((a: any) => a.courseId !== u.id).concat(agg.assignments);
+    }
+    return trackedSet.size > 0
+      ? list.filter((a: any) => trackedSet.has(a.courseId) || multiGroups.some((u) => u.id === a.courseId))
+      : list;
+  } catch {
+    return raw;
+  }
+}
+
 async function updateActionBadge() {
   try {
     const actionApi: any = (browser as any).action || (browser as any).browserAction;
@@ -1082,10 +1134,11 @@ async function updateActionBadge() {
       return;
     }
 
-    const settings = await getSettings();
+    const [settings, trackedCourseIds] = await Promise.all([getSettings(), getTrackedCourseIds()]);
+    const mergedAssigns = await getMergedBackgroundAssignments(cached, trackedCourseIds);
     const nowDate = new Date();
     const now = nowDate.getTime();
-    const activeAssigns = cached.assignments.filter((a: any) => {
+    const activeAssigns = mergedAssigns.filter((a: any) => {
       if (isActivityHidden(a, settings.hiddenAssignments)) return false;
       if (isActivityCompleted(a, settings.completedAssignments, settings.uncompletedAssignments)) return false;
       if (!a.deadline) return true;
@@ -1239,6 +1292,13 @@ export async function clearUserSession(): Promise<void> {
     'cachedSyncResult',
     'cachedCourseStaff',
     'enrolledCoursesCache',
+    'googleAccessToken',
+    'googleTokenExpiry',
+    'googleUserEmail',
+    'googleTasksAuthError',
+    'googleTasksLastSync',
+    'lastGoogleAuthAlertTime',
+    'isSyncing',
     LAST_SEEN_SNAPSHOT_KEY,
   ];
   await browser.storage.local.remove(userLocalKeys);
@@ -1354,93 +1414,108 @@ async function fetchEnrolledCourses(token: string) {
   return await activeFetchEnrolledCoursesPromise;
 }
 
-export async function performSettingsSync() {
-  const token = await getStoredToken();
-  if (!token) {
-    console.log('[SettingsSync] No token, skipping.');
-    return;
-  }
+let activeSettingsSyncChain: Promise<void> = Promise.resolve();
 
-  const settings = await getSettings();
-  const sesskey = await getStoredSesskey();
-  const client = new MoodleClient(token, undefined, {
-    sesskey: sesskey || undefined,
-    devMode: true,
-    enableScraping: false
-  });
-  const syncManager = new SettingsSyncManager(client, 'chrome-extension');
+export async function performSettingsSync(): Promise<void> {
+  const startEpoch = sessionEpoch;
+  const run = async () => {
+    if (sessionEpoch !== startEpoch) return;
+    const token = await getStoredToken();
+    if (!token) {
+      console.log('[SettingsSync] No token, skipping.');
+      return;
+    }
 
-  const trackedCourseIds = await getTrackedCourseIds();
-  const timestamps = await getSettingsTimestamps();
+    const settings = await getSettings();
+    const sesskey = await getStoredSesskey();
+    const client = new MoodleClient(token, undefined, {
+      sesskey: sesskey || undefined,
+      devMode: true,
+      enableScraping: false
+    });
+    const syncManager = new SettingsSyncManager(client, 'chrome-extension');
 
-  const localShared: Record<string, any> = {};
+    const trackedCourseIds = await getTrackedCourseIds();
+    const timestamps = await getSettingsTimestamps();
 
-  // Package settings (strictly skip machine-local keys)
-  for (const [key, value] of Object.entries(settings)) {
-    if (key.startsWith('localFs') || key === 'keepSessionsAlive') continue;
-    if (value !== undefined) {
-      const ts = timestamps[key] || 0;
-      // Only send default values if they were explicitly set (ts > 0)
-      if (ts > 0 || (Array.isArray(value) ? value.length > 0 : (value !== null && typeof value === 'object' ? Object.keys(value).length > 0 : true))) {
-        localShared[key] = {
-          value,
-          updatedAt: ts,
-          deviceId: 'chrome-extension'
-        };
+    const localShared: Record<string, any> = {};
+
+    // Package settings (strictly skip machine-local keys)
+    for (const [key, value] of Object.entries(settings)) {
+      if (key.startsWith('localFs') || key === 'keepSessionsAlive') continue;
+      if (value !== undefined) {
+        const ts = timestamps[key] || 0;
+        // Only send default values if they were explicitly set (ts > 0)
+        if (ts > 0 || (Array.isArray(value) ? value.length > 0 : (value !== null && typeof value === 'object' ? Object.keys(value).length > 0 : true))) {
+          localShared[key] = {
+            value,
+            updatedAt: ts,
+            deviceId: 'chrome-extension'
+          };
+        }
       }
     }
-  }
 
-  // Package trackedCourseIds
-  const tsTracked = timestamps['trackedCourseIds'] || 0;
-  if (tsTracked > 0 || trackedCourseIds.length > 0) {
-    localShared['trackedCourseIds'] = {
-      value: trackedCourseIds,
-      updatedAt: tsTracked,
-      deviceId: 'chrome-extension'
-    };
-  }
-
-  const merged = await syncManager.sync(localShared);
-
-  // Unwrap merged
-  const newSettings: any = {};
-  let newTrackedCourseIds: number[] | null = null;
-  const newTimestamps: Record<string, number> = { ...timestamps };
-
-  for (const [key, tracked] of Object.entries(merged)) {
-    if (!tracked) continue;
-    // Preserve local Google Tasks and machine-local integration toggles/config
-    if (
-      key === 'googleTasksEnabled' ||
-      key === 'googleClientId' ||
-      key.startsWith('localFs') ||
-      key === 'keepSessionsAlive'
-    ) {
-      continue;
+    // Package trackedCourseIds
+    const tsTracked = timestamps['trackedCourseIds'] || 0;
+    if (tsTracked > 0 || trackedCourseIds.length > 0) {
+      localShared['trackedCourseIds'] = {
+        value: trackedCourseIds,
+        updatedAt: tsTracked,
+        deviceId: 'chrome-extension'
+      };
     }
-    newTimestamps[key] = tracked.updatedAt;
 
-    if (key === 'trackedCourseIds') {
-      newTrackedCourseIds = tracked.value;
-    } else {
-      // All shared keys (incl. Panopto: panoptoEnabled, coursesPanoptoMap, watchedRecordings)
-      // use per-key last-write-wins so edits/removals propagate across devices.
-      newSettings[key] = tracked.value;
+    const merged = await syncManager.sync(localShared);
+    if (sessionEpoch !== startEpoch) return;
+
+    // Unwrap merged
+    const newSettings: any = {};
+    let newTrackedCourseIds: number[] | null = null;
+    const latestTimestamps = await getSettingsTimestamps();
+    const newTimestamps: Record<string, number> = { ...latestTimestamps };
+
+    for (const [key, tracked] of Object.entries(merged)) {
+      if (!tracked) continue;
+      // Preserve local Google Tasks and machine-local integration toggles/config
+      if (
+        key === 'googleTasksEnabled' ||
+        key === 'googleClientId' ||
+        key.startsWith('localFs') ||
+        key === 'keepSessionsAlive'
+      ) {
+        continue;
+      }
+      // Do not clobber a newer local edit made while sync was in-flight
+      if ((latestTimestamps[key] || 0) > (timestamps[key] || 0) && (latestTimestamps[key] || 0) > (tracked.updatedAt || 0)) {
+        continue;
+      }
+      newTimestamps[key] = tracked.updatedAt;
+
+      if (key === 'trackedCourseIds') {
+        newTrackedCourseIds = tracked.value;
+      } else {
+        // All shared keys (incl. Panopto: panoptoEnabled, coursesPanoptoMap, watchedRecordings)
+        // use per-key last-write-wins so edits/removals propagate across devices.
+        newSettings[key] = tracked.value;
+      }
     }
-  }
 
-  // Save back to storage without triggering another sync
-  if (Object.keys(newSettings).length > 0) {
-    await setSettings(newSettings, true);
-  }
-  if (newTrackedCourseIds !== null) {
-    await setTrackedCourseIds(newTrackedCourseIds, true);
-  }
+    // Save back to storage without triggering another sync
+    if (Object.keys(newSettings).length > 0) {
+      await setSettings(newSettings, true);
+    }
+    if (newTrackedCourseIds !== null) {
+      await setTrackedCourseIds(newTrackedCourseIds, true);
+    }
 
-  // Update timestamps
-  await setSettingsTimestamps(newTimestamps);
-  console.log('[SettingsSync] Successfully synced settings with Moodle.');
+    // Update timestamps
+    await setSettingsTimestamps(newTimestamps);
+    console.log('[SettingsSync] Successfully synced settings with Moodle.');
+  };
+  const next = activeSettingsSyncChain.then(run);
+  activeSettingsSyncChain = next.catch(() => {});
+  return next;
 }
 
 async function fetchCourseStaffHandler(
@@ -1551,9 +1626,10 @@ async function fetchCourseStaffHandler(
   if (Object.keys(newlyFetched).length > 0) {
     try {
       await mergeCachedCourseStaff(newlyFetched);
-      if (cachedSync) {
-        cachedSync.courseStaff = { ...(cachedSync.courseStaff || {}), ...newlyFetched };
-        await setCachedSyncResult(cachedSync);
+      const latestCachedSync = await getCachedSyncResult();
+      if (latestCachedSync) {
+        latestCachedSync.courseStaff = { ...(latestCachedSync.courseStaff || {}), ...newlyFetched };
+        await setCachedSyncResult(latestCachedSync);
       }
     } catch (e) {
       console.warn('[serviceWorker] Failed to persist fetched courseStaff to cache:', e);
@@ -1564,15 +1640,23 @@ async function fetchCourseStaffHandler(
 }
 
 let activeBackgroundSyncPromise: Promise<SyncResult> | null = null;
+let activeBackgroundSyncScope: SyncScope | null = null;
 let activeSyncProgressPercent = 0;
 let activeSyncState: any = null;
 
 async function performBackgroundSync(isManual = false, scope: SyncScope = 'all'): Promise<SyncResult> {
   if (activeBackgroundSyncPromise) {
-    console.log('[serviceWorker] Returning existing in-flight background sync promise');
-    return await activeBackgroundSyncPromise;
+    const activeScope = activeBackgroundSyncScope || 'all';
+    const scopeCovered = activeScope === 'all' || activeScope === scope;
+    if (scopeCovered && !isManual) {
+      console.log('[serviceWorker] Returning existing in-flight background sync promise');
+      return await activeBackgroundSyncPromise;
+    }
+    await activeBackgroundSyncPromise.catch(() => {});
   }
 
+  const startEpoch = sessionEpoch;
+  activeBackgroundSyncScope = scope;
   activeBackgroundSyncPromise = (async () => {
     activeSyncProgressPercent = 2;
     console.log(`--- STARTING SYNC (Triggered ${isManual ? 'manually' : 'via periodic alarm'}, scope=${scope}) ---`);
@@ -1587,6 +1671,7 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
   browser.runtime.sendMessage({ type: 'SYNC_START', isManual }).catch(() => { });
 
   let result;
+  let syncErrMessage: string | undefined;
   try {
     // Pull any latest configuration from Moodle before syncing assignments
     try {
@@ -1690,6 +1775,13 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
             console.log('Automatic re-login successful! Retrying sync...');
             await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
             const newSesskey = await getStoredSesskey();
+            let refreshedCookiesHeader: string | undefined = moodleCookiesHeader;
+            try {
+              const freshCookies = await browser.cookies.getAll({ domain: 'moodle.tau.ac.il' });
+              if (freshCookies && freshCookies.length > 0) {
+                refreshedCookiesHeader = freshCookies.map((c) => `${c.name}=${c.value}`).join('; ');
+              }
+            } catch (_) {}
             
             result = await runSync(
               newToken,
@@ -1715,7 +1807,7 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
               },
               undefined,
               validCreds,
-              moodleCookiesHeader,
+              refreshedCookiesHeader,
               newSesskey || undefined,
               (partial) => {
                 if (partial.courseStaff && Object.keys(partial.courseStaff).length > 0) {
@@ -1769,13 +1861,23 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
       throw new Error('Sync failed: No result returned');
     }
 
+    if (sessionEpoch !== startEpoch) {
+      console.log('[serviceWorker] Account session changed during sync; discarding stale sync result.');
+      return result;
+    }
+
     // Merge scoped sync results onto previous cache so untouched fields remain intact
     if (scope === 'assignments' && prevResult) {
       result = {
         ...prevResult,
         assignments: result.assignments,
         gradeSummaries: result.gradeSummaries,
-        errors: result.errors,
+        errors: [
+          ...(Array.isArray(prevResult.errors)
+            ? prevResult.errors.filter((e: any) => /panopto/i.test(`${e?.context || ''} ${e?.message || ''}`))
+            : []),
+          ...(result.errors || []),
+        ],
         syncedAt: result.syncedAt,
       };
     } else if (scope === 'recordings' && prevResult) {
@@ -1787,7 +1889,12 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
           ...(prevResult.discoveredPanoptoFolders || {}),
           ...(result.discoveredPanoptoFolders || {}),
         },
-        errors: result.errors,
+        errors: [
+          ...(Array.isArray(prevResult.errors)
+            ? prevResult.errors.filter((e: any) => !/panopto/i.test(`${e?.context || ''} ${e?.message || ''}`))
+            : []),
+          ...(result.errors || []),
+        ],
         syncedAt: result.syncedAt,
       };
     }
@@ -1845,12 +1952,16 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
     if (result && googleSyncError) {
       (result as any).googleSyncError = googleSyncError;
     }
+  } catch (outerErr: any) {
+    syncErrMessage = outerErr?.message || String(outerErr);
+    throw outerErr;
   } finally {
     activeSyncProgressPercent = 0;
     activeSyncState = null;
+    activeBackgroundSyncScope = null;
     // Save syncing state and notify listeners
     await browser.storage.local.set({ isSyncing: false });
-    browser.runtime.sendMessage({ type: 'SYNC_COMPLETE', result }).catch(() => { });
+    browser.runtime.sendMessage({ type: 'SYNC_COMPLETE', result, error: syncErrMessage }).catch(() => { });
     // Reschedule the alarm to exactly X minutes from now to align with this sync
     const periodInMinutes = await getSyncIntervalMinutes();
     await browser.alarms.create('periodicSync', { periodInMinutes });
@@ -2003,7 +2114,8 @@ async function triggerGoogleTasksSync(interactive: boolean): Promise<string> {
     }
   }
 
-  const rawAssignments = cachedResult.assignments || [];
+  const trackedCourseIds = await getTrackedCourseIds();
+  const rawAssignments = await getMergedBackgroundAssignments(cachedResult, trackedCourseIds);
   const mappedAssignments = rawAssignments.map((a: any) => {
     const nickname = settings.coursesCustomNames?.[a.courseId];
     return nickname && nickname.trim() ? { ...a, courseName: nickname.trim() } : a;
@@ -2588,15 +2700,17 @@ async function syncPanoptoCookieToDnr(): Promise<void> {
       (browser as any).declarativeNetRequest;
     if (!dnr || typeof dnr.updateDynamicRules !== 'function') return;
 
-    const cookies = await getPanoptoCookies();
-    const aspxCookie = cookies.find((c) => c.name.toUpperCase().includes('ASPXAUTH') && Boolean(c.value));
+    const nowSec = Date.now() / 1000;
+    const cookies = (await getPanoptoCookies()).filter(
+      (c) => Boolean(c.value) && (!c.expirationDate || c.expirationDate > nowSec)
+    );
+    const aspxCookie = cookies.find((c) => c.name.toUpperCase().includes('ASPXAUTH'));
     if (!aspxCookie) {
       await dnr.updateDynamicRules({ removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID] }).catch(() => {});
       return;
     }
 
     const cookieHeaderValue = cookies
-      .filter((c) => Boolean(c.value))
       .map((c) => `${c.name}=${c.value}`)
       .join('; ');
 
@@ -2746,27 +2860,27 @@ export async function ensurePanoptoAuthViaHiddenTab(
     return await activePanoptoHiddenTabPromise;
   }
 
-  // Verify whether the current .ASPXAUTH cookie is genuinely active on Panopto's Data.svc API
-  if (await isPanoptoServerSessionAuthenticated()) {
-    if (!forceRefresh) {
-      console.log('[Panopto][HiddenTab] Active Panopto server session verified via Data.svc; skipping hidden-tab login.');
-      return true;
-    }
-    console.log(
-      '[Panopto][HiddenTab] Verified existing .ASPXAUTH session is active on Data.svc (course folder is simply empty); skipping hidden-tab login.'
-    );
-    return false;
-  }
-
-  const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
-  if (!gate.allowed) {
-    console.warn(`[Panopto][HiddenTab] Auto-reauth blocked (${gate.reason}); skipping hidden-tab login.`);
-    return false;
-  }
-
   activePanoptoHiddenTabPromise = (async () => {
     let tabId: number | undefined;
     try {
+      // Verify whether the current .ASPXAUTH cookie is genuinely active on Panopto's Data.svc API
+      if (await isPanoptoServerSessionAuthenticated()) {
+        if (!forceRefresh) {
+          console.log('[Panopto][HiddenTab] Active Panopto server session verified via Data.svc; skipping hidden-tab login.');
+        } else {
+          console.log(
+            '[Panopto][HiddenTab] Verified existing .ASPXAUTH session is active on Data.svc (course folder is simply empty); skipping hidden-tab login.'
+          );
+        }
+        return true;
+      }
+
+      const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+      if (!gate.allowed) {
+        console.warn(`[Panopto][HiddenTab] Auto-reauth blocked (${gate.reason}); skipping hidden-tab login.`);
+        return false;
+      }
+
       const resolvedCreds = creds || (await getMoodleCredentials()) || undefined;
 
       // In Firefox/Zen, verify if host permissions for panopto.eu are actually granted

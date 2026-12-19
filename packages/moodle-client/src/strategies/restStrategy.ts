@@ -111,7 +111,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
       moodlewssettinglang: params?.moodlewssettinglang ?? this.lang,
     };
 
-    let url = baseUrlOverride || this.getRestEndpoint();
+    let url = (baseUrlOverride ? baseUrlOverride.replace(/\/+$/, '') : '') || this.getRestEndpoint();
     if (baseUrlOverride && !url.endsWith('/webservice/rest/server.php')) {
       url = `${url}/webservice/rest/server.php`;
     }
@@ -172,8 +172,13 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     if (data && typeof data === 'object') {
       const code = data.errorcode || '';
       const message = String(data.message || '');
+      const isCoreWsFunction =
+        wsfunction === 'core_webservice_get_site_info' ||
+        wsfunction === 'core_enrol_get_users_courses' ||
+        wsfunction === 'core_course_get_contents' ||
+        wsfunction === 'mod_assign_get_assignments';
       const isAccessOrServiceError =
-        code === 'servicenotavailable' ||
+        (code === 'servicenotavailable' && isCoreWsFunction) ||
         (wsfunction === 'core_webservice_get_site_info' && (
           code === 'accessexception' ||
           message.includes('חריגת בקרת גישה') ||
@@ -237,7 +242,8 @@ export class RestMoodleStrategy implements IMoodleStrategy {
         if (c.idnumber) {
           const match = c.idnumber.match(/^(\d{4}-?\d{4})-(\d{2})-(\d{4})-(\d)$/);
           if (match) year = match[3];
-        } else if (c.fullname) {
+        }
+        if (year === String(currentYear) && c.fullname) {
           const match = c.fullname.match(/\b(20\d{2})\b/);
           if (match) year = match[1];
         }

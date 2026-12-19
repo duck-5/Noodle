@@ -52,19 +52,27 @@ export async function executeWithFallback<T>(
           if (devMode) {
             console.log(`[MoodleClient] REST token expired/invalid. Attempting to automatically refresh token via scraper...`);
           }
-          tokenRefreshPromise = (async () => {
-            for (const s of strategies) {
-              if (s.getMobileToken) {
-                try {
-                  const t = await s.getMobileToken();
-                  return t;
-                } catch (tokenErr) {
-                  if (devMode) console.warn(`[MoodleClient] Failed to refresh token via '${s.name}':`, tokenErr);
+          let createdRefreshPromise: Promise<string | null> | undefined;
+          createdRefreshPromise = (async () => {
+            try {
+              for (const s of strategies) {
+                if (s.getMobileToken) {
+                  try {
+                    const t = await s.getMobileToken();
+                    return t;
+                  } catch (tokenErr) {
+                    if (devMode) console.warn(`[MoodleClient] Failed to refresh token via '${s.name}':`, tokenErr);
+                  }
                 }
               }
+              return null;
+            } finally {
+              if (tokenRefreshPromise === createdRefreshPromise) {
+                tokenRefreshPromise = null;
+              }
             }
-            return null;
           })();
+          tokenRefreshPromise = createdRefreshPromise;
         } else {
           if (devMode) {
             console.log(`[MoodleClient] Waiting for in-progress token refresh...`);
@@ -72,13 +80,6 @@ export async function executeWithFallback<T>(
         }
 
         newToken = await tokenRefreshPromise;
-        
-        // After this await, if this was the last awaiter, we could clear the promise.
-        // It's safer to let the first caller clear it after it completes (in a finally block, but here we can just clear it).
-        // Let's clear it immediately after we got the result, so future errors will trigger a new refresh.
-        // Wait, if multiple awaiters run this line, we should only clear it once.
-        // Setting it to null is idempotent.
-        tokenRefreshPromise = null;
         
         if (newToken) {
           if (devMode) console.log(`[MoodleClient] Successfully generated new token. Retrying ${operationName} with REST...`);

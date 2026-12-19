@@ -93,6 +93,7 @@ class NoodleNativeModule(
 
   private val ioExecutor = Executors.newCachedThreadPool()
   private val saveLock = Any()
+  private val panoptoSsoLock = Any()
   private var pendingSavePromise: Promise? = null
   private var pendingSaveSourcePath: String? = null
 
@@ -455,6 +456,7 @@ class NoodleNativeModule(
 
   private fun buildHybridOkHttpClient(cookieManager: CookieManager?): OkHttpClient {
     val sessionCookies = CopyOnWriteArrayList<Cookie>()
+    val deletedCookieNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     val hybridJar = object : CookieJar {
       override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         val now = System.currentTimeMillis()
@@ -464,8 +466,12 @@ class NoodleNativeModule(
               existing.domain.equals(cookie.domain, ignoreCase = true) &&
               existing.path == cookie.path
           }
-          if (cookie.expiresAt >= now) {
+          val key = "${cookie.domain.lowercase()}|${cookie.name}"
+          if (cookie.expiresAt >= now && cookie.value.isNotEmpty()) {
+            deletedCookieNames.remove(key)
             sessionCookies.add(cookie)
+          } else {
+            deletedCookieNames.add(key)
           }
         }
       }
@@ -487,7 +493,8 @@ class NoodleNativeModule(
             if (eqIdx > 0) {
               val cName = trimmed.substring(0, eqIdx).trim()
               val cVal = trimmed.substring(eqIdx + 1).trim()
-              if (cName.isNotEmpty()) {
+              val delKey = "${url.host.lowercase()}|$cName"
+              if (cName.isNotEmpty() && !deletedCookieNames.contains(delKey)) {
                 try {
                   val built = Cookie.Builder()
                     .name(cName)
@@ -759,6 +766,7 @@ class NoodleNativeModule(
     promise: Promise,
   ) {
     ioExecutor.execute {
+      synchronized(panoptoSsoLock) {
       try {
         val cookieManager = getSafeCookieManager()
         val client = buildHybridOkHttpClient(cookieManager)
@@ -883,6 +891,7 @@ class NoodleNativeModule(
           err,
         )
       }
+      }
     }
   }
 
@@ -937,11 +946,14 @@ class NoodleNativeModule(
         }
 
         // Strict HTTPS + exact nidp.tau.ac.il host guard before ever transmitting credentials
-        val finalStep = try {
+        var finalStep = try {
           authenticateOnNidpForm(client, landing.url, username!!, idNumber!!, password!!)
         } catch (authErr: NidpAuthError) {
           promise.reject(authErr.code, authErr.message)
           return@execute
+        }
+        if (finalStep is HttpFollowOutcome.LandingPage) {
+          finalStep = advanceMoodleAndSamlForms(client, finalStep)
         }
         if (finalStep is HttpFollowOutcome.TokenCaptured) {
           flushCookieManagerQuietly(cookieManager)

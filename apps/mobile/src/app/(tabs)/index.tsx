@@ -1082,7 +1082,7 @@ export default function DashboardScreen() {
                       settings.dueDateGreenDays,
                       settings.dueDateYellowDays,
                       false,
-                      task.status
+                      undefined
                     );
                     const dueStyle = badgePalette[dueInfo.badgeClass];
                     const isNearestFuture =
@@ -1099,7 +1099,7 @@ export default function DashboardScreen() {
                     return (
                       <ClosestTaskGlowWrap
                         key={uid}
-                        active={idx === 0}
+                        active={isNearestFuture}
                         borderRadius={12}
                         innerBackgroundColor={theme.background}
                       >
@@ -1902,7 +1902,13 @@ export default function DashboardScreen() {
 
       <AssignmentDetailSheet
         visible={!isLandscapeTablet && Boolean(selectedAssignment)}
-        assignment={selectedAssignment}
+        assignment={
+          selectedAssignment
+            ? (syncResult.assignments || []).find(
+                (a) => (a.uid || getActivityUid(a)) === (selectedAssignment.uid || getActivityUid(selectedAssignment))
+              ) || selectedAssignment
+            : null
+        }
         courseColor={selectedCourseColor}
         courseDisplayName={selectedCourseName}
         onClose={() => setSelectedAssignment(null)}

@@ -369,12 +369,14 @@ export function SyncProgressBanner() {
 
   return (
     <>
-      <Pressable
-        style={styles.outsideDismissBackdrop}
-        onPress={() => toggleCollapsed(true)}
-        accessibilityRole="button"
-        accessibilityLabel={t('sync_collapse')}
-      />
+      {!hasError ? (
+        <Pressable
+          style={styles.outsideDismissBackdrop}
+          onPress={() => toggleCollapsed(true)}
+          accessibilityRole="button"
+          accessibilityLabel={t('sync_collapse')}
+        />
+      ) : null}
       <Animated.View
         testID="sync-progress-window"
         style={[
@@ -435,9 +437,20 @@ export function SyncProgressBanner() {
         </View>
       </View>
 
-      {/* 7-Step Task Checklist */}
+      {/* Task Checklist */}
       <View style={styles.tasksList}>
-        {tasks.map((task) => {
+        {tasks
+          .filter((task) => {
+            const activeScope = syncProgress?.scope;
+            if (activeScope === 'recordings') {
+              return task.id === 'init' || task.id === 'mapping' || task.id === 'panopto' || task.id === 'finalizing';
+            }
+            if (activeScope === 'assignments') {
+              return task.id === 'init' || task.id === 'mapping' || task.id === 'global_fetch' || task.id === 'activities' || task.id === 'finalizing';
+            }
+            return true;
+          })
+          .map((task) => {
           let status: TaskStatus = 'pending';
           if (hasError && task.order === currentStageIndex) {
             status = 'failed';

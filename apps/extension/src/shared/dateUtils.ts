@@ -23,6 +23,9 @@ export function getDueTextAndClass(
 
   const deadline = new Date(deadlineString);
   const diffMs = deadline.getTime() - Date.now();
+  if (Number.isNaN(diffMs)) {
+    return { deadlineText, badgeClass, timeColorClass };
+  }
   const diffMins = Math.floor(diffMs / (1000 * 60));
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
   const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
