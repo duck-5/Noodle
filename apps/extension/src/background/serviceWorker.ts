@@ -39,6 +39,7 @@ import {
   setCachedSyncResult,
   getSettings,
   setSettings,
+  DEFAULT_SETTINGS,
   getCachedSyncResult,
   getCachedCourseStaff,
   mergeCachedCourseStaff,
@@ -90,9 +91,16 @@ export interface SessionEnsureResult {
   error?: string;
 }
 
+interface InFlightMoodleEnsure {
+  promise: Promise<SessionEnsureResult>;
+  forced: boolean;
+}
+
 let activeStoreUpdateCheckPromise: Promise<StoreVersionCheckResult> | null = null;
-let activeMoodleEnsurePromise: Promise<SessionEnsureResult> | null = null;
+const activeMoodleEnsurePromises = new Map<string, InFlightMoodleEnsure>();
 let activePanoptoEnsurePromise: Promise<SessionEnsureResult> | null = null;
+let swSettingsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let isWritingFromSettingsSync = false;
 
 async function notifyCredentialsInvalidated(): Promise<void> {
   try {
@@ -168,16 +176,19 @@ export async function promotePartitionedPanoptoCookieIfNeeded(): Promise<boolean
       ? partitioned.domain.substring(1)
       : partitioned.domain;
     const url = `https://${cleanDomain}${partitioned.path || '/'}`;
-    await browser.cookies.set({
+    const setDetails: browser.Cookies.SetDetailsType = {
       url,
       name: partitioned.name,
       value: partitioned.value,
-      domain: partitioned.domain,
+      ...(partitioned.hostOnly ? {} : { domain: partitioned.domain }),
       path: partitioned.path || '/',
       secure: true,
+      ...(typeof partitioned.httpOnly === 'boolean' ? { httpOnly: partitioned.httpOnly } : {}),
       sameSite: 'no_restriction',
+      ...(partitioned.storeId ? { storeId: partitioned.storeId } : {}),
       ...(partitioned.expirationDate ? { expirationDate: partitioned.expirationDate } : {}),
-    });
+    };
+    await browser.cookies.set(setDetails);
     return true;
   } catch (err) {
     console.warn('[Panopto] Failed to promote partitioned .ASPXAUTH cookie:', err);
@@ -189,13 +200,20 @@ export async function ensureMoodleWebSessionAlive(options?: {
   baseUrl?: string;
   force?: boolean;
 }): Promise<SessionEnsureResult> {
-  if (activeMoodleEnsurePromise) {
-    return await activeMoodleEnsurePromise;
+  const cleanBase = extractMoodleInstanceBaseUrl(options?.baseUrl || 'https://moodle.tau.ac.il');
+  const isForced = Boolean(options?.force);
+
+  while (true) {
+    const existing = activeMoodleEnsurePromises.get(cleanBase);
+    if (!existing) break;
+    if (!isForced || existing.forced) {
+      return await existing.promise;
+    }
+    await existing.promise.catch(() => {});
   }
 
-  activeMoodleEnsurePromise = (async (): Promise<SessionEnsureResult> => {
+  const ensurePromise = (async (): Promise<SessionEnsureResult> => {
     const epoch = sessionEpoch;
-    const cleanBase = extractMoodleInstanceBaseUrl(options?.baseUrl || 'https://moodle.tau.ac.il');
 
     const [state, hasCookie] = await Promise.all([
       getSessionKeepAliveState(),
@@ -203,7 +221,7 @@ export async function ensureMoodleWebSessionAlive(options?: {
     ]);
 
     if (
-      !options?.force &&
+      !isForced &&
       isSessionRecentlyVerified(state.moodleLastVerifiedAt, SESSION_VERIFY_TTL_MS) &&
       hasCookie
     ) {
@@ -217,7 +235,12 @@ export async function ensureMoodleWebSessionAlive(options?: {
     }
 
     if (probe.alive) {
-      if (probe.sesskey && probe.sesskey !== sesskey && epoch === sessionEpoch) {
+      if (
+        cleanBase === 'https://moodle.tau.ac.il' &&
+        probe.sesskey &&
+        probe.sesskey !== sesskey &&
+        epoch === sessionEpoch
+      ) {
         await setStoredSesskey(probe.sesskey);
       }
       if (epoch === sessionEpoch) {
@@ -299,7 +322,7 @@ export async function ensureMoodleWebSessionAlive(options?: {
     }
 
     if (ok) {
-      if (extractedSesskey) {
+      if (cleanBase === 'https://moodle.tau.ac.il' && extractedSesskey) {
         await setStoredSesskey(extractedSesskey);
       }
       const latest = await getSessionKeepAliveState();
@@ -320,10 +343,15 @@ export async function ensureMoodleWebSessionAlive(options?: {
     await setSessionKeepAliveState(recordAutoReauthFailure(latest, 'network_timeout'));
     return { alive: false, reauthenticated: false, credentialsInvalidated: false };
   })().finally(() => {
-    activeMoodleEnsurePromise = null;
+    activeMoodleEnsurePromises.delete(cleanBase);
   });
 
-  return await activeMoodleEnsurePromise;
+  activeMoodleEnsurePromises.set(cleanBase, {
+    promise: ensurePromise,
+    forced: isForced,
+  });
+
+  return await ensurePromise;
 }
 
 export async function ensurePanoptoWebSessionAlive(options?: {
@@ -572,6 +600,17 @@ async function ensureAuthAndOpenUrl(
     return { success: false, opened: false, error: 'Missing URL' };
   }
 
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(cleanUrl);
+  } catch {
+    return { success: false, opened: false, error: 'Invalid URL' };
+  }
+  const protocol = parsedUrl.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    return { success: false, opened: false, error: 'Unsupported URL scheme' };
+  }
+
   const targetKind = classifyAuthTarget(cleanUrl);
   const [settings, creds, state] = await Promise.all([
     getSettings(),
@@ -675,23 +714,82 @@ async function checkForStoreUpdate(force = false): Promise<StoreVersionCheckResu
   return activeStoreUpdateCheckPromise;
 }
 
-async function reauthenticateForLocalFs(): Promise<string | null> {
-  const creds = await getMoodleCredentials().catch(() => null);
-  const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
-  if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
-    try {
-      const freshToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
-      await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
-      return freshToken;
-    } catch {
-      // Fallback to web session probe below
-    }
-  }
+export async function reauthenticateForLocalFs(): Promise<string | null> {
+  const epoch = sessionEpoch;
   const res = await ensureMoodleWebSessionAlive({ force: true });
-  if (!res.alive) {
+  if (epoch !== sessionEpoch || res.credentialsInvalidated) {
     return null;
   }
-  return (await getStoredToken()) || `web_session_${Date.now()}`;
+
+  const existingToken = await getStoredToken();
+  let needsTokenRefresh = false;
+
+  if (res.alive) {
+    if (existingToken && !existingToken.startsWith('web_session_')) {
+      try {
+        await validateToken(existingToken);
+        return existingToken;
+      } catch (tokenErr: unknown) {
+        const errObj = tokenErr as { errorcode?: string; message?: string };
+        const isInvalidToken =
+          errObj?.errorcode === 'invalidtoken' ||
+          (typeof errObj?.message === 'string' &&
+            errObj.message.toLowerCase().includes('invalidtoken'));
+        if (!isInvalidToken) {
+          return existingToken;
+        }
+        needsTokenRefresh = true;
+      }
+    } else {
+      return existingToken || `web_session_${Date.now()}`;
+    }
+  } else if (res.error === 'missing_permission' || res.error === 'network_error') {
+    return null;
+  } else {
+    needsTokenRefresh = true;
+  }
+
+  if (!needsTokenRefresh) {
+    return null;
+  }
+
+  const creds = await getMoodleCredentials().catch(() => null);
+  const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
+  if (!gate.allowed || !creds?.username || !creds?.idNumber || !creds?.password) {
+    return null;
+  }
+
+  try {
+    const freshToken = await loginTauSso(
+      creds.username,
+      creds.idNumber,
+      creds.password,
+      res.alive,
+      { preservePanopto: true }
+    );
+    if (epoch !== sessionEpoch) {
+      return null;
+    }
+    await setSessionKeepAliveState(
+      recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle')
+    );
+    return freshToken;
+  } catch (loginErr: unknown) {
+    if (epoch !== sessionEpoch) {
+      return null;
+    }
+    const errMsg = loginErr instanceof Error ? loginErr.message : String(loginErr);
+    const category = classifySsoLoginErrorCategory(errMsg);
+    const prevState = await getSessionKeepAliveState();
+    await setSessionKeepAliveState(recordAutoReauthFailure(prevState, category));
+    if (category === 'invalid_credentials') {
+      if (prevState.credentialsInvalidatedAt === null) {
+        await notifyCredentialsInvalidated();
+      }
+      return null;
+    }
+    return null;
+  }
 }
 
 async function handleGetSessionKeepAliveStatus(): Promise<{
@@ -770,12 +868,16 @@ export async function dispatchServiceWorkerMessage(
   if (!message || typeof message !== 'object') return undefined;
 
   if (message.type === 'LOGIN_TAU_SSO') {
+    const epoch = sessionEpoch;
     const token = await loginTauSso(
       String(message.username || ''),
       String(message.idNumber || ''),
       String(message.pass || ''),
       Boolean(message.skipInvalidate)
     );
+    if (epoch !== sessionEpoch) {
+      return { success: false, error: 'Session changed during login' };
+    }
     const cleared = clearSessionCircuitBreaker(await getSessionKeepAliveState());
     await setSessionKeepAliveState(recordAutoReauthSuccess(cleared, 'moodle'));
     await setupSessionKeepAliveAlarm();
@@ -811,6 +913,10 @@ export async function dispatchServiceWorkerMessage(
     };
   }
   if (message.type === 'SYNC_SETTINGS') {
+    if (swSettingsSyncTimer) {
+      clearTimeout(swSettingsSyncTimer);
+      swSettingsSyncTimer = null;
+    }
     await performSettingsSync();
     return { success: true };
   }
@@ -914,7 +1020,7 @@ export async function dispatchServiceWorkerMessage(
 // --------------------------------------------------------------------------
 // Message listeners — registered immediately at top-level for MV3 event routing
 // --------------------------------------------------------------------------
-const messageHandler = (message: any, _sender: any, sendResponse?: (res?: any) => void) => {
+export const messageHandler = (message: any, _sender: any, sendResponse?: (res?: any) => void) => {
   if (!message || typeof message !== 'object') return false;
 
   const knownTypes = new Set([
@@ -953,9 +1059,11 @@ const messageHandler = (message: any, _sender: any, sendResponse?: (res?: any) =
     promise.then(sendResponse).catch((err) => {
       sendResponse({ success: false, error: err?.message || String(err) });
     });
+    // Return true synchronously to keep the message port open in Chromium MV3
+    return true;
   }
-  // Return true synchronously to keep the message port open in Chromium MV3
-  return true;
+  // Firefox / Promise-based webextension-polyfill onMessage listener
+  return promise;
 };
 
 // Register synchronously on the active extension runtime
@@ -987,7 +1095,7 @@ export async function setupSessionKeepAliveAlarm(): Promise<void> {
     ]);
     const hasCreds = Boolean(creds?.username && creds?.idNumber && creds?.password);
     const shouldSchedule = Boolean(
-      token && settings.keepSessionsAlive !== false && hasCreds
+      token && resolveKeepSessionsAliveEnabled(settings, hasCreds)
     );
     const existing = await browser.alarms?.get?.(SESSION_KEEP_ALIVE_ALARM);
     if (shouldSchedule) {
@@ -1071,6 +1179,24 @@ browser.storage?.onChanged?.addListener((changes, areaName) => {
     if (newVal !== undefined && newVal !== oldVal) {
       setupAlarm(true).catch(() => {});
     }
+  }
+  if (
+    !isWritingFromSettingsSync &&
+    ((areaName === 'local' && changes.settings_timestamps_local?.newValue) ||
+      (areaName === 'sync' && changes.settings_timestamps?.newValue))
+  ) {
+    if (swSettingsSyncTimer) {
+      clearTimeout(swSettingsSyncTimer);
+    }
+    swSettingsSyncTimer = setTimeout(() => {
+      swSettingsSyncTimer = null;
+      getStoredToken()
+        .then((t) => {
+          if (t) return performSettingsSync();
+          return undefined;
+        })
+        .catch(() => {});
+    }, 900);
   }
 });
 
@@ -1213,13 +1339,16 @@ browser.alarms?.onAlarm?.addListener(async (alarm: any) => {
  * a "dead" cookie. We then use browser.cookies to completely clear the browser's cookie jar,
  * so the next login starts with a clean slate.
  */
-async function invalidateSsoSession(): Promise<void> {
+async function invalidateSsoSession(options?: { preservePanopto?: boolean }): Promise<void> {
   // Step 1: Invalidate server-side session. We must send the active cookies (credentials: 'include')
   // so the server knows which session to destroy.
   const sesskey = await getStoredSesskey().catch(() => null);
-  const hasPanoptoPerm = await browser.permissions
-    .contains({ origins: ['https://*.panopto.eu/*'] })
-    .catch(() => false);
+  const preservePanopto = Boolean(options?.preservePanopto);
+  const hasPanoptoPerm = preservePanopto
+    ? false
+    : await browser.permissions
+        .contains({ origins: ['https://*.panopto.eu/*'] })
+        .catch(() => false);
   const ts = Date.now();
   const moodleLogoutUrl = sesskey
     ? `https://moodle.tau.ac.il/login/logout.php?sesskey=${encodeURIComponent(sesskey)}&_t=${ts}`
@@ -1228,7 +1357,7 @@ async function invalidateSsoSession(): Promise<void> {
     `https://nidp.tau.ac.il/nidp/app/logout?_t=${ts}`,
     moodleLogoutUrl,
   ];
-  if (hasPanoptoPerm) {
+  if (hasPanoptoPerm && !preservePanopto) {
     await syncPanoptoCookieToDnr().catch(() => {});
     logoutUrls.push(`https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Logout.aspx?_t=${ts}`);
   }
@@ -1244,16 +1373,29 @@ async function invalidateSsoSession(): Promise<void> {
     )
   );
 
-  // Step 2: Physically delete all NIDP, Moodle, and Panopto cookies + DNR auth header
+  // Step 2: Physically delete all NIDP, Moodle, and (unless preserved) Panopto cookies + DNR auth header
   // so our local jar is completely clean and no previous user's session leaks across account switches.
-  await clearPanoptoAuthCookies().catch(() => {});
+  if (!preservePanopto) {
+    await clearPanoptoAuthCookies().catch(() => {});
+  }
   try {
     const domains = ['nidp.tau.ac.il', 'moodle.tau.ac.il', 'tau.ac.il'];
-    if (hasPanoptoPerm) {
+    if (hasPanoptoPerm && !preservePanopto) {
       domains.push('panopto.eu');
     }
     for (const domain of domains) {
-      const cookies = await browser.cookies.getAll({ domain });
+      const cookies: browser.Cookies.Cookie[] = [
+        ...(await browser.cookies.getAll({ domain }).catch(() => [])),
+      ];
+      try {
+        const partitioned = await browser.cookies.getAll({
+          domain,
+          partitionKey: {},
+        } as any);
+        cookies.push(...partitioned);
+      } catch {
+        // Ignore on browsers that do not support partitionKey filter
+      }
       for (const cookie of cookies) {
         let cleanDomain = cookie.domain;
         if (cleanDomain.startsWith('.')) {
@@ -1278,6 +1420,10 @@ async function invalidateSsoSession(): Promise<void> {
  */
 export async function clearUserSession(): Promise<void> {
   sessionEpoch++;
+  if (swSettingsSyncTimer) {
+    clearTimeout(swSettingsSyncTimer);
+    swSettingsSyncTimer = null;
+  }
   await browser.alarms?.clear?.(SESSION_KEEP_ALIVE_ALARM).catch(() => {});
   await clearSessionKeepAliveState().catch(() => {});
 
@@ -1373,11 +1519,21 @@ async function fetchEnrolledCourses(token: string) {
       } catch (err: any) {
         if ((err.message && err.message.toLowerCase().includes('invalidtoken')) || err.errorcode === 'invalidtoken') {
           console.log('Token invalid/expired during fetchEnrolledCourses. Attempting automatic background re-login...');
+          const epoch = sessionEpoch;
           const creds = await getMoodleCredentials();
           const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
           if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
             try {
-              const newToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
+              const newToken = await loginTauSso(
+                creds.username,
+                creds.idNumber,
+                creds.password,
+                false,
+                { preservePanopto: true }
+              );
+              if (epoch !== sessionEpoch) {
+                throw new Error('Session changed during course fetch');
+              }
               console.log('Automatic re-login successful! Retrying fetchEnrolledCourses...');
               await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
               const newSesskey = await getStoredSesskey();
@@ -1389,6 +1545,9 @@ async function fetchEnrolledCourses(token: string) {
               const newInfo = await newClient.getSiteInfo();
               return await newClient.getEnrolledCourses(newInfo.userid);
             } catch (loginErr: any) {
+              if (epoch !== sessionEpoch) {
+                throw loginErr;
+              }
               console.error('Automatic background re-login failed during fetch:', loginErr);
               const category = classifySsoLoginErrorCategory(loginErr?.message);
               const prevState = await getSessionKeepAliveState();
@@ -1440,13 +1599,29 @@ export async function performSettingsSync(): Promise<void> {
 
     const localShared: Record<string, any> = {};
 
-    // Package settings (strictly skip machine-local keys)
+    // Package settings (strictly skip machine-local and local-only integration keys)
     for (const [key, value] of Object.entries(settings)) {
-      if (key.startsWith('localFs') || key === 'keepSessionsAlive') continue;
+      if (
+        key === 'googleTasksEnabled' ||
+        key === 'googleClientId' ||
+        key.startsWith('localFs') ||
+        key === 'keepSessionsAlive'
+      ) {
+        continue;
+      }
       if (value !== undefined) {
         const ts = timestamps[key] || 0;
+        const defaultVal = (DEFAULT_SETTINGS as unknown as Record<string, unknown>)[key];
+        const isDefault =
+          defaultVal !== undefined
+            ? JSON.stringify(value) === JSON.stringify(defaultVal)
+            : Array.isArray(value)
+              ? value.length === 0
+              : value !== null && typeof value === 'object'
+                ? Object.keys(value).length === 0
+                : value === null;
         // Only send default values if they were explicitly set (ts > 0)
-        if (ts > 0 || (Array.isArray(value) ? value.length > 0 : (value !== null && typeof value === 'object' ? Object.keys(value).length > 0 : true))) {
+        if (ts > 0 || !isDefault) {
           localShared[key] = {
             value,
             updatedAt: ts,
@@ -1502,15 +1677,20 @@ export async function performSettingsSync(): Promise<void> {
     }
 
     // Save back to storage without triggering another sync
-    if (Object.keys(newSettings).length > 0) {
-      await setSettings(newSettings, true);
-    }
-    if (newTrackedCourseIds !== null) {
-      await setTrackedCourseIds(newTrackedCourseIds, true);
-    }
+    isWritingFromSettingsSync = true;
+    try {
+      if (Object.keys(newSettings).length > 0) {
+        await setSettings(newSettings, true);
+      }
+      if (newTrackedCourseIds !== null) {
+        await setTrackedCourseIds(newTrackedCourseIds, true);
+      }
 
-    // Update timestamps
-    await setSettingsTimestamps(newTimestamps);
+      // Update timestamps
+      await setSettingsTimestamps(newTimestamps);
+    } finally {
+      isWritingFromSettingsSync = false;
+    }
     console.log('[SettingsSync] Successfully synced settings with Moodle.');
   };
   const next = activeSettingsSyncChain.then(run);
@@ -1523,6 +1703,7 @@ async function fetchCourseStaffHandler(
   courseBaseUrls?: Record<number, string>,
   forceRefresh = false
 ): Promise<Record<number, CourseStaffMember[]>> {
+  const epoch = sessionEpoch;
   const uniqueIds = Array.from(new Set(courseIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)));
   if (uniqueIds.length === 0) return {};
 
@@ -1595,6 +1776,7 @@ async function fetchCourseStaffHandler(
 
   const newlyFetched: Record<number, CourseStaffMember[]> = {};
   for (const cid of idsToFetch) {
+    if (epoch !== sessionEpoch) return {};
     const courseBase = normalizeMoodleBase(courseBaseUrls?.[cid] ?? (courseBaseUrls as Record<string, string> | undefined)?.[String(cid)]);
     let staff: CourseStaffMember[] = [];
     if (client && courseBase === 'https://moodle.tau.ac.il') {
@@ -1617,17 +1799,21 @@ async function fetchCourseStaffHandler(
         staff = [];
       }
     }
+    if (epoch !== sessionEpoch) return {};
     if (staff.length > 0) {
       byCourseId[cid] = staff;
       newlyFetched[cid] = staff;
     }
   }
 
+  if (epoch !== sessionEpoch) return {};
+
   if (Object.keys(newlyFetched).length > 0) {
     try {
       await mergeCachedCourseStaff(newlyFetched);
+      if (epoch !== sessionEpoch) return {};
       const latestCachedSync = await getCachedSyncResult();
-      if (latestCachedSync) {
+      if (latestCachedSync && epoch === sessionEpoch) {
         latestCachedSync.courseStaff = { ...(latestCachedSync.courseStaff || {}), ...newlyFetched };
         await setCachedSyncResult(latestCachedSync);
       }
@@ -1644,7 +1830,7 @@ let activeBackgroundSyncScope: SyncScope | null = null;
 let activeSyncProgressPercent = 0;
 let activeSyncState: any = null;
 
-async function performBackgroundSync(isManual = false, scope: SyncScope = 'all'): Promise<SyncResult> {
+export async function performBackgroundSync(isManual = false, scope: SyncScope = 'all'): Promise<SyncResult> {
   if (activeBackgroundSyncPromise) {
     const activeScope = activeBackgroundSyncScope || 'all';
     const scopeCovered = activeScope === 'all' || activeScope === scope;
@@ -1743,6 +1929,7 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
         moodleCookiesHeader,
         sesskey || undefined,
         (partial) => {
+          if (sessionEpoch !== startEpoch) return;
           if (partial.courseStaff && Object.keys(partial.courseStaff).length > 0) {
             mergeCachedCourseStaff(partial.courseStaff).catch(() => {});
           }
@@ -1765,13 +1952,28 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
       );
     } catch (err: any) {
       let retrySuccessful = false;
-      if ((err.message && err.message.toLowerCase().includes('invalidtoken')) || err.name === 'MoodleApiError') {
+      const isInvalidTokenErr =
+        err?.errorcode === 'invalidtoken' ||
+        (typeof err?.message === 'string' && err.message.toLowerCase().includes('invalidtoken'));
+      if (isInvalidTokenErr) {
+        if (sessionEpoch !== startEpoch) {
+          throw new Error('Session changed during sync');
+        }
         console.log('Token invalid/expired. Attempting automatic background re-login...');
         const creds = await getMoodleCredentials();
         const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
         if (gate.allowed && creds && creds.username && creds.idNumber && creds.password) {
           try {
-            const newToken = await loginTauSso(creds.username, creds.idNumber, creds.password, false);
+            const newToken = await loginTauSso(
+              creds.username,
+              creds.idNumber,
+              creds.password,
+              false,
+              { preservePanopto: true }
+            );
+            if (sessionEpoch !== startEpoch) {
+              throw new Error('Session changed during sync');
+            }
             console.log('Automatic re-login successful! Retrying sync...');
             await setSessionKeepAliveState(recordAutoReauthSuccess(await getSessionKeepAliveState(), 'moodle'));
             const newSesskey = await getStoredSesskey();
@@ -1810,6 +2012,7 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
               refreshedCookiesHeader,
               newSesskey || undefined,
               (partial) => {
+                if (sessionEpoch !== startEpoch) return;
                 if (partial.courseStaff && Object.keys(partial.courseStaff).length > 0) {
                   mergeCachedCourseStaff(partial.courseStaff).catch(() => {});
                 }
@@ -1920,14 +2123,18 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
 
     // Trigger Google Tasks sync if enabled
     let googleSyncError: string | null = null;
-    if ((scope === 'all' || scope === 'assignments') && settings.googleTasksEnabled) {
+    if (sessionEpoch === startEpoch && (scope === 'all' || scope === 'assignments') && settings.googleTasksEnabled) {
       try {
         await triggerGoogleTasksSync(false);
-        await browser.storage.local.set({ googleTasksAuthError: null, googleTasksLastSync: Date.now(), lastGoogleAuthAlertTime: 0 });
+        if (sessionEpoch === startEpoch) {
+          await browser.storage.local.set({ googleTasksAuthError: null, googleTasksLastSync: Date.now(), lastGoogleAuthAlertTime: 0 });
+        }
       } catch (e: any) {
         googleSyncError = e?.message || String(e);
         console.error('Google Tasks sync failed:', e);
-        await browser.storage.local.set({ googleTasksAuthError: googleSyncError });
+        if (sessionEpoch === startEpoch) {
+          await browser.storage.local.set({ googleTasksAuthError: googleSyncError });
+        }
 
         // Alert user via browser notification if unauthenticated (throttled to at most once per 24 hours)
         try {
@@ -1961,7 +2168,14 @@ async function performBackgroundSync(isManual = false, scope: SyncScope = 'all')
     activeBackgroundSyncScope = null;
     // Save syncing state and notify listeners
     await browser.storage.local.set({ isSyncing: false });
-    browser.runtime.sendMessage({ type: 'SYNC_COMPLETE', result, error: syncErrMessage }).catch(() => { });
+    const isStale = sessionEpoch !== startEpoch;
+    browser.runtime
+      .sendMessage({
+        type: 'SYNC_COMPLETE',
+        ...(isStale ? {} : { result }),
+        error: syncErrMessage,
+      })
+      .catch(() => { });
     // Reschedule the alarm to exactly X minutes from now to align with this sync
     const periodInMinutes = await getSyncIntervalMinutes();
     await browser.alarms.create('periodicSync', { periodInMinutes });
@@ -2236,14 +2450,24 @@ async function checkAndNotify(newAssigns: any[], oldAssigns: any[], settings?: a
 // Programmatic TAU SSO Login
 // --------------------------------------------------------------------------
 
-async function loginTauSso(username: string, idNumber: string, pass: string, skipInvalidate = false): Promise<string> {
+async function loginTauSso(
+  username: string,
+  idNumber: string,
+  pass: string,
+  skipInvalidate = false,
+  options?: { preservePanopto?: boolean }
+): Promise<string> {
+  const epoch = sessionEpoch;
   // 0. Force a clean session state unless skipInvalidate is set.
   if (!skipInvalidate) {
     try {
-      await invalidateSsoSession();
+      await invalidateSsoSession({ preservePanopto: options?.preservePanopto });
     } catch (e) {
       console.log('Failed to invalidate existing SSO session before login', e);
     }
+  }
+  if (epoch !== sessionEpoch) {
+    throw new Error('Session changed during login');
   }
 
   // 1. Initial request to login/index.php to get baseUrl
@@ -2271,6 +2495,9 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
       const dashboardHtml = await dashboardRes.text();
       const dashSesskeyMatch = dashboardHtml.match(/"sesskey":"([^"]+)"/);
       if (dashSesskeyMatch) {
+        if (epoch !== sessionEpoch) {
+          throw new Error('Session changed during login');
+        }
         const sesskey = dashSesskeyMatch[1];
         await setStoredSesskey(sesskey);
 
@@ -2290,6 +2517,9 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
                         || trs.find(t => /mobile/i.test(t));
           const tokenMatch = targetTr ? targetTr.match(/action=resetwstoken(?:&amp;|&)tokenid=(\d+)/i) : null;
           if (tokenMatch) {
+            if (epoch !== sessionEpoch) {
+              throw new Error('Session changed during login');
+            }
             const tokenId = tokenMatch[1];
             const resetUrl = `${manageUrl}?action=resetwstoken&tokenid=${tokenId}&confirm=1&sesskey=${sesskey}`;
             const resetRes = await fetch(resetUrl, { credentials: 'include' });
@@ -2300,9 +2530,13 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
             }
           }
         } catch (e) {
+          if (epoch !== sessionEpoch) throw e;
           console.warn('[loginTauSso] Could not scrape mobile token from dashboard session:', e);
         }
 
+        if (epoch !== sessionEpoch) {
+          throw new Error('Session changed during login');
+        }
         const finalToken = scrapedToken || `web_session_${Date.now()}`;
         await setStoredToken(finalToken);
         console.log('[loginTauSso] Recovered token from existing dashboard session');
@@ -2411,6 +2645,10 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
      baseUrl = myUrlMatch ? myUrlMatch[1].replace(/\/$/, '') : 'https://moodle.tau.ac.il';
   }
 
+  if (epoch !== sessionEpoch) {
+    throw new Error('Session changed during login');
+  }
+
   const sesskey = sesskeyMatch[1];
   await setStoredSesskey(sesskey);
   
@@ -2429,6 +2667,9 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
     const tokenMatch = targetTr ? targetTr.match(/action=resetwstoken(?:&amp;|&)tokenid=(\d+)/i) : null;
     
     if (tokenMatch) {
+      if (epoch !== sessionEpoch) {
+        throw new Error('Session changed during login');
+      }
       const tokenId = tokenMatch[1];
       
       // Reset the token via GET confirmation link
@@ -2443,7 +2684,12 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
       }
     }
   } catch (e) {
+    if (epoch !== sessionEpoch) throw e;
     console.warn('[loginTauSso] Could not scrape mobile token, proceeding with web session fallback:', e);
+  }
+
+  if (epoch !== sessionEpoch) {
+    throw new Error('Session changed during login');
   }
 
   const finalToken = scrapedToken || `web_session_${Date.now()}`;
@@ -2458,6 +2704,45 @@ async function loginTauSso(username: string, idNumber: string, pass: string, ski
 export interface PanoptoStepResult {
   status: string;
   detail?: string;
+}
+
+/**
+ * Secret-free probe executed in MAIN world solely to inspect `window.Panopto.user`.
+ */
+export function probePanoptoMainWorldUser(): PanoptoStepResult | null {
+  try {
+    const win = window as any;
+    const host = window.location.hostname.toLowerCase();
+    const isPanoptoHost =
+      host === 'panopto.eu' ||
+      host.endsWith('.panopto.eu') ||
+      host === 'panopto.tau.ac.il' ||
+      host.endsWith('.panopto.tau.ac.il');
+    if (!isPanoptoHost) {
+      return null;
+    }
+    const panoptoUser = win.Panopto?.user;
+    const isPanoptoAuthed = Boolean(
+      panoptoUser?.isAuthenticated &&
+        panoptoUser?.userId &&
+        String(panoptoUser.userId) !== '00000000-0000-0000-0000-000000000000'
+    );
+    if (!isPanoptoAuthed) {
+      return null;
+    }
+    const href = window.location.href;
+    const now = Date.now();
+    if (href.includes('/Auth/Login.aspx')) {
+      if (!win.__noodleAuthedRedirectAt || now - win.__noodleAuthedRedirectAt > 3000) {
+        win.__noodleAuthedRedirectAt = now;
+        window.location.href = 'https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx';
+      }
+      return { status: 'panopto_already_authenticated_redirecting', detail: href };
+    }
+    return { status: 'panopto_already_authenticated', detail: href };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2479,7 +2764,12 @@ export function injectedPanoptoLoginStep(
     const href = window.location.href;
 
     // 1. On Panopto domain: check if already authenticated or trigger external SSO login
-    if (host.includes('panopto.eu') || host.includes('panopto.tau.ac.il')) {
+    if (
+      host === 'panopto.eu' ||
+      host.endsWith('.panopto.eu') ||
+      host === 'panopto.tau.ac.il' ||
+      host.endsWith('.panopto.tau.ac.il')
+    ) {
       const panoptoUser = win.Panopto?.user;
       const isPanoptoAuthed = Boolean(
         panoptoUser?.isAuthenticated &&
@@ -2549,7 +2839,7 @@ export function injectedPanoptoLoginStep(
     }
 
     // 2. On Moodle login page (if Panopto SSO bounces via Moodle): click SAML login button
-    if (host.includes('moodle') && host.includes('tau.ac.il') && href.includes('/login/')) {
+    if ((host === 'moodle.tau.ac.il' || host.endsWith('.moodle.tau.ac.il')) && href.includes('/login/')) {
       const samlBtn = document.querySelector<HTMLElement>(
         'a[href*="/auth/saml2/login.php"], .login-btn, a.btn-primary'
       );
@@ -2561,8 +2851,8 @@ export function injectedPanoptoLoginStep(
       return { status: 'on_moodle_login', detail: href };
     }
 
-    // 3. On TAU NIDP portal (nidp.tau.ac.il): check for invalid credentials errors FIRST before submitting
-    if (host.includes('nidp.tau.ac.il')) {
+    // 3. On TAU NIDP portal (exact hostname nidp.tau.ac.il): check for invalid credentials errors FIRST before submitting
+    if (host === 'nidp.tau.ac.il') {
       const errNodes = Array.from(
         document.querySelectorAll<HTMLElement>('.error, .alert-danger, [role="alert"]')
       );
@@ -2585,68 +2875,68 @@ export function injectedPanoptoLoginStep(
       ) {
         return { status: 'invalid_credentials', detail: visibleBannerText || href };
       }
-    }
 
-    const userEl = document.querySelector<HTMLInputElement>('#Ecom_User_ID, input[name="Ecom_User_ID"]');
-    const pidEl = document.querySelector<HTMLInputElement>('#Ecom_User_Pid, input[name="Ecom_User_Pid"]');
-    const passEl = document.querySelector<HTMLInputElement>('#Ecom_Password, input[name="Ecom_Password"]');
+      const userEl = document.querySelector<HTMLInputElement>('#Ecom_User_ID, input[name="Ecom_User_ID"]');
+      const pidEl = document.querySelector<HTMLInputElement>('#Ecom_User_Pid, input[name="Ecom_User_Pid"]');
+      const passEl = document.querySelector<HTMLInputElement>('#Ecom_Password, input[name="Ecom_Password"]');
 
-    if (userEl && pidEl && passEl) {
-      if (!username || !idNumber || !password) {
-        return { status: 'nidp_form_visible_no_creds', detail: href };
-      }
-      // Submit credentials AT MOST ONCE per hidden tab to avoid NIDP lockout
-      if (win.__noodleNidpSubmittedOnce) {
-        return { status: 'waiting_after_nidp_submit', detail: href };
-      }
-      win.__noodleNidpSubmittedOnce = true;
-
-      const setField = (el: HTMLInputElement, val: string) => {
-        el.focus();
-        const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-        if (descriptor && descriptor.set) {
-          descriptor.set.call(el, val);
-        } else {
-          el.value = val;
+      if (userEl && pidEl && passEl) {
+        if (!username || !idNumber || !password) {
+          return { status: 'nidp_form_visible_no_creds', detail: href };
         }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      };
+        // Submit credentials AT MOST ONCE per hidden tab to avoid NIDP lockout
+        if (win.__noodleNidpSubmittedOnce) {
+          return { status: 'waiting_after_nidp_submit', detail: href };
+        }
+        win.__noodleNidpSubmittedOnce = true;
 
-      setField(userEl, username);
-      setField(pidEl, idNumber);
-      setField(passEl, password);
-
-      const form = passEl.closest('form') || document.querySelector('form');
-      const submitBtn =
-        document.querySelector<HTMLElement>(
-          '#loginButton2, button[type="submit"], input[type="submit"], input[type="image"], [onclick*="submit" i], [onclick*="login" i]'
-        ) || (form ? form.querySelector<HTMLElement>('button, input[type="button"]') : null);
-
-      if (submitBtn) {
-        submitBtn.click();
-      } else {
-        const enterOpts = {
-          key: 'Enter',
-          code: 'Enter',
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          cancelable: true,
-        };
-        passEl.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
-        passEl.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
-        passEl.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
-        if (form) {
-          if (typeof (form as any).requestSubmit === 'function') {
-            (form as any).requestSubmit();
+        const setField = (el: HTMLInputElement, val: string) => {
+          el.focus();
+          const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+          if (descriptor && descriptor.set) {
+            descriptor.set.call(el, val);
           } else {
-            form.submit();
+            el.value = val;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+
+        setField(userEl, username);
+        setField(pidEl, idNumber);
+        setField(passEl, password);
+
+        const form = passEl.closest('form') || document.querySelector('form');
+        const submitBtn =
+          document.querySelector<HTMLElement>(
+            '#loginButton2, button[type="submit"], input[type="submit"], input[type="image"], [onclick*="submit" i], [onclick*="login" i]'
+          ) || (form ? form.querySelector<HTMLElement>('button, input[type="button"]') : null);
+
+        if (submitBtn) {
+          submitBtn.click();
+        } else {
+          const enterOpts = {
+            key: 'Enter',
+            code: 'Enter',
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          };
+          passEl.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
+          passEl.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
+          passEl.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+          if (form) {
+            if (typeof (form as any).requestSubmit === 'function') {
+              (form as any).requestSubmit();
+            } else {
+              form.submit();
+            }
           }
         }
-      }
 
-      return { status: 'submitted_nidp_credentials', detail: href };
+        return { status: 'submitted_nidp_credentials', detail: href };
+      }
     }
 
     // 4. SAML auto-post relay form fallback if background tab throttling delayed onload submit
@@ -2666,11 +2956,41 @@ export function injectedPanoptoLoginStep(
   }
 }
 
-async function getPanoptoCookies(): Promise< browser.Cookies.Cookie[] > {
-  const results: browser.Cookies.Cookie[] = [];
+const PANOPTO_HOST = 'tau.cloud.panopto.eu';
+
+function appliesToPanoptoHost(cookie: browser.Cookies.Cookie): boolean {
+  const cleanDomain = (cookie.domain || '').replace(/^\./, '').toLowerCase();
+  if (!cleanDomain) return false;
+  if (cleanDomain === PANOPTO_HOST) return true;
+  if (cookie.hostOnly === true) return false;
+  return PANOPTO_HOST.endsWith(`.${cleanDomain}`);
+}
+
+function shouldPreferPanoptoCookie(
+  candidate: browser.Cookies.Cookie,
+  existing: browser.Cookies.Cookie
+): boolean {
+  const candPartitioned = Boolean((candidate as CookieWithPartitionKey).partitionKey);
+  const existPartitioned = Boolean((existing as CookieWithPartitionKey).partitionKey);
+  if (candPartitioned !== existPartitioned) {
+    return !candPartitioned;
+  }
+  const candClean = (candidate.domain || '').replace(/^\./, '').toLowerCase();
+  const existClean = (existing.domain || '').replace(/^\./, '').toLowerCase();
+  if (candClean !== existClean) {
+    if (candClean === PANOPTO_HOST) return true;
+    if (existClean === PANOPTO_HOST) return false;
+  }
+  const candExp = candidate.expirationDate ?? Infinity;
+  const existExp = existing.expirationDate ?? Infinity;
+  return candExp > existExp;
+}
+
+export async function getPanoptoCookies(): Promise<browser.Cookies.Cookie[]> {
+  const collected: browser.Cookies.Cookie[] = [];
   try {
     const standard = await browser.cookies.getAll({ domain: 'panopto.eu' });
-    results.push(...standard);
+    collected.push(...standard);
   } catch {
     // Ignore
   }
@@ -2680,30 +3000,65 @@ async function getPanoptoCookies(): Promise< browser.Cookies.Cookie[] > {
       domain: 'panopto.eu',
       partitionKey: {},
     } as any);
-    for (const c of partitioned) {
-      if (!results.some((existing) => existing.name === c.name && existing.value === c.value)) {
-        results.push(c);
-      }
-    }
+    collected.push(...partitioned);
   } catch {
     // Ignore on browsers that do not support partitionKey filter
   }
-  return results;
+
+  const deduped = new Map<string, browser.Cookies.Cookie>();
+  for (const c of collected) {
+    if (!appliesToPanoptoHost(c)) continue;
+    const cleanDomain = (c.domain || '').replace(/^\./, '').toLowerCase();
+    const key = `${cleanDomain}|${c.name}`;
+    const prev = deduped.get(key);
+    if (!prev || shouldPreferPanoptoCookie(c, prev)) {
+      deduped.set(key, c);
+    }
+  }
+  return Array.from(deduped.values());
 }
 
 const PANOPTO_COOKIE_DNR_RULE_ID = 2026;
 
-async function syncPanoptoCookieToDnr(): Promise<void> {
+function getExtensionOriginHost(): string | null {
   try {
+    const baseUrl = browser.runtime?.getURL?.('');
+    if (!baseUrl) return null;
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname;
+    if (host && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(host)) {
+      return host;
+    }
+  } catch {
+    // Ignore invalid runtime URL
+  }
+  return null;
+}
+
+export async function syncPanoptoCookieToDnr(): Promise<void> {
+  try {
+    const epoch = sessionEpoch;
     const dnr =
       (typeof chrome !== 'undefined' && (chrome as any).declarativeNetRequest) ||
       (browser as any).declarativeNetRequest;
     if (!dnr || typeof dnr.updateDynamicRules !== 'function') return;
 
     const nowSec = Date.now() / 1000;
-    const cookies = (await getPanoptoCookies()).filter(
+    const rawCookies = (await getPanoptoCookies()).filter(
       (c) => Boolean(c.value) && (!c.expirationDate || c.expirationDate > nowSec)
     );
+    if (epoch !== sessionEpoch) return;
+
+    // Deduplicate by cookie name across host/domain levels so Cookie header has unique names
+    const byName = new Map<string, browser.Cookies.Cookie>();
+    for (const c of rawCookies) {
+      const prev = byName.get(c.name);
+      if (!prev || shouldPreferPanoptoCookie(c, prev)) {
+        byName.set(c.name, c);
+      }
+    }
+    const cookies = Array.from(byName.values());
+
     const aspxCookie = cookies.find((c) => c.name.toUpperCase().includes('ASPXAUTH'));
     if (!aspxCookie) {
       await dnr.updateDynamicRules({ removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID] }).catch(() => {});
@@ -2714,29 +3069,46 @@ async function syncPanoptoCookieToDnr(): Promise<void> {
       .map((c) => `${c.name}=${c.value}`)
       .join('; ');
 
-    await dnr.updateDynamicRules({
-      removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID],
-      addRules: [
-        {
-          id: PANOPTO_COOKIE_DNR_RULE_ID,
-          priority: 10,
-          action: {
-            type: 'modifyHeaders',
-            requestHeaders: [
-              {
-                header: 'Cookie',
-                operation: 'set',
-                value: cookieHeaderValue,
-              },
-            ],
+    const extensionOriginHost = getExtensionOriginHost();
+    const buildRule = (includeInitiatorDomains: boolean) => ({
+      id: PANOPTO_COOKIE_DNR_RULE_ID,
+      priority: 10,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [
+          {
+            header: 'Cookie',
+            operation: 'set',
+            value: cookieHeaderValue,
           },
-          condition: {
-            urlFilter: '||tau.cloud.panopto.eu',
-            resourceTypes: ['xmlhttprequest'],
-          },
-        },
-      ],
+        ],
+      },
+      condition: {
+        urlFilter: '||tau.cloud.panopto.eu',
+        resourceTypes: ['xmlhttprequest'],
+        ...(includeInitiatorDomains && extensionOriginHost
+          ? { initiatorDomains: [extensionOriginHost] }
+          : {}),
+      },
     });
+
+    if (epoch !== sessionEpoch) return;
+    try {
+      await dnr.updateDynamicRules({
+        removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID],
+        addRules: [buildRule(Boolean(extensionOriginHost))],
+      });
+    } catch (ruleErr) {
+      // Some Firefox versions reject moz-extension UUIDs in initiatorDomains
+      if (extensionOriginHost && isFirefoxExtensionRuntime()) {
+        await dnr.updateDynamicRules({
+          removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID],
+          addRules: [buildRule(false)],
+        });
+      } else {
+        throw ruleErr;
+      }
+    }
     console.log('[Panopto][DNR] Attached Panopto cookies via declarativeNetRequest dynamic rule.');
   } catch (err) {
     console.warn('[Panopto][DNR] Could not configure dynamic cookie rule:', err);
@@ -2766,7 +3138,18 @@ async function clearPanoptoAuthCookies(): Promise<void> {
     if (dnr && typeof dnr.updateDynamicRules === 'function') {
       await dnr.updateDynamicRules({ removeRuleIds: [PANOPTO_COOKIE_DNR_RULE_ID] }).catch(() => {});
     }
-    const cookies = await getPanoptoCookies();
+    const cookies: browser.Cookies.Cookie[] = [
+      ...(await browser.cookies.getAll({ domain: 'panopto.eu' }).catch(() => [])),
+    ];
+    try {
+      const partitioned = await browser.cookies.getAll({
+        domain: 'panopto.eu',
+        partitionKey: {},
+      } as any);
+      cookies.push(...partitioned);
+    } catch {
+      // Ignore on browsers that do not support partitionKey filter
+    }
     for (const cookie of cookies) {
       if (cookie.name.toUpperCase().includes('ASPXAUTH')) {
         const cleanDomain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
@@ -2861,10 +3244,12 @@ export async function ensurePanoptoAuthViaHiddenTab(
   }
 
   activePanoptoHiddenTabPromise = (async () => {
+    const epoch = sessionEpoch;
     let tabId: number | undefined;
     try {
       // Verify whether the current .ASPXAUTH cookie is genuinely active on Panopto's Data.svc API
       if (await isPanoptoServerSessionAuthenticated()) {
+        if (epoch !== sessionEpoch) return false;
         if (!forceRefresh) {
           console.log('[Panopto][HiddenTab] Active Panopto server session verified via Data.svc; skipping hidden-tab login.');
         } else {
@@ -2874,6 +3259,7 @@ export async function ensurePanoptoAuthViaHiddenTab(
         }
         return true;
       }
+      if (epoch !== sessionEpoch) return false;
 
       const gate = canAttemptAutoReauth(await getSessionKeepAliveState());
       if (!gate.allowed) {
@@ -2882,6 +3268,7 @@ export async function ensurePanoptoAuthViaHiddenTab(
       }
 
       const resolvedCreds = creds || (await getMoodleCredentials()) || undefined;
+      if (epoch !== sessionEpoch) return false;
 
       // In Firefox/Zen, verify if host permissions for panopto.eu are actually granted
       if (typeof browser !== 'undefined' && browser.permissions?.contains) {
@@ -2893,16 +3280,19 @@ export async function ensurePanoptoAuthViaHiddenTab(
             console.warn(
               '[Panopto][HiddenTab] Host permission for "https://*.panopto.eu/*" is NOT granted in this browser! In Firefox/Zen, grant this in about:addons -> Noodle -> Permissions tab or via Extension Settings.'
             );
+            return false;
           }
         } catch {
           // Ignore
         }
       }
+      if (epoch !== sessionEpoch) return false;
 
       // Only clear cookies if an explicit force refresh was requested
       if (forceRefresh && (await hasPanoptoAuthCookie())) {
         await clearPanoptoAuthCookies();
       }
+      if (epoch !== sessionEpoch) return false;
 
       console.log('[Panopto][HiddenTab] Opening hidden background tab for Panopto SSO login...');
       const tab = await browser.tabs.create({
@@ -2912,6 +3302,9 @@ export async function ensurePanoptoAuthViaHiddenTab(
       tabId = tab.id;
       if (tabId === undefined) {
         console.warn('[Panopto][HiddenTab] Created tab has no ID.');
+        return false;
+      }
+      if (epoch !== sessionEpoch) {
         return false;
       }
 
@@ -2932,36 +3325,80 @@ export async function ensurePanoptoAuthViaHiddenTab(
           .filter((x): x is PanoptoStepResult => x !== null);
       };
 
-      const executeStepInTab = async (targetTabId: number): Promise<PanoptoStepResult[]> => {
-        const argList = [
-          resolvedCreds?.username || '',
-          resolvedCreds?.idNumber || '',
-          resolvedCreds?.password || '',
-        ];
-        if (scriptingApi && typeof scriptingApi.executeScript === 'function') {
+      const executeStepInTab = async (
+        targetTabId: number,
+        currentUrl: string
+      ): Promise<PanoptoStepResult[]> => {
+        if (!scriptingApi || typeof scriptingApi.executeScript !== 'function') {
+          return [];
+        }
+
+        let hostname = '';
+        try {
+          hostname = new URL(currentUrl).hostname.toLowerCase();
+        } catch {
+          hostname = '';
+        }
+
+        // Secret-free MAIN-world probe solely to inspect window.Panopto.user
+        const isPanoptoHost =
+          hostname === 'panopto.eu' ||
+          hostname.endsWith('.panopto.eu') ||
+          hostname === 'panopto.tau.ac.il' ||
+          hostname.endsWith('.panopto.tau.ac.il');
+        if (isPanoptoHost) {
           try {
-            const res = await scriptingApi.executeScript({
-              target: { tabId: targetTabId, allFrames: true },
+            const probeRes = await scriptingApi.executeScript({
+              target: { tabId: targetTabId, allFrames: false },
               world: 'MAIN',
+              func: probePanoptoMainWorldUser,
+            });
+            const normalizedProbe = normalizeStepResults(probeRes);
+            if (
+              normalizedProbe.some(
+                (s) =>
+                  s.status === 'panopto_already_authenticated' ||
+                  s.status === 'panopto_already_authenticated_redirecting'
+              )
+            ) {
+              return normalizedProbe;
+            }
+          } catch {
+            // Ignore if world: 'MAIN' is unsupported on this browser
+          }
+        }
+
+        const isExactNidpHost = hostname === 'nidp.tau.ac.il';
+        const argList = isExactNidpHost
+          ? [
+              resolvedCreds?.username || '',
+              resolvedCreds?.idNumber || '',
+              resolvedCreds?.password || '',
+            ]
+          : ['', '', ''];
+
+        try {
+          const res = await scriptingApi.executeScript({
+            target: { tabId: targetTabId, allFrames: false },
+            world: 'ISOLATED',
+            func: injectedPanoptoLoginStep,
+            args: argList,
+          });
+          return normalizeStepResults(res);
+        } catch {
+          try {
+            // Omit world (defaults to ISOLATED) for browsers that reject explicit world param
+            const res = await scriptingApi.executeScript({
+              target: { tabId: targetTabId, allFrames: false },
               func: injectedPanoptoLoginStep,
               args: argList,
             });
             return normalizeStepResults(res);
-          } catch {
-            try {
-              const res = await scriptingApi.executeScript({
-                target: { tabId: targetTabId, allFrames: true },
-                func: injectedPanoptoLoginStep,
-                args: argList,
-              });
-              return normalizeStepResults(res);
-            } catch (e2) {
-              console.warn('[Panopto][HiddenTab] executeScript failed in tab:', e2);
-              return [];
-            }
+          } catch (e2) {
+            console.warn('[Panopto][HiddenTab] executeScript failed in tab:', e2);
+            return [];
           }
         }
-        return [];
       };
 
       const startTime = Date.now();
@@ -2970,15 +3407,19 @@ export async function ensurePanoptoAuthViaHiddenTab(
       let unauthedHomeTicks = 0;
 
       while (Date.now() - startTime < timeoutMs) {
+        if (epoch !== sessionEpoch) return false;
         await new Promise((r) => setTimeout(r, 650));
+        if (epoch !== sessionEpoch) return false;
 
         let currentTab: any;
         try {
           currentTab = await browser.tabs.get(tabId);
         } catch {
           console.warn('[Panopto][HiddenTab] Hidden tab was closed before authentication finished.');
+          if (epoch !== sessionEpoch) return false;
           return await isPanoptoServerSessionAuthenticated();
         }
+        if (epoch !== sessionEpoch) return false;
 
         const currentUrl = String(currentTab?.url || '');
         const hasAuthCookie = await hasPanoptoAuthCookie();
@@ -2989,6 +3430,7 @@ export async function ensurePanoptoAuthViaHiddenTab(
           !currentUrl.includes('/Auth/Login.aspx')
         ) {
           if (await isPanoptoServerSessionAuthenticated()) {
+            if (epoch !== sessionEpoch) return false;
             console.log(
               `[Panopto][HiddenTab] Authenticated Panopto session at ${currentUrl} (serverReady=true)! Closing hidden tab.`
             );
@@ -3009,7 +3451,8 @@ export async function ensurePanoptoAuthViaHiddenTab(
         // Only inject once the tab has navigated to an http/https URL
         if (currentUrl.startsWith('http')) {
           try {
-            const stepStates = await executeStepInTab(tabId);
+            const stepStates = await executeStepInTab(tabId, currentUrl);
+            if (epoch !== sessionEpoch) return false;
             const summary = stepStates
               .map((s) => (s.detail ? `${s.status} (${s.detail})` : s.status))
               .join(' | ');
@@ -3019,6 +3462,7 @@ export async function ensurePanoptoAuthViaHiddenTab(
             }
 
             if (stepStates.some((s) => s.status === 'invalid_credentials')) {
+              if (epoch !== sessionEpoch) return false;
               console.warn('[Panopto][HiddenTab] NIDP returned invalid credentials; tripping circuit breaker and closing hidden tab.');
               const prevState = await getSessionKeepAliveState();
               const wasInvalidated = prevState.credentialsInvalidatedAt !== null;
@@ -3030,7 +3474,9 @@ export async function ensurePanoptoAuthViaHiddenTab(
             }
 
             if (stepStates.some((s) => s.status === 'panopto_already_authenticated')) {
+              if (epoch !== sessionEpoch) return false;
               const serverOk = await isPanoptoServerSessionAuthenticated();
+              if (epoch !== sessionEpoch) return false;
               console.log(
                 `[Panopto][HiddenTab] Tab confirmed authenticated Panopto session (serverOk=${serverOk}, hasAuthCookie=${hasAuthCookie}). Closing hidden tab.`
               );
@@ -3042,7 +3488,9 @@ export async function ensurePanoptoAuthViaHiddenTab(
         }
       }
 
+      if (epoch !== sessionEpoch) return false;
       const finalCookieCheck = (await hasPanoptoAuthCookie()) || (await isPanoptoServerSessionAuthenticated());
+      if (epoch !== sessionEpoch) return false;
       console.warn(
         `[Panopto][HiddenTab] Timed out after ${timeoutMs}ms waiting for Panopto redirect (authenticated=${finalCookieCheck}).`
       );

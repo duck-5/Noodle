@@ -479,6 +479,107 @@ describe('Local FS Planner & Path Sanitizer (#18)', () => {
       });
       expect(filteredPlan.files.map((f) => f.courseId)).toEqual([100]);
     });
+
+    it('pre-seeds reservedPathOwner from existingManifest so new files cannot hijack existing files, and disambiguates file vs directory collisions', () => {
+      const syncResult: SyncResult = {
+        files: [
+          // New file with smaller id appearing FIRST
+          {
+            id: 10,
+            courseId: 101,
+            courseName: 'Algorithms',
+            sectionId: 1,
+            sectionName: 'General',
+            fileName: 'notes.pdf',
+            fileUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/10/content/1/notes.pdf',
+            fileSize: 100,
+            mimeType: 'application/pdf',
+            timeModified: 200,
+          },
+          // Existing file tracked in manifest appearing SECOND
+          {
+            id: 20,
+            courseId: 101,
+            courseName: 'Algorithms',
+            sectionId: 1,
+            sectionName: 'General',
+            fileName: 'notes.pdf',
+            fileUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/20/content/1/notes.pdf',
+            fileSize: 200,
+            mimeType: 'application/pdf',
+            timeModified: 100,
+          },
+          // Extensionless file sharing name with a folder below (case-insensitive)
+          {
+            id: 30,
+            courseId: 101,
+            courseName: 'Algorithms',
+            sectionId: 1,
+            sectionName: 'General',
+            fileName: 'README',
+            fileUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/30/content/1/README',
+            fileSize: 50,
+            mimeType: 'text/plain',
+            timeModified: 100,
+          },
+        ],
+        folders: [
+          {
+            id: 40,
+            instanceId: 40,
+            courseId: 101,
+            courseName: 'Algorithms',
+            sectionId: 1,
+            sectionName: 'General',
+            name: 'readme',
+            moodleUrl: 'https://moodle.tau.ac.il/mod/folder/view.php?id=40',
+            totalSize: 300,
+            files: [
+              {
+                fileName: 'guide.pdf',
+                relativePath: '',
+                fileSize: 300,
+                fileUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/40/content/1/guide.pdf',
+                downloadUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/40/content/1/guide.pdf',
+                timeModified: 100,
+              },
+            ],
+          },
+        ],
+        sections: [],
+        assignments: [],
+        meetings: [],
+        errors: [],
+        syncedAt: '2026-11-10T10:00:00Z',
+      };
+
+      const plan = buildLocalFsTreePlan(syncResult, {
+        existingCourseFolderNames: { 101: 'Algorithms' },
+        existingManifest: {
+          'res:101:20:notes.pdf': {
+            moodleFileId: 'res:101:20:notes.pdf',
+            relativePath: 'Algorithms/General/notes.pdf',
+            lastModified: 100,
+          },
+          // Deleted file not in current sync should NOT reserve path
+          'res:101:999:deleted.pdf': {
+            moodleFileId: 'res:101:999:deleted.pdf',
+            relativePath: 'Algorithms/General/README',
+            lastModified: 100,
+          },
+        },
+      });
+
+      const existingItem = plan.files.find((f) => f.moodleFileId === 'res:101:20:notes.pdf');
+      const newItem = plan.files.find((f) => f.moodleFileId === 'res:101:10:notes.pdf');
+      expect(existingItem?.relativePath).toBe('Algorithms/General/notes.pdf');
+      expect(newItem?.relativePath).toBe('Algorithms/General/notes (2).pdf');
+
+      const readmeFile = plan.files.find((f) => f.moodleFileId === 'res:101:30:README');
+      const folderFile = plan.files.find((f) => f.moodleFileId === 'fld:101:40::guide.pdf');
+      expect(readmeFile?.relativePath).toBe('Algorithms/General/README');
+      expect(folderFile?.relativePath).toBe('Algorithms/General/readme (2)/guide.pdf');
+    });
   });
 });
 

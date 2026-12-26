@@ -406,6 +406,9 @@ export function SsoWebViewModal({
     if (mode === 'panopto' && !handledRef.current && visibleRef.current) {
       try {
         const rawUrl = event?.nativeEvent?.url || currentUrlRef.current || currentUrl;
+        if (event?.nativeEvent?.url) {
+          currentUrlRef.current = event.nativeEvent.url;
+        }
         let parsed: URL;
         try {
           parsed = new URL(rawUrl);
@@ -427,6 +430,18 @@ export function SsoWebViewModal({
             credsRef.current ??
             (credsPromiseRef.current ? await credsPromiseRef.current : null);
           if (!isMountedRef.current || !visibleRef.current || handledRef.current) return;
+          let liveParsed: URL;
+          try {
+            liveParsed = new URL(currentUrlRef.current);
+          } catch {
+            return;
+          }
+          if (
+            liveParsed.protocol !== 'https:' ||
+            liveParsed.hostname.toLowerCase() !== 'nidp.tau.ac.il'
+          ) {
+            return;
+          }
         }
 
         const js = buildPanoptoAutoLoginJs(isNidpHost ? creds : null, {
@@ -610,7 +625,12 @@ export function SsoWebViewModal({
               javaScriptEnabled={true}
               domStorageEnabled={true}
               originWhitelist={['https://*', 'http://*', 'moodlemobile://*', 'moodleapp://*']}
-              onLoadStart={() => {
+              onLoadStart={(e: { nativeEvent?: { url?: string } }) => {
+                const nextUrl = e?.nativeEvent?.url;
+                if (nextUrl) {
+                  currentUrlRef.current = nextUrl;
+                  setCurrentUrl(nextUrl);
+                }
                 setLoading(true);
                 setLoadError(null);
               }}

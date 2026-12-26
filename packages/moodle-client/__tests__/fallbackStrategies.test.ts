@@ -302,6 +302,7 @@ describe('Fallback Strategy Architecture', () => {
       const rest = new RestMoodleStrategy({
         token: 'TEST_TOKEN',
         baseUrl: 'https://moodle.tau.ac.il',
+        enableScraping: true,
       });
 
       expect(rest.isOperationSupported('getSiteInfo')).toBe(true);
@@ -317,6 +318,16 @@ describe('Fallback Strategy Architecture', () => {
       (global.fetch as jest.Mock).mockClear();
       await expect(rest.getSiteInfo()).rejects.toThrow(/cooldown/);
       expect(global.fetch).not.toHaveBeenCalled();
+
+      // When enableScraping is omitted or false, REST cooldown must NOT activate or block calls
+      RestMoodleStrategy.resetCooldown();
+      const pureRest = new RestMoodleStrategy({
+        token: 'TEST_TOKEN',
+        baseUrl: 'https://moodle.tau.ac.il',
+      });
+      await expect(pureRest.getSiteInfo()).rejects.toThrow(/חריגת בקרת גישה/);
+      expect(RestMoodleStrategy.isCoolingDown()).toBe(false);
+      expect(pureRest.isOperationSupported('getSiteInfo')).toBe(true);
     } finally {
       global.fetch = originalFetch;
       RestMoodleStrategy.resetCooldown();
@@ -927,6 +938,136 @@ describe('Fallback Strategy Architecture', () => {
       enableScraping: true,
     });
     const scrapingOnStrategies = (scrapingOnClient as any).strategies.map((s: any) => s.name);
-    expect(scrapingOnStrategies).toEqual(['REST', 'AJAX', 'Scraper']);
+    expect(scrapingOnStrategies).toEqual(['REST', 'AJAX', 'Scraper']);
+  });
+
+  it('TC-FALLBACK-20: RestMoodleStrategy keeps root courses on baseUrl without trailing slash and avoids archive misrouting', async () => {
+    const { RestMoodleStrategy } = await import('../src/strategies/restStrategy.js');
+    const fetchedUrls: string[] = [];
+    const customFetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(url);
+      const body = init?.body ? String(init.body) : '';
+      fetchedUrls.push(urlStr);
+
+      if (urlStr.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => [
+            {
+              id: 201,
+              shortname: '0368-1111-01-2027-1',
+              fullname: '03681111 - Semester A Next Year',
+              idnumber: '0368-1111-01-2027-1',
+            },
+            {
+              id: 202,
+              shortname: '0368-2222-01',
+              fullname: '03682222 - Course Mentioning 2023 Syllabus',
+              idnumber: '',
+            },
+          ],
+        } as unknown as Response;
+      }
+      if (body.includes('mod_assign_get_assignments') || urlStr.includes('mod_assign_get_assignments')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            courses: [
+              {
+                id: 201,
+                shortname: '0368-1111-01-2027-1',
+                fullname: '03681111 - Semester A Next Year',
+                assignments: [{ id: 901, cmid: 1901, course: 201, name: 'HW 1', duedate: 0 }],
+              },
+            ],
+          }),
+        } as unknown as Response;
+      }
+      if (body.includes('gradereport_user_get_grade_items')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ usergrades: [] }) } as unknown as Response;
+      }
+      if (body.includes('mod_assign_get_submission_status')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ lastattempt: {} }) } as unknown as Response;
+      }
+      if (body.includes('core_course_get_contents')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [] } as unknown as Response;
+      }
+      if (body.includes('mod_quiz_get_quizzes_by_courses')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({ quizzes: [] }) } as unknown as Response;
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) } as unknown as Response;
+    });
+
+    const rest = new RestMoodleStrategy({
+      baseUrl: 'https://moodle.tau.ac.il/',
+      token: 'tok',
+      fetch: customFetch as any,
+    });
+
+    const courses = await rest.getEnrolledCourses(1);
+    expect(courses[0].year).toBe('2027');
+    expect(courses[0].instanceUrl).toBe('https://moodle.tau.ac.il');
+    expect(courses[1].year).toBe('2023');
+    expect(courses[1].instanceUrl).toBe('https://moodle.tau.ac.il');
+
+    await rest.getAssignments([201, 202]);
+    await rest.getSubmissionStatus(901);
+    await rest.getGradeItems(201, 1);
+    await rest.getGradeItems(202, 1);
+    await rest.getCourseContents(201);
+    await rest.getQuizzes([201, 202]);
+
+    expect(fetchedUrls.every((u) => u.startsWith('https://moodle.tau.ac.il/webservice/rest/server.php'))).toBe(true);
+    expect(fetchedUrls.some((u) => u.includes('/2027/') || u.includes('/2023/'))).toBe(false);
+  });
+
+  it('TC-FALLBACK-21: MoodleClient throws UnsupportedStrategyError when optional strategy methods are missing', async () => {
+    const baseStrategy: IMoodleStrategy = {
+      name: 'PrimaryWithoutOptionals',
+      getSiteInfo: jest.fn(),
+      getEnrolledCourses: jest.fn(),
+      getAssignments: jest.fn(),
+      getSubmissionStatus: jest.fn(),
+      getGradeItems: jest.fn(),
+      getCourseContents: jest.fn(),
+      uploadFile: jest.fn(),
+      saveSubmission: jest.fn(),
+      submitForGrading: jest.fn(),
+      getAutoLoginKey: jest.fn(),
+      saveNoodleSettings: jest.fn(),
+      loadNoodleSettings: jest.fn(),
+    };
+
+    const clientNoOptionals = new MoodleClient('TEST_TOKEN', 'https://moodle.tau.ac.il', {
+      strategies: [baseStrategy],
+      devMode: false,
+    });
+
+    await expect(clientNoOptionals.getQuizzes([101])).rejects.toThrow(/All strategies failed for getQuizzes/);
+    await expect(clientNoOptionals.getQuizAttempts(501)).rejects.toThrow(/All strategies failed for getQuizAttempts/);
+    await expect(clientNoOptionals.updateActivityCompletionManually(901, true)).rejects.toThrow(
+      /All strategies failed for updateActivityCompletionManually/
+    );
+
+    const fallbackWithOptionals: IMoodleStrategy = {
+      ...baseStrategy,
+      name: 'FallbackWithOptionals',
+      getQuizzes: jest.fn().mockResolvedValue([{ id: 77 }]),
+      getQuizAttempts: jest.fn().mockResolvedValue([{ id: 88, state: 'finished' }]),
+      updateActivityCompletionManually: jest.fn().mockResolvedValue(true),
+    };
+
+    const clientWithFallback = new MoodleClient('TEST_TOKEN', 'https://moodle.tau.ac.il', {
+      strategies: [baseStrategy, fallbackWithOptionals],
+      devMode: false,
+    });
+
+    expect(await clientWithFallback.getQuizzes([101])).toEqual([{ id: 77 }]);
+    expect(await clientWithFallback.getQuizAttempts(501)).toEqual([{ id: 88, state: 'finished' }]);
+    expect(await clientWithFallback.updateActivityCompletionManually(901, true)).toBe(true);
   });
 });

@@ -11,7 +11,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import {
   Assignment,
+  aggregateUnifiedCourseItems,
   calculateGradesSummary,
+  expandTrackedCourseIds,
   formatSafeCourseDisplayName,
   isAdministrativeCourse,
 } from '@tautracker/moodle-client';
@@ -39,6 +41,7 @@ export default function GradesScreen() {
   const {
     syncResult,
     groupedCourses,
+    trackedCourseIds,
     coursesColorMap,
     coursesCustomNames,
     safeCourseDisplayNames,
@@ -48,6 +51,7 @@ export default function GradesScreen() {
     uncompletedAssignments,
     isSyncing,
     triggerSync,
+    tourActive,
     tourStep,
   } = useAppState();
 
@@ -72,16 +76,68 @@ export default function GradesScreen() {
     return ids;
   }, [groupedCourses?.administrativeUmbrella, syncResult.courses]);
 
+  const trackedAssignments = useMemo(() => {
+    const rawAssigns = syncResult.assignments || [];
+    const trackedIds = trackedCourseIds || [];
+    const hasTrackedFilter = trackedIds.length > 0;
+    const trackedSet = new Set(trackedIds);
+    const expandedSet = new Set(
+      expandTrackedCourseIds(trackedIds, groupedCourses)
+    );
+
+    const multiPortalGroups = (groupedCourses?.academicCourses || [])
+      .filter(
+        (u) =>
+          u.subCourses.length > 1 &&
+          (!hasTrackedFilter ||
+            u.subCourses.some(
+              (s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)
+            ))
+      )
+      .map((u) => ({
+        ...u,
+        subCourses: hasTrackedFilter
+          ? u.subCourses.filter(
+              (s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)
+            )
+          : u.subCourses,
+      }))
+      .filter((u) => u.subCourses.length > 1);
+
+    const childCourseIds = new Set<number>();
+    for (const u of multiPortalGroups) {
+      for (const s of u.subCourses) {
+        if (s.courseId !== u.id) {
+          childCourseIds.add(s.courseId);
+        }
+      }
+    }
+
+    const isTrackedId = (cid: number) =>
+      !hasTrackedFilter || expandedSet.has(cid) || trackedSet.has(cid);
+
+    let assignments = rawAssigns.filter(
+      (a) => !childCourseIds.has(a.courseId) && isTrackedId(a.courseId)
+    );
+
+    for (const u of multiPortalGroups) {
+      const agg = aggregateUnifiedCourseItems(u, syncResult);
+      assignments = assignments.filter((a) => a.courseId !== u.id).concat(agg.assignments);
+    }
+
+    return assignments;
+  }, [syncResult, groupedCourses, trackedCourseIds]);
+
   const summary = useMemo(() => {
     return calculateGradesSummary({
-      assignments: syncResult.assignments || [],
+      assignments: trackedAssignments,
       hiddenIdentifiers: hiddenAssignments,
       completedIdentifiers: completedAssignments,
       uncompletedIdentifiers: uncompletedAssignments,
       excludedCourseIds,
     });
   }, [
-    syncResult.assignments,
+    trackedAssignments,
     hiddenAssignments,
     completedAssignments,
     uncompletedAssignments,
@@ -250,18 +306,18 @@ export default function GradesScreen() {
             styles.gpaCard,
             {
               backgroundColor: theme.backgroundElement,
-              borderColor: tourStep === 4 ? theme.primary : theme.border,
-              borderWidth: tourStep === 4 ? 2 : 1,
-              borderLeftWidth: isRtl ? (tourStep === 4 ? 2 : 1) : 4,
-              borderRightWidth: isRtl ? 4 : tourStep === 4 ? 2 : 1,
+              borderColor: tourActive && tourStep === 5 ? theme.primary : theme.border,
+              borderWidth: tourActive && tourStep === 5 ? 2 : 1,
+              borderLeftWidth: isRtl ? (tourActive && tourStep === 5 ? 2 : 1) : 4,
+              borderRightWidth: isRtl ? 4 : tourActive && tourStep === 5 ? 2 : 1,
               borderLeftColor: isRtl
-                ? tourStep === 4
+                ? tourActive && tourStep === 5
                   ? theme.primary
                   : theme.border
                 : theme.secondary,
               borderRightColor: isRtl
                 ? theme.secondary
-                : tourStep === 4
+                : tourActive && tourStep === 5
                   ? theme.primary
                   : theme.border,
             },

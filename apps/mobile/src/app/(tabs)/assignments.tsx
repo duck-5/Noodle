@@ -572,7 +572,12 @@ export default function AssignmentsScreen() {
 
   const renderAssignmentCard = (item: EnrichedAssignment, idx: number) => {
     const isClosestMain =
-      idx === 0 && filterTodo && !item.isCompletedEffective && !item.isHiddenEffective;
+      idx === 0 &&
+      filterTodo &&
+      !item.isCompletedEffective &&
+      !item.isHiddenEffective &&
+      !item.hasDeadlinePassed &&
+      Boolean(item.deadline);
     const courseColor = resolveCourseColor(item.courseId);
     const courseDisplayName = resolveCourseName(item.courseId, item.courseName);
     const isExpanded = expandedUid === item.uidKey;
@@ -607,6 +612,7 @@ export default function AssignmentsScreen() {
         key={item.uidKey}
         active={isClosestMain}
         borderRadius={14}
+        innerBackgroundColor={theme.backgroundElement}
       >
         <View
           style={[

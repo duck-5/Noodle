@@ -1,4 +1,5 @@
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import browser from 'webextension-polyfill';
 import {
   classifyAuthTarget,
   extractMoodleInstanceBaseUrl,
@@ -8,6 +9,8 @@ import {
 import {
   getSettings,
   setSettings,
+  setTrackedCourseIds,
+  getSettingsTimestamps,
   getMoodleCredentials,
   setMoodleCredentials,
   getStoredToken,
@@ -23,11 +26,17 @@ import {
   dispatchServiceWorkerMessage,
   ensureMoodleWebSessionAlive,
   ensurePanoptoWebSessionAlive,
+  ensurePanoptoAuthViaHiddenTab,
   promotePartitionedPanoptoCookieIfNeeded,
+  getPanoptoCookies,
+  syncPanoptoCookieToDnr,
   setupSessionKeepAliveAlarm,
   clearUserSession,
   performSettingsSync,
+  performBackgroundSync,
+  reauthenticateForLocalFs,
   injectedPanoptoLoginStep,
+  messageHandler,
 } from '../src/background/serviceWorker.js';
 import {
   resetAllExtensionMocks,
@@ -37,6 +46,7 @@ import {
   getMockNotifications,
   getMockSyncStorage,
   seedMockSyncStorage,
+  setMockPermissions,
   mockState,
 } from './__mocks__/webextensionPolyfill.js';
 
@@ -578,6 +588,481 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
       await clearUserSession();
       expect(getMockAlarms().has(SESSION_KEEP_ALIVE_ALARM)).toBe(false);
       expect(await getSessionKeepAliveState()).toEqual(createDefaultSessionKeepAliveState());
+    });
+  });
+
+  describe('Security, isolation & reliability hardening', () => {
+    it('injectedPanoptoLoginStep refuses to autofill credentials on non-nidp.tau.ac.il hostnames', () => {
+      const prevWindow = (globalThis as Record<string, unknown>).window;
+      const prevDocument = (globalThis as Record<string, unknown>).document;
+      try {
+        const userEl = { value: '', focus: () => {}, dispatchEvent: () => {}, closest: () => null };
+        const pidEl = { value: '', focus: () => {}, dispatchEvent: () => {}, closest: () => null };
+        const passEl = { value: '', focus: () => {}, dispatchEvent: () => {}, closest: () => null };
+
+        (globalThis as Record<string, unknown>).window = {
+          location: { hostname: 'nidp.tau.ac.il.evil.com', href: 'https://nidp.tau.ac.il.evil.com/login', search: '' },
+          HTMLInputElement: function () {},
+        };
+        (globalThis as Record<string, unknown>).document = {
+          body: { innerText: '' },
+          querySelectorAll: () => [],
+          querySelector: (sel: string) => {
+            if (sel.includes('Ecom_User_ID')) return userEl;
+            if (sel.includes('Ecom_User_Pid')) return pidEl;
+            if (sel.includes('Ecom_Password')) return passEl;
+            return null;
+          },
+        };
+
+        const res = injectedPanoptoLoginStep('attacker', '123456782', 'secret');
+        expect(res.status).toBe('idle');
+        expect(userEl.value).toBe('');
+        expect(pidEl.value).toBe('');
+        expect(passEl.value).toBe('');
+      } finally {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+        (globalThis as Record<string, unknown>).document = prevDocument;
+      }
+    });
+
+    it('ensurePanoptoAuthViaHiddenTab passes credentials only on exact nidp.tau.ac.il in ISOLATED world and returns false immediately when host permission is missing', async () => {
+      const browserAny = browser as unknown as Record<string, unknown>;
+      const prevScripting = browserAny.scripting;
+      const prevSetTimeout = globalThis.setTimeout;
+
+      try {
+        // 1. Missing host permission -> return false immediately without opening tab
+        setMockPermissions(['https://nidp.tau.ac.il/*', 'https://moodle.tau.ac.il/*']);
+        globalThis.fetch = jest.fn(async () => makeResponse('Unauthorized', { status: 401 })) as unknown as typeof fetch;
+
+        const denied = await ensurePanoptoAuthViaHiddenTab(
+          { username: 'u', idNumber: '123456782', password: 'p' },
+          false
+        );
+        expect(denied).toBe(false);
+        expect(mockState.tabsCreated).toHaveLength(0);
+
+        // 2. With permission granted -> verify ISOLATED + allFrames:false + secret-free MAIN probe
+        setMockPermissions([
+          'https://nidp.tau.ac.il/*',
+          'https://moodle.tau.ac.il/*',
+          'https://*.panopto.eu/*',
+        ]);
+
+        const scriptCalls: Array<{
+          world?: string;
+          allFrames?: boolean;
+          args?: unknown[];
+          funcName?: string;
+        }> = [];
+
+        let serverAuthed = false;
+        globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/Panopto/Api/v1/users/me')) {
+            return serverAuthed
+              ? makeResponse(JSON.stringify({ UserId: '11111111-1111-1111-1111-111111111111' }), { url })
+              : makeResponse('Unauthorized', { status: 401, url });
+          }
+          if (url.includes('GetSessions')) {
+            return makeResponse(JSON.stringify({ d: { Results: [], Subfolders: [] } }), { url });
+          }
+          return makeResponse('', { status: 404, url });
+        }) as unknown as typeof fetch;
+
+        let stepPhase = 0;
+        browserAny.scripting = {
+          executeScript: async (details: {
+            target: { tabId: number; allFrames?: boolean };
+            world?: string;
+            func: { name?: string };
+            args?: unknown[];
+          }) => {
+            scriptCalls.push({
+              world: details.world,
+              allFrames: details.target.allFrames,
+              args: details.args,
+              funcName: details.func?.name,
+            });
+            if (details.world === 'MAIN') {
+              return [{ result: null }];
+            }
+            stepPhase++;
+            if (stepPhase === 1) {
+              // Navigate hidden tab to NIDP
+              await browser.tabs.update(details.target.tabId, {
+                url: 'https://nidp.tau.ac.il/nidp/saml2/sso',
+              });
+              return [{ result: { status: 'clicked_external_login' } }];
+            }
+            // On NIDP -> submit and redirect back to Panopto
+            serverAuthed = true;
+            await browser.tabs.update(details.target.tabId, {
+              url: 'https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx',
+            });
+            return [{ result: { status: 'submitted_nidp_credentials' } }];
+          },
+        };
+
+        // Speed up polling sleep inside ensurePanoptoAuthViaHiddenTab
+        globalThis.setTimeout = ((fn: (...args: unknown[]) => void) =>
+          prevSetTimeout(fn, 1)) as unknown as typeof setTimeout;
+
+        const ok = await ensurePanoptoAuthViaHiddenTab(
+          { username: 'student', idNumber: '123456782', password: 'secret' },
+          false
+        );
+        expect(ok).toBe(true);
+
+        // MAIN world calls must never receive args/credentials
+        const mainCalls = scriptCalls.filter((c) => c.world === 'MAIN');
+        expect(mainCalls.length).toBeGreaterThanOrEqual(1);
+        for (const mc of mainCalls) {
+          expect(mc.args).toBeUndefined();
+          expect(mc.allFrames).toBe(false);
+        }
+
+        // ISOLATED calls on Panopto URL get empty credentials; only NIDP gets real credentials
+        const isolatedCalls = scriptCalls.filter((c) => c.world === 'ISOLATED');
+        expect(isolatedCalls).toHaveLength(2);
+        expect(isolatedCalls[0].allFrames).toBe(false);
+        expect(isolatedCalls[0].args).toEqual(['', '', '']);
+        expect(isolatedCalls[1].allFrames).toBe(false);
+        expect(isolatedCalls[1].args).toEqual(['student', '123456782', 'secret']);
+      } finally {
+        browserAny.scripting = prevScripting;
+        globalThis.setTimeout = prevSetTimeout;
+      }
+    });
+
+    it('ENSURE_AUTH_AND_OPEN_URL rejects non-http/https schemes', async () => {
+      for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///etc/passwd']) {
+        const res = await dispatchServiceWorkerMessage({
+          type: 'ENSURE_AUTH_AND_OPEN_URL',
+          url: badUrl,
+        });
+        expect(res?.success).toBe(false);
+        expect(res?.opened).toBe(false);
+      }
+      expect(mockState.tabsCreated).toHaveLength(0);
+    });
+
+    it('reauthenticateForLocalFs checks ensureMoodleWebSessionAlive first, never calls Panopto Logout.aspx, and never double-submits bad credentials', async () => {
+      await setStoredToken('a'.repeat(32));
+      await setMoodleCredentials({ username: 'student', idNumber: '123456782', password: 'bad' });
+
+      let nidpPosts = 0;
+      const calledUrls: string[] = [];
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.includes('core_session_touch') || url.includes('/my/')) {
+          return makeResponse('<form id="login"><input name="logintoken" value="x"></form>', {
+            url: 'https://moodle.tau.ac.il/login/index.php',
+          });
+        }
+        if (url.includes('/login/index.php')) {
+          return makeResponse('<form action="https://nidp.tau.ac.il/nidp/saml2/sso"></form>', {
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso',
+          });
+        }
+        if (url.includes('nidp.tau.ac.il') && init?.method === 'POST') {
+          if (String(init.body || '').includes('Ecom_Password')) {
+            nidpPosts++;
+            return makeResponse(JSON.stringify({ isError: true, errorCode: 'WRONG_USERNAME_OR_PASSWORD' }), { url });
+          }
+          return makeResponse('<html></html>', { url });
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      const tokenRes = await reauthenticateForLocalFs();
+      expect(tokenRes).toBeNull();
+      expect(nidpPosts).toBe(1);
+      expect(calledUrls.some((u) => u.includes('Logout.aspx'))).toBe(false);
+
+      // Valid session + valid wstoken returns existing token without managetoken.php or Logout.aspx
+      await setMoodleCredentials({ username: 'student', idNumber: '123456782', password: 'good' });
+      await setStoredSesskey('sk_ok');
+      calledUrls.length = 0;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = String(init?.body || '');
+        calledUrls.push(url);
+        if (url.includes('core_session_touch')) {
+          return makeResponse(JSON.stringify([{ error: false, data: true }]), { url });
+        }
+        if (url.includes('core_webservice_get_site_info') || body.includes('core_webservice_get_site_info')) {
+          return makeResponse(JSON.stringify({ userid: 42, username: 'student' }), { url });
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      const reusedToken = await reauthenticateForLocalFs();
+      expect(reusedToken).toBe('a'.repeat(32));
+      expect(calledUrls.some((u) => u.includes('managetoken.php'))).toBe(false);
+      expect(calledUrls.some((u) => u.includes('Logout.aspx'))).toBe(false);
+    });
+
+    it('performBackgroundSync does not trigger auto-reauth on non-invalidtoken MoodleApiError and omits result on stale SYNC_COMPLETE', async () => {
+      await setStoredToken('b'.repeat(32));
+      await setTrackedCourseIds([101], true);
+      await setMoodleCredentials({ username: 'u', idNumber: '123456782', password: 'p' });
+
+      let nidpCalls = 0;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('nidp.tau.ac.il')) nidpCalls++;
+        if (url.includes('core_calendar_get_calendar_events')) {
+          return makeResponse(JSON.stringify({ events: [] }), { url });
+        }
+        // MoodleApiError that is NOT invalidtoken
+        return makeResponse(
+          JSON.stringify({ exception: 'moodle_exception', errorcode: 'nopermission', message: 'No permission' }),
+          { url }
+        );
+      }) as unknown as typeof fetch;
+
+      await expect(performBackgroundSync(true, 'assignments')).rejects.toThrow(/No permission/);
+      expect(nidpCalls).toBe(0);
+
+      // Logout mid-sync omits result from SYNC_COMPLETE
+      const sentMessages: Array<Record<string, unknown>> = [];
+      const origSendMsg = browser.runtime.sendMessage;
+      browser.runtime.sendMessage = (async (msg: unknown) => {
+        sentMessages.push(msg as Record<string, unknown>);
+        return { success: true };
+      }) as typeof browser.runtime.sendMessage;
+
+      try {
+        globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('core_calendar_get_calendar_events')) {
+            return makeResponse(JSON.stringify({ events: [] }), { url });
+          }
+          if (url.includes('core_webservice_get_site_info')) {
+            // Trigger logout while sync is in progress
+            await clearUserSession();
+            return makeResponse(JSON.stringify({ userid: 1, username: 'u' }), { url });
+          }
+          return makeResponse(JSON.stringify([]), { url });
+        }) as unknown as typeof fetch;
+
+        await performBackgroundSync(true, 'assignments').catch(() => {});
+        const completeMsg = sentMessages.find((m) => m.type === 'SYNC_COMPLETE');
+        expect(completeMsg).toBeDefined();
+        expect('result' in completeMsg!).toBe(false);
+      } finally {
+        browser.runtime.sendMessage = origSendMsg;
+      }
+    });
+
+    it('ensureMoodleWebSessionAlive isolates per-base flights, preserves global sesskey for archives, and runs forced check after in-flight non-forced check', async () => {
+      await setStoredSesskey('sk_main');
+      let resolveFirstTouch!: () => void;
+      const firstTouchGate = new Promise<void>((r) => {
+        resolveFirstTouch = r;
+      });
+      let touchCount = 0;
+
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/2025/')) {
+          if (url.includes('core_session_touch')) {
+            return makeResponse('not json', { url });
+          }
+          return makeResponse('<html><script>var M = {"sesskey":"sk_archive_2025"};</script></html>', {
+            url: 'https://moodle.tau.ac.il/2025/my/',
+          });
+        }
+        touchCount++;
+        if (touchCount === 1) {
+          await firstTouchGate;
+        }
+        return makeResponse(JSON.stringify([{ error: false, data: true }]), { url });
+      }) as unknown as typeof fetch;
+
+      // Archive instance check must not overwrite global sesskey
+      const archiveRes = await ensureMoodleWebSessionAlive({ baseUrl: 'https://moodle.tau.ac.il/2025' });
+      expect(archiveRes.alive).toBe(true);
+      expect(await getStoredSesskey()).toBe('sk_main');
+
+      // Forced call waits for in-flight non-forced check and runs a fresh check (touchCount === 2)
+      const nonForcedPromise = ensureMoodleWebSessionAlive({ force: false });
+      const forcedPromise = ensureMoodleWebSessionAlive({ force: true });
+      resolveFirstTouch();
+      const [r1, r2] = await Promise.all([nonForcedPromise, forcedPromise]);
+      expect(r1.alive).toBe(true);
+      expect(r2.alive).toBe(true);
+      expect(touchCount).toBe(2);
+    });
+
+    it('filters/deduplicates Panopto cookies, preserves httpOnly/storeId/hostOnly on CHIPS promotion, constrains DNR to initiatorDomains, and clears partitioned cookies on logout', async () => {
+      const expSoon = Math.floor(Date.now() / 1000) + 1800;
+      const expLater = Math.floor(Date.now() / 1000) + 7200;
+
+      seedMockCookies([
+        {
+          name: '.ASPXAUTH',
+          value: 'other_subdomain',
+          domain: 'other.panopto.eu',
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          expirationDate: expLater,
+        },
+        {
+          name: '.ASPXAUTH',
+          value: 'partitioned_val',
+          domain: 'tau.cloud.panopto.eu',
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          storeId: 'firefox-container-1',
+          hostOnly: true,
+          expirationDate: expSoon,
+          partitionKey: { topLevelSite: 'https://moodle.tau.ac.il' },
+        } as never,
+      ]);
+
+      const filtered = await getPanoptoCookies();
+      expect(filtered).toHaveLength(1);
+      expect(filtered[0].value).toBe('partitioned_val');
+
+      const promoted = await promotePartitionedPanoptoCookieIfNeeded();
+      expect(promoted).toBe(true);
+      expect(mockState.cookieSetCalls[0].httpOnly).toBe(true);
+      expect(mockState.cookieSetCalls[0].storeId).toBe('firefox-container-1');
+      expect('domain' in mockState.cookieSetCalls[0]).toBe(false);
+
+      // Add a partitioned cookie with same name alongside unpartitioned -> getPanoptoCookies prefers unpartitioned
+      seedMockCookies([
+        {
+          name: '.ASPXAUTH',
+          value: 'part_old',
+          domain: 'tau.cloud.panopto.eu',
+          path: '/',
+          secure: true,
+          expirationDate: expLater,
+          partitionKey: { topLevelSite: 'https://moodle.tau.ac.il' },
+        },
+        {
+          name: '.ASPXAUTH',
+          value: 'unpart_active',
+          domain: 'tau.cloud.panopto.eu',
+          path: '/',
+          secure: true,
+          expirationDate: expSoon,
+        },
+      ]);
+      const deduped = await getPanoptoCookies();
+      expect(deduped).toHaveLength(1);
+      expect(deduped[0].value).toBe('unpart_active');
+
+      // syncPanoptoCookieToDnr attaches initiatorDomains: ['test-ext-id']
+      const browserAny = browser as unknown as Record<string, unknown>;
+      const prevDnr = browserAny.declarativeNetRequest;
+      const dnrUpdates: unknown[] = [];
+      browserAny.declarativeNetRequest = {
+        updateDynamicRules: async (opts: unknown) => {
+          dnrUpdates.push(opts);
+        },
+      };
+      try {
+        await syncPanoptoCookieToDnr();
+        expect(dnrUpdates).toHaveLength(1);
+        const ruleCall = dnrUpdates[0] as {
+          addRules: Array<{ condition: { initiatorDomains?: string[] } }>;
+        };
+        expect(ruleCall.addRules[0].condition.initiatorDomains).toEqual(['test-ext-id']);
+      } finally {
+        browserAny.declarativeNetRequest = prevDnr;
+      }
+
+      // clearUserSession also deletes partitioned cookies on nidp/moodle/panopto
+      seedMockCookies([
+        {
+          name: 'MoodleSession',
+          value: 'part_ms',
+          domain: 'moodle.tau.ac.il',
+          path: '/',
+          secure: true,
+          partitionKey: { topLevelSite: 'https://moodle.tau.ac.il' },
+        },
+        {
+          name: '.ASPXAUTH',
+          value: 'part_px',
+          domain: 'tau.cloud.panopto.eu',
+          path: '/',
+          secure: true,
+          partitionKey: { topLevelSite: 'https://moodle.tau.ac.il' },
+        },
+      ]);
+      globalThis.fetch = jest.fn(async () => makeResponse('', { status: 200 })) as unknown as typeof fetch;
+      await clearUserSession();
+      expect(getMockCookies()).toHaveLength(0);
+    });
+
+    it('performSettingsSync excludes googleTasksEnabled/googleClientId and un-timestamped defaults; storage prefers local settings and serializes trackedCourseIds timestamps', async () => {
+      await setStoredToken('c'.repeat(32));
+      await setStoredSesskey('sk_sync');
+      await setSettings({ googleTasksEnabled: true, googleClientId: 'custom-id', language: 'en' });
+
+      let uploaded: Record<string, unknown> | null = null;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const bodyStr = init?.body ? String(init.body) : '';
+        if (url.includes('core_calendar_get_calendar_events') || bodyStr.includes('core_calendar_get_calendar_events')) {
+          return makeResponse(JSON.stringify({ events: [] }), { url });
+        }
+        if (url.includes('core_calendar_create_calendar_events') || bodyStr.includes('core_calendar_create_calendar_events')) {
+          const params = new URLSearchParams(bodyStr || url.split('?')[1] || '');
+          const rawVal = params.get('events[0][description]');
+          if (rawVal) uploaded = JSON.parse(rawVal);
+          return makeResponse(JSON.stringify({ events: [{ id: 1 }], warnings: [] }), { url });
+        }
+        return makeResponse(JSON.stringify({ warnings: [] }), { url });
+      }) as unknown as typeof fetch;
+
+      await performSettingsSync();
+      expect(uploaded).not.toBeNull();
+      expect(uploaded!['googleTasksEnabled']).toBeUndefined();
+      expect(uploaded!['googleClientId']).toBeUndefined();
+      // Un-timestamped defaults such as notificationsEnabled (true) must not be uploaded
+      expect(uploaded!['notificationsEnabled']).toBeUndefined();
+      expect((uploaded!['language'] as { value: string }).value).toBe('en');
+
+      // storage.getSettings prefers local settings_local over stale storage.sync
+      seedMockSyncStorage({ settings: { language: 'he' } });
+      await setSettings({ language: 'en' }, true);
+      // Re-inject stale sync value to verify local wins
+      seedMockSyncStorage({ settings: { language: 'he' } });
+      expect((await getSettings()).language).toBe('en');
+
+      // Concurrent setSettings + setTrackedCourseIds preserve both timestamps
+      await Promise.all([setSettings({ panoptoEnabled: false }), setTrackedCourseIds([101, 202])]);
+      const ts = await getSettingsTimestamps();
+      expect(typeof ts['panoptoEnabled']).toBe('number');
+      expect(typeof ts['trackedCourseIds']).toBe('number');
+    });
+
+    it('messageHandler returns Promise when sendResponse is omitted and setupSessionKeepAliveAlarm honors resolveKeepSessionsAliveEnabled', async () => {
+      const resultPromise = messageHandler({ type: 'GET_SYNC_STATUS' }, {});
+      expect(resultPromise).toBeInstanceOf(Promise);
+      await expect(resultPromise).resolves.toMatchObject({ success: true, isSyncing: false });
+
+      const cbResult = messageHandler({ type: 'GET_SYNC_STATUS' }, {}, () => {});
+      expect(cbResult).toBe(true);
+
+      await setStoredToken('d'.repeat(32));
+      await setSettings({ keepSessionsAlive: true }, true);
+      await setupSessionKeepAliveAlarm();
+      expect(getMockAlarms().has(SESSION_KEEP_ALIVE_ALARM)).toBe(true);
+
+      await setSettings({ keepSessionsAlive: false }, true);
+      await setupSessionKeepAliveAlarm();
+      expect(getMockAlarms().has(SESSION_KEEP_ALIVE_ALARM)).toBe(false);
     });
   });
 });

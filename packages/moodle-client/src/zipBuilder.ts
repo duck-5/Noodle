@@ -191,7 +191,17 @@ export function buildZipArchive(entries: ZipEntryInput[]): Uint8Array {
 
 export function buildAuthenticatedFileUrl(fileUrl: string, token: string): string {
   if (!fileUrl) return '';
-  if (!token || token.startsWith('web_session_')) return fileUrl;
+  if (!token || token.startsWith('web_session_')) {
+    try {
+      const parsed = new URL(fileUrl);
+      if (parsed.pathname.includes('/webservice/pluginfile.php/')) {
+        parsed.pathname = parsed.pathname.replace('/webservice/pluginfile.php/', '/pluginfile.php/');
+      }
+      return parsed.toString();
+    } catch {
+      return fileUrl.replace('/webservice/pluginfile.php/', '/pluginfile.php/');
+    }
+  }
 
   let normalizedUrl = fileUrl;
   try {
@@ -239,7 +249,12 @@ export async function downloadFolderAsZip(
     await Promise.all(
       chunk.map(async (file) => {
         const downloadUrl = buildAuthenticatedFileUrl(file.fileUrl, token);
-        const res = await (options?.fetch ?? fetch)(downloadUrl);
+        const isWebSession = !token || token.startsWith('web_session_');
+        const fetchImpl = options?.fetch ?? fetch;
+        const res =
+          isWebSession && !options?.fetch
+            ? await fetchImpl(downloadUrl, { credentials: 'include' })
+            : await fetchImpl(downloadUrl);
         if (!res.ok) {
           throw new Error(`Failed to download ${file.fileName} (HTTP ${res.status})`);
         }

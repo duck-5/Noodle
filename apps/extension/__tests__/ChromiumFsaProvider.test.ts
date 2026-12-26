@@ -174,4 +174,41 @@ describe('ChromiumFsaProvider', () => {
     expect(abortedCount).toBe(0);
     expect(writtenChunks.reduce((sum, c) => sum + c.byteLength, 0)).toBe(5);
   });
+
+  it('selectRootDirectory compares prevHandle.isSameEntry and returns changed accurately', async () => {
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    try {
+      const sameHandle = {
+        name: 'Noodle',
+        queryPermission: async () => 'granted',
+        isSameEntry: async (other: unknown) => other === sameHandle,
+      } as unknown as FileSystemDirectoryHandle;
+
+      const differentSameNameHandle = {
+        name: 'Noodle',
+        queryPermission: async () => 'granted',
+        isSameEntry: async (other: unknown) => other === differentSameNameHandle,
+      } as unknown as FileSystemDirectoryHandle;
+
+      let nextPicked = sameHandle;
+      (globalThis as Record<string, unknown>).window = {
+        showDirectoryPicker: async () => nextPicked,
+      };
+
+      // No prior handle -> changed is omitted (undefined)
+      const first = await provider.selectRootDirectory();
+      expect(first).toEqual({ success: true, displayPath: 'Noodle' });
+
+      // Picking the exact same folder handle -> changed: false
+      const second = await provider.selectRootDirectory();
+      expect(second).toEqual({ success: true, displayPath: 'Noodle', changed: false });
+
+      // Picking a different folder that happens to share the same name -> changed: true
+      nextPicked = differentSameNameHandle;
+      const third = await provider.selectRootDirectory();
+      expect(third).toEqual({ success: true, displayPath: 'Noodle', changed: true });
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  });
 });

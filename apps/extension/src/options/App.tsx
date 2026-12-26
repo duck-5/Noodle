@@ -106,6 +106,7 @@ import {
 import {
   buildSyncSnapshot,
   computeWhatsNewDiff,
+  mergeNewCoursesIntoSnapshot,
   mergeSyncSnapshots,
   type WhatsNewCategory,
   type WhatsNewDiff,
@@ -903,7 +904,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [selectedCourseId, setSelectedCourseId] = useState<number | null>(null);
   const [assignmentFilterCourseId, setAssignmentFilterCourseId] = useState<number | null>(null);
-  const [focusedAssignmentId, setFocusedAssignmentId] = useState<number | null>(null);
+  const [focusedAssignmentId, setFocusedAssignmentId] = useState<string | null>(null);
   const [focusedRecordingId, setFocusedRecordingId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
   const [showHiddenZoomCourseIds, setShowHiddenZoomCourseIds] = useState<Set<number>>(new Set());
@@ -1081,6 +1082,8 @@ export default function App() {
 
   const trackedCourseIdsRef = useRef(trackedCourseIds);
   trackedCourseIdsRef.current = trackedCourseIds;
+  const syncDoneTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (tourStep === 0 || tourStep === 1 || tourStep === 2 || tourStep === 5) {
@@ -1369,8 +1372,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const clearSyncTimeouts = () => {
+      if (syncDoneTimeoutRef.current !== null) {
+        clearTimeout(syncDoneTimeoutRef.current);
+        syncDoneTimeoutRef.current = null;
+      }
+      if (syncHideTimeoutRef.current !== null) {
+        clearTimeout(syncHideTimeoutRef.current);
+        syncHideTimeoutRef.current = null;
+      }
+    };
+
     const messageListener = (msg: any) => {
       if (msg.type === 'SYNC_START') {
+        clearSyncTimeouts();
         setIsSyncing(true);
         if (msg.isManual) {
           setShowSyncWindow(true);
@@ -1425,6 +1440,7 @@ export default function App() {
       }
       if (msg.type === 'SYNC_COMPLETE') {
         if (!msg.result && msg.error) {
+          clearSyncTimeouts();
           setIsSyncing(false);
           setLoading(false);
           setSyncError(msg.error);
@@ -1439,11 +1455,14 @@ export default function App() {
           activitiesCompleted: prev?.totalActivities || prev?.activitiesCompleted || 0,
           totalActivities: prev?.totalActivities || 0,
         }));
-        setTimeout(() => {
+        clearSyncTimeouts();
+        syncDoneTimeoutRef.current = setTimeout(() => {
+          syncDoneTimeoutRef.current = null;
           setIsSyncing(false);
           setLoading(false);
         }, 500);
-        setTimeout(() => {
+        syncHideTimeoutRef.current = setTimeout(() => {
+          syncHideTimeoutRef.current = null;
           setShowSyncWindow(false);
           setIsSyncWindowCollapsed(false);
         }, 2500);
@@ -1466,23 +1485,41 @@ export default function App() {
       }
     };
     browser.runtime.onMessage.addListener(messageListener);
-    return () => browser.runtime.onMessage.removeListener(messageListener);
+    return () => {
+      clearSyncTimeouts();
+      browser.runtime.onMessage.removeListener(messageListener);
+    };
   }, []);
+
+  const tokenRef = useRef<string | null>(token);
+  tokenRef.current = token;
+  const onboardingStepRef = useRef<number>(onboardingStep);
+  onboardingStepRef.current = onboardingStep;
 
   useEffect(() => {
     loadData();
+  }, []);
 
+  useEffect(() => {
     const handleStorageChange = (changes: { [key: string]: any }, areaName: string) => {
       if (areaName === 'local') {
         if (changes.wstoken && changes.wstoken.newValue) {
           // If the token is identical to our current state or we are in active course selection, avoid re-running onboarding
-          if (changes.wstoken.newValue !== token && onboardingStep !== 2) {
+          if (changes.wstoken.newValue !== tokenRef.current && onboardingStepRef.current !== 2) {
             loadData();
           }
         }
         if (changes.googleAccessToken || changes.googleTokenExpiry) {
-          const hasToken = !!(changes.googleAccessToken?.newValue && (!changes.googleTokenExpiry?.newValue || changes.googleTokenExpiry.newValue > Date.now()));
-          setHasGoogleTasksToken(hasToken);
+          browser.storage.local
+            .get(['googleAccessToken', 'googleTokenExpiry'])
+            .then((googleAuthRes: { googleAccessToken?: string; googleTokenExpiry?: number }) => {
+              const hasToken = !!(
+                googleAuthRes.googleAccessToken &&
+                (!googleAuthRes.googleTokenExpiry || googleAuthRes.googleTokenExpiry > Date.now())
+              );
+              setHasGoogleTasksToken(hasToken);
+            })
+            .catch(() => {});
         }
         if ('googleTasksAuthError' in changes) {
           setGoogleTasksAuthError(changes.googleTasksAuthError?.newValue || null);
@@ -1523,7 +1560,7 @@ export default function App() {
     };
     browser.storage.onChanged.addListener(handleStorageChange);
     return () => browser.storage.onChanged.removeListener(handleStorageChange);
-  }, [token, onboardingStep]);
+  }, []);
 
   const localFilesByUrl = useMemo(() => buildLocalFileLookupMap(localFsManifest), [localFsManifest]);
 
@@ -1604,7 +1641,13 @@ export default function App() {
       const sections = buildOnboardingSemesterSections(groupedCoursesResult.academicCourses, settings?.language || 'he');
       const latestSection = sections.find((s) => s.semesterKey !== 'Other') || sections[0];
       if (latestSection && latestSection.courses.length > 0) {
-        const preselectedIds = latestSection.courses.map((u) => u.id);
+        const preselectedIds = Array.from(
+          new Set(
+            latestSection.courses.flatMap((u) =>
+              u.subCourses.length > 0 ? u.subCourses.map((s) => s.courseId) : [u.id]
+            )
+          )
+        );
         setTrackedCourseIdsState(preselectedIds);
         const preselectedLabIds = latestSection.courses
           .filter((u) => isLabCourseMatch(u.fullname, u.courseCode, u.subCourses))
@@ -1920,6 +1963,7 @@ export default function App() {
       } else {
         await setMoodleCredentials(null);
       }
+      setMoodlePassword('');
       setToken(fetchedToken);
       await restoreMoodleSettingsForOnboarding(fetchedToken);
     } catch (err: any) {
@@ -2092,12 +2136,17 @@ export default function App() {
   }
 
   async function handleOnboardingCourseToggle(courseId: number) {
+    const unifiedCourse = groupedCoursesResult.academicCourses.find((u) => u.id === courseId);
+    const targetIds =
+      unifiedCourse && unifiedCourse.subCourses.length > 0
+        ? unifiedCourse.subCourses.map((s) => s.courseId)
+        : [courseId];
     if (trackedCourseIds.includes(courseId)) {
-      setTrackedCourseIdsState(trackedCourseIds.filter((id) => id !== courseId));
-      setPendingLabHideCourseIds((prev) => prev.filter((id) => id !== courseId));
+      const targetSet = new Set(targetIds);
+      setTrackedCourseIdsState(trackedCourseIds.filter((id) => !targetSet.has(id)));
+      setPendingLabHideCourseIds((prev) => prev.filter((id) => !targetSet.has(id)));
     } else {
-      setTrackedCourseIdsState([...trackedCourseIds, courseId]);
-      const unifiedCourse = groupedCoursesResult.academicCourses.find((u) => u.id === courseId);
+      setTrackedCourseIdsState(Array.from(new Set([...trackedCourseIds, ...targetIds])));
       const flatCourse = availableCourses.find((c) => c.id === courseId);
       const isLab = unifiedCourse
         ? isLabCourseMatch(unifiedCourse.fullname, unifiedCourse.courseCode, unifiedCourse.subCourses)
@@ -2136,7 +2185,15 @@ export default function App() {
 
     setLoading(true);
     try {
-      const expandedIds = expandTrackedCourseIds(trackedCourseIds, groupedCoursesResult);
+      const expandedSet = new Set<number>(expandTrackedCourseIds(trackedCourseIds, groupedCoursesResult));
+      for (const u of groupedCoursesResult.academicCourses) {
+        if (expandedSet.has(u.id)) {
+          for (const sub of u.subCourses) {
+            if (sub.courseId > 0) expandedSet.add(sub.courseId);
+          }
+        }
+      }
+      const expandedIds = Array.from(expandedSet);
       setTrackedCourseIdsState(expandedIds);
       await setTrackedCourseIds(expandedIds);
 
@@ -2163,7 +2220,17 @@ export default function App() {
         setSyncResult(res.result);
         setSettledSyncResult(res.result);
         if (pendingLabHideCourseIds.length > 0) {
-          const expandedLabIds = expandTrackedCourseIds(pendingLabHideCourseIds, groupedCoursesResult);
+          const expandedLabSet = new Set<number>(
+            expandTrackedCourseIds(pendingLabHideCourseIds, groupedCoursesResult)
+          );
+          for (const u of groupedCoursesResult.academicCourses) {
+            if (expandedLabSet.has(u.id)) {
+              for (const sub of u.subCourses) {
+                if (sub.courseId > 0) expandedLabSet.add(sub.courseId);
+              }
+            }
+          }
+          const expandedLabIds = Array.from(expandedLabSet);
           const latestSettings = await getSettings();
           const updatedHidden = computeLabHiddenAssignments(
             res.result.assignments,
@@ -2350,14 +2417,14 @@ export default function App() {
 
   async function handleUpdateGoogleListName(name: string) {
     if (!settings) return;
-    const updated = { ...settings, googleTasksListName: name };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState((prev) => (prev ? { ...prev, googleTasksListName: name } : prev));
+    await setSettings({ googleTasksListName: name });
   }
 
   async function handleToggleMeetingInterest(targetMeetingKey: string, _allMeetingKeys: string[]) {
     if (!settings) return;
-    const currentHidden = settings.hiddenZoomMeetings || [];
+    const latestSettings = await getSettings();
+    const currentHidden = latestSettings.hiddenZoomMeetings || [];
     let updatedHidden: string[];
     if (currentHidden.includes(targetMeetingKey)) {
       // Unhide meeting (make visible)
@@ -2366,16 +2433,16 @@ export default function App() {
       // Hide meeting
       updatedHidden = [...currentHidden, targetMeetingKey];
     }
-    const updated = { ...settings, hiddenZoomMeetings: updatedHidden };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState({ ...latestSettings, hiddenZoomMeetings: updatedHidden });
+    await setSettings({ hiddenZoomMeetings: updatedHidden });
   }
 
   async function handleSetCourseMeetingsVisibility(courseMeetings: ZoomMeeting[], makeVisible: boolean) {
     if (!settings) return;
+    const latestSettings = await getSettings();
     const courseKeys = courseMeetings.map((m) => getZoomMeetingKey(m));
     const courseKeySet = new Set(courseKeys);
-    const currentHidden = settings.hiddenZoomMeetings || [];
+    const currentHidden = latestSettings.hiddenZoomMeetings || [];
 
     let updatedHidden: string[];
     if (makeVisible) {
@@ -2386,9 +2453,8 @@ export default function App() {
       updatedHidden = Array.from(new Set([...currentHidden, ...courseKeys]));
     }
 
-    const updated = { ...settings, hiddenZoomMeetings: updatedHidden };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState({ ...latestSettings, hiddenZoomMeetings: updatedHidden });
+    await setSettings({ hiddenZoomMeetings: updatedHidden });
   }
 
 
@@ -2423,29 +2489,29 @@ export default function App() {
   // Course customization helpers
   async function handleUpdateCourseColor(courseId: number, color: string) {
     if (!settings) return;
-    const updatedMap = { ...settings.coursesColorMap, [courseId]: color };
-    const updated = { ...settings, coursesColorMap: updatedMap };
-    setSettingsState(updated);
-    await setSettings(updated);
+    const latestSettings = await getSettings();
+    const updatedMap = { ...latestSettings.coursesColorMap, [courseId]: color };
+    setSettingsState({ ...latestSettings, coursesColorMap: updatedMap });
+    await setSettings({ coursesColorMap: updatedMap });
   }
 
   async function handleUpdateCourseCustomName(courseId: number, customName: string) {
     if (!settings) return;
-    const updatedMap = { ...settings.coursesCustomNames, [courseId]: customName };
-    const updated = { ...settings, coursesCustomNames: updatedMap };
-    setSettingsState(updated);
-    await setSettings(updated);
+    const latestSettings = await getSettings();
+    const updatedMap = { ...latestSettings.coursesCustomNames, [courseId]: customName };
+    setSettingsState({ ...latestSettings, coursesCustomNames: updatedMap });
+    await setSettings({ coursesCustomNames: updatedMap });
   }
 
   async function handleUpdateCoursePanopto(courseId: number, panoptoValue: string, triggerSync = false) {
     if (!settings) return;
-    const updatedMap = { ...(settings.coursesPanoptoMap || {}), [courseId]: panoptoValue.trim() };
+    const latestSettings = await getSettings();
+    const updatedMap = { ...(latestSettings.coursesPanoptoMap || {}), [courseId]: panoptoValue.trim() };
     if (!panoptoValue.trim()) {
       delete updatedMap[courseId];
     }
-    const updated = { ...settings, coursesPanoptoMap: updatedMap };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState({ ...latestSettings, coursesPanoptoMap: updatedMap });
+    await setSettings({ coursesPanoptoMap: updatedMap });
     if (triggerSync) {
       handleManualSync();
     }
@@ -2466,16 +2532,16 @@ export default function App() {
 
   async function handleUpdateCoursePanoptoStaff(courseId: number, entries: CoursePanoptoStaffEntry[]) {
     if (!settings) return;
+    const latestSettings = await getSettings();
     const nextStaffMap: Record<number, CoursePanoptoStaffEntry[]> = {
-      ...(settings.coursesPanoptoStaff || {}),
+      ...(latestSettings.coursesPanoptoStaff || {}),
     };
     if (entries.length === 0) {
       delete nextStaffMap[courseId];
     } else {
       nextStaffMap[courseId] = entries;
     }
-    const updated = { ...settings, coursesPanoptoStaff: nextStaffMap };
-    setSettingsState(updated);
+    setSettingsState({ ...latestSettings, coursesPanoptoStaff: nextStaffMap });
     await setSettings({ coursesPanoptoStaff: nextStaffMap });
 
     if (syncResult?.recordings && syncResult.recordings.length > 0) {
@@ -2555,9 +2621,10 @@ export default function App() {
     recordingType: PanoptoRecordingType
   ) {
     if (!settings) return;
+    const latestSettings = await getSettings();
     const existingEntries =
-      settings.coursesPanoptoStaff?.[courseId] ||
-      (settings.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(courseId)] ||
+      latestSettings.coursesPanoptoStaff?.[courseId] ||
+      (latestSettings.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(courseId)] ||
       [];
     const moodleStaff =
       mergedSyncView?.courseStaff?.[courseId] ||
@@ -2640,24 +2707,24 @@ export default function App() {
 
   async function handleToggleRecordingWatched(recordingId: string) {
     if (!settings || !recordingId) return;
-    const currentWatched = settings.watchedRecordings || [];
+    const latestSettings = await getSettings();
+    const currentWatched = latestSettings.watchedRecordings || [];
     const updatedWatched = currentWatched.includes(recordingId)
       ? currentWatched.filter((id) => id !== recordingId)
       : [...currentWatched, recordingId];
-    const updated = { ...settings, watchedRecordings: updatedWatched };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState({ ...latestSettings, watchedRecordings: updatedWatched });
+    await setSettings({ watchedRecordings: updatedWatched });
   }
 
   async function handleToggleRecordingHidden(recordingId: string) {
     if (!settings || !recordingId) return;
-    const currentHidden = settings.hiddenRecordings || [];
+    const latestSettings = await getSettings();
+    const currentHidden = latestSettings.hiddenRecordings || [];
     const updatedHidden = currentHidden.includes(recordingId)
       ? currentHidden.filter((id) => id !== recordingId)
       : [...currentHidden, recordingId];
-    const updated = { ...settings, hiddenRecordings: updatedHidden };
-    setSettingsState(updated);
-    await setSettings(updated);
+    setSettingsState({ ...latestSettings, hiddenRecordings: updatedHidden });
+    await setSettings({ hiddenRecordings: updatedHidden });
   }
 
   async function handleToggleCompleted(assignmentId: number | string) {
@@ -3012,14 +3079,20 @@ export default function App() {
     setTrackedCourseIdsState(newTracked);
     await setTrackedCourseIds(newTracked, true);
 
-    const updatedSettings = {
-      ...(settings || DEFAULT_SETTINGS),
+    const latestSettings = await getSettings();
+    const updatedColorMap = { ...(latestSettings.coursesColorMap || {}), [mockCourseId]: mockColor };
+    const updatedCustomNames = { ...(latestSettings.coursesCustomNames || {}), [mockCourseId]: mockCustomName };
+    setSettingsState({
+      ...latestSettings,
       panoptoEnabled: true,
-      coursesColorMap: { ...(settings?.coursesColorMap || {}), [mockCourseId]: mockColor },
-      coursesCustomNames: { ...(settings?.coursesCustomNames || {}), [mockCourseId]: mockCustomName },
-    };
-    setSettingsState(updatedSettings);
-    await setSettings(updatedSettings);
+      coursesColorMap: updatedColorMap,
+      coursesCustomNames: updatedCustomNames,
+    });
+    await setSettings({
+      panoptoEnabled: true,
+      coursesColorMap: updatedColorMap,
+      coursesCustomNames: updatedCustomNames,
+    });
 
     const existingAssigns = (syncResult?.assignments || []).filter((a) => a.courseId !== mockCourseId);
     const existingMeetings = (syncResult?.meetings || []).filter((m) => m.courseId !== mockCourseId);
@@ -3185,7 +3258,7 @@ export default function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      const isSlash = !isTypingTarget && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '/' || e.code === 'Slash');
+      const isSlash = !isTypingTarget && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === '/';
       const isAltK = e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
       const isCtrlOrCmdK = (e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
 
@@ -3209,14 +3282,23 @@ export default function App() {
     return diff && diff.totalCount > 0 ? diff : null;
   }, [onboardingStep, lastSeenSnapshot, settledSyncResult]);
 
-  // Capture initial baseline snapshot once after first settled sync (never while a partial sync is in progress).
+  // Capture initial baseline snapshot once after first settled sync, and automatically baseline
+  // newly introduced courses/semesters when settledSyncResult contains courseIds absent from lastSeenSnapshot.
   useEffect(() => {
-    if (onboardingStep !== 3 || !settledSyncResult || isSyncing || lastSeenSnapshot !== null) {
+    if (onboardingStep !== 3 || !settledSyncResult || isSyncing || lastSeenSnapshot === undefined) {
       return;
     }
-    const initial = buildSyncSnapshot(settledSyncResult);
-    setLastSeenSnapshotState(initial);
-    void setLastSeenSnapshot(initial);
+    if (lastSeenSnapshot === null) {
+      const initial = buildSyncSnapshot(settledSyncResult);
+      setLastSeenSnapshotState(initial);
+      void setLastSeenSnapshot(initial);
+      return;
+    }
+    const updatedWithNewCourses = mergeNewCoursesIntoSnapshot(lastSeenSnapshot, settledSyncResult);
+    if (updatedWithNewCourses) {
+      setLastSeenSnapshotState(updatedWithNewCourses);
+      void setLastSeenSnapshot(updatedWithNewCourses);
+    }
   }, [onboardingStep, settledSyncResult, isSyncing, lastSeenSnapshot]);
 
   const handleDismissWhatsNew = async () => {
@@ -3245,8 +3327,8 @@ export default function App() {
       setAssignmentFilterCourseId(null);
       setActiveTab('assignments');
       const assignRef = item.itemRef as Assignment | undefined;
-      if (assignRef?.id) {
-        setFocusedAssignmentId(assignRef.id);
+      if (assignRef) {
+        setFocusedAssignmentId(assignRef.uid || getActivityUid(assignRef));
       }
     } else if (item.type === 'recording') {
       setSelectedCourseId(null);
@@ -3372,9 +3454,8 @@ export default function App() {
               value={currentLang}
               onChange={async (e) => {
                 const newLang = e.target.value as 'he' | 'en';
-                const updated = { ...(settings || DEFAULT_SETTINGS), language: newLang };
-                setSettingsState(updated);
-                await setSettings(updated);
+                setSettingsState((prev) => ({ ...(prev || DEFAULT_SETTINGS), language: newLang }));
+                await setSettings({ language: newLang });
               }}
               className="settings-select"
               style={{
@@ -3520,9 +3601,8 @@ export default function App() {
               value={currentLang}
               onChange={async (e) => {
                 const newLang = e.target.value as 'he' | 'en';
-                const updated = { ...(settings || DEFAULT_SETTINGS), language: newLang };
-                setSettingsState(updated);
-                await setSettings(updated);
+                setSettingsState((prev) => ({ ...(prev || DEFAULT_SETTINGS), language: newLang }));
+                await setSettings({ language: newLang });
               }}
               className="settings-select"
               style={{
@@ -4234,6 +4314,7 @@ export default function App() {
                   )}
                 {selectedCourseId !== null ? (
                   <CourseDetailView
+                    key={selectedCourseId}
                     courseId={selectedCourseId}
                     assignments={assignmentsList}
                     files={filesList}
@@ -4480,51 +4561,45 @@ export default function App() {
                     onDisconnectClick={handleDisconnectClick}
                     onToggleSyncWithoutDeadline={async (enabled: boolean) => {
                       if (!settings) return;
-                      const updated = { ...settings, syncWithoutDeadline: enabled };
-                      setSettingsState(updated);
-                      await setSettings(updated);
-                      if (updated.googleTasksEnabled) {
+                      setSettingsState((prev) => (prev ? { ...prev, syncWithoutDeadline: enabled } : prev));
+                      await setSettings({ syncWithoutDeadline: enabled });
+                      if (settings.googleTasksEnabled) {
                         syncGoogleTasksOnBackground(false).catch(() => { });
                       }
                     }}
                     onUpdateGoogleClientId={async (id: string) => {
                       if (!settings) return;
-                      const updated = { ...settings, googleClientId: id || null };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      const val = id || null;
+                      setSettingsState((prev) => (prev ? { ...prev, googleClientId: val } : prev));
+                      await setSettings({ googleClientId: val });
                     }}
                     t={t}
                     lang={currentLang}
                     onUpdateLanguage={async (l: 'he' | 'en') => {
                       if (!settings) return;
-                      const updated = { ...settings, language: l };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, language: l } : prev));
+                      await setSettings({ language: l });
                     }}
                     onUpdateTheme={async (theme: 'dark' | 'noodle' | 'coffee' | 'light' | 'time' | 'system') => {
                       if (!settings) return;
-                      const updated = { ...settings, theme };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, theme } : prev));
+                      await setSettings({ theme });
                     }}
                     onUpdateTimeThemeHours={async (start: number, end: number) => {
                       if (!settings) return;
-                      const updated = { ...settings, themeTimeDayStart: start, themeTimeDayEnd: end };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, themeTimeDayStart: start, themeTimeDayEnd: end } : prev));
+                      await setSettings({ themeTimeDayStart: start, themeTimeDayEnd: end });
                     }}
                     onOpenManageCourses={() => setIsManageModalOpen(true)}
                     onUpdateThresholds={async (green: number, yellow: number) => {
                       if (!settings) return;
-                      const updated = { ...settings, assignmentGreenDaysThreshold: green, assignmentYellowDaysThreshold: yellow };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, assignmentGreenDaysThreshold: green, assignmentYellowDaysThreshold: yellow } : prev));
+                      await setSettings({ assignmentGreenDaysThreshold: green, assignmentYellowDaysThreshold: yellow });
                     }}
                     onTogglePanoptoFolderOverride={async (enabled: boolean) => {
                       if (!settings) return;
-                      const updated = { ...settings, showPanoptoFolderOverride: enabled };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, showPanoptoFolderOverride: enabled } : prev));
+                      await setSettings({ showPanoptoFolderOverride: enabled });
                     }}
                     onUpdatePanoptoSyncFromDate={async (nextDate: string | null) => {
                       if (!settings) return;
@@ -4589,9 +4664,8 @@ export default function App() {
                     panoptoJustEnabled={panoptoJustEnabled}
                     onToggleNotifications={async (enabled: boolean) => {
                       if (!settings) return;
-                      const updated = { ...settings, notificationsEnabled: enabled };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, notificationsEnabled: enabled } : prev));
+                      await setSettings({ notificationsEnabled: enabled });
                     }}
                     onExportConfig={handleExportConfig}
                     onImportConfig={handleImportConfig}
@@ -4602,9 +4676,8 @@ export default function App() {
                     onResetDashboardWidth={handleResetDashboardWidth}
                     onUpdateSyncInterval={async (val: number) => {
                       if (!settings) return;
-                      const updated = { ...settings, syncIntervalMinutes: val };
-                      setSettingsState(updated);
-                      await setSettings(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, syncIntervalMinutes: val } : prev));
+                      await setSettings({ syncIntervalMinutes: val });
                       browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(() => { });
                     }}
                     hasPanoptoPermission={hasPanoptoPermission}
@@ -4930,6 +5003,7 @@ export default function App() {
             unwatchedRecordingsCount={tourPersonalization.unwatchedRecordingsCount}
             sampleSearchTerm={tourPersonalization.sampleSearchTerm}
             isMac={isMac}
+            isGlobalSearchOpen={globalSearchOpen}
           />
         )}
 
@@ -5639,14 +5713,6 @@ function CoursesConfigTable({
   }
   const flatCoursesList = Array.from(coursesMap.values());
 
-  if (!hierarchicalGrouping && flatCoursesList.length === 0) {
-    return (
-      <div className="empty-state">
-        {lang === 'he' ? 'לא נטענו קורסים עדיין. הרץ סנכרון תחילה.' : 'No courses loaded yet. Run a sync first.'}
-      </div>
-    );
-  }
-
   // Partition academic unified courses by semester
   const semesterSections = useMemo(() => {
     if (!hierarchicalGrouping) return [];
@@ -5683,6 +5749,14 @@ function CoursesConfigTable({
     return Object.values(groups).sort((a, b) => b.semesterKey.localeCompare(a.semesterKey));
   }, [hierarchicalGrouping, lang]);
 
+  if (!hierarchicalGrouping && flatCoursesList.length === 0) {
+    return (
+      <div className="empty-state">
+        {lang === 'he' ? 'לא נטענו קורסים עדיין. הרץ סנכרון תחילה.' : 'No courses loaded yet. Run a sync first.'}
+      </div>
+    );
+  }
+
   return (
     <>
       <div className="courses-grouped-container" style={{ maxHeight: '440px', overflowY: 'auto', paddingRight: '0.5rem' }}>
@@ -5709,6 +5783,7 @@ function CoursesConfigTable({
                     <div>{t('display_nickname')}</div>
                     {showStaffCols && <div>{t('panopto_col_lecturer')}</div>}
                     {showStaffCols && <div>{t('panopto_col_ta')}</div>}
+                    {showPanoptoCol && <div>{t('panopto_folder_column')}</div>}
                     <div>{t('theme_color_label')}</div>
                   </div>
 
@@ -6041,6 +6116,7 @@ function CoursesConfigTable({
                   <div>{t('display_nickname')}</div>
                   {showStaffCols && <div>{t('panopto_col_lecturer')}</div>}
                   {showStaffCols && <div>{t('panopto_col_ta')}</div>}
+                  {showPanoptoCol && <div>{t('panopto_folder_column')}</div>}
                   <div>{t('theme_color_label')}</div>
                 </div>
                 {[...group.courses].map((c) => {
@@ -6285,7 +6361,7 @@ function DashboardTab({
   onJumpToAssignments?: () => void;
   onUpdateSemesterProgressMode?: (mode: 'assignments' | 'recordings' | 'total' | 'all') => void;
 } & TabProps) {
-  const [expandedUpcomingId, setExpandedUpcomingId] = useState<number | null>(null);
+  const [expandedUpcomingId, setExpandedUpcomingId] = useState<string | null>(null);
   const [coursesViewMode, setCoursesViewMode] = useState<'list' | 'cards'>(() => {
     try {
       const saved = localStorage.getItem('noodle_courses_view_mode');
@@ -6434,7 +6510,7 @@ function DashboardTab({
 
   // All actionable upcoming tasks (excluding hero)
   const upcomingTasks = pendingTasks;
-  const selectedUpcomingTask = upcomingTasks.find((task) => task.id === expandedUpcomingId) || null;
+  const selectedUpcomingTask = upcomingTasks.find((task) => (task.uid || getActivityUid(task)) === expandedUpcomingId) || null;
   const isTaskSplitOpen = Boolean(selectedUpcomingTask);
   const selectedTaskColor = selectedUpcomingTask ? getCourseColor(selectedUpcomingTask.courseId) : 'var(--primary)';
   const selectedTaskCourseName = selectedUpcomingTask
@@ -6689,7 +6765,15 @@ function DashboardTab({
                 onClick={() => {
                   onAcknowledgeWhatsNewCategory?.('files');
                   const firstCourseId = whatsNewDiff.newFiles[0]?.courseId;
-                  if (firstCourseId) onGoToCourse(firstCourseId);
+                  if (firstCourseId) {
+                    const unifiedParent = groupedCoursesResult?.academicCourses.find(
+                      (u) =>
+                        u.subCourses.length > 1 &&
+                        u.subCourses.filter((s) => trackedSet.has(s.courseId)).length > 1 &&
+                        u.subCourses.some((s) => s.courseId === firstCourseId)
+                    );
+                    onGoToCourse(unifiedParent ? unifiedParent.id : firstCourseId);
+                  }
                 }}
               >
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -6793,8 +6877,10 @@ function DashboardTab({
                   upcomingTasks.map((task) => {
                     const color = getCourseColor(task.courseId);
                     const courseName = getCourseDisplayName(task.courseId, task.courseName);
-                    const isExpanded = expandedUpcomingId === task.id;
-                    const isClosestTask = pendingTasks.length > 0 && task.id === pendingTasks[0].id;
+                    const taskUid = task.uid || getActivityUid(task);
+                    const isExpanded = expandedUpcomingId === taskUid;
+                    const isClosestTask =
+                      pendingTasks.length > 0 && taskUid === (pendingTasks[0].uid || getActivityUid(pendingTasks[0]));
                     const { badgeClass, deadlineText } = getDueTextAndClass(
                       task.deadline || null,
                       lang,
@@ -6806,10 +6892,10 @@ function DashboardTab({
 
                     return (
                       <div
-                        key={task.uid || getActivityUid(task)}
+                        key={taskUid}
                         className={`queue-item ${isClosestTask ? 'closest-task-glow closest-metallic-wave' : ''} ${isExpanded ? 'is-expanded' : ''}`}
                         style={isExpanded ? { borderColor: color, boxShadow: `inset 0 0 0 1px ${color}40` } : undefined}
-                        onClick={() => setExpandedUpcomingId(isExpanded ? null : task.id)}
+                        onClick={() => setExpandedUpcomingId(isExpanded ? null : taskUid)}
                       >
                         <div className="queue-item-main-row">
                           <div className="queue-item-left">
@@ -6841,10 +6927,10 @@ function DashboardTab({
                                 aria-label={t('queue_delete_task_tooltip')}
                                 onClick={(ev) => {
                                   ev.stopPropagation();
-                                  if (expandedUpcomingId === task.id) {
+                                  if (expandedUpcomingId === taskUid) {
                                     setExpandedUpcomingId(null);
                                   }
-                                  onToggleHidden(task.uid || getActivityUid(task));
+                                  onToggleHidden(taskUid);
                                 }}
                               >
                                 <TrashIcon size={13} />
@@ -7265,7 +7351,7 @@ function DashboardTab({
                               style={{ color: '#10b981', borderColor: 'rgba(16, 185, 129, 0.4)', padding: '0.15rem 0.4rem', fontSize: '0.72rem' }}
                               onClick={(ev) => ev.stopPropagation()}
                             >
-                              {t('Watch now')}
+                              {t('watch_recording')}
                             </a>
                           )}
                           {onToggleRecordingHidden && (
@@ -8208,7 +8294,7 @@ function AssignmentsTab({
   tourStep?: number;
   onToggleCompleted?: (assignmentId: number | string) => void;
   onToggleHidden?: (assignmentId: number | string) => void;
-  focusedAssignId?: number | null;
+  focusedAssignId?: string | null;
   onClearFocusedAssign?: () => void;
   onFocusRecording?: (recordingId: string) => void;
   onRefreshAssignments?: () => void;
@@ -8220,7 +8306,7 @@ function AssignmentsTab({
   const [filterCompleted, setFilterCompleted] = useState<boolean>(false);
   const [filterHidden, setFilterHidden] = useState<boolean>(false);
   const [showHiddenAssigns, setShowHiddenAssigns] = useState<boolean>(false);
-  const [expandedAssignId, setExpandedAssignId] = useState<number | null>(null);
+  const [expandedAssignId, setExpandedAssignId] = useState<string | null>(null);
   const [alsoShowRecordings, setAlsoShowRecordings] = useState<boolean>(false);
   const [showCalendarView, setShowCalendarView] = useState<boolean>(() => {
     try {
@@ -8235,8 +8321,9 @@ function AssignmentsTab({
 
   useEffect(() => {
     if (!focusedAssignId) return;
-    const target = assignments.find((a) => a.id === focusedAssignId);
+    const target = assignments.find((a) => (a.uid || getActivityUid(a)) === focusedAssignId);
     if (target) {
+      const targetUid = target.uid || getActivityUid(target);
       const refNow = new Date();
       const isHidden = isActivityHidden(target, settings?.hiddenAssignments);
       const isCompleted = Boolean(target.isCompleted);
@@ -8247,9 +8334,9 @@ function AssignmentsTab({
         if (hasDeadlinePassed) setFilterPast(true);
         else setFilterPending(true);
       }
-      setExpandedAssignId(target.id);
+      setExpandedAssignId(targetUid);
       setTimeout(() => {
-        const el = document.getElementById(`assign-card-${target.id}`);
+        const el = document.getElementById(`assign-card-${targetUid}`);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
@@ -8259,6 +8346,7 @@ function AssignmentsTab({
   }, [focusedAssignId, assignments, settings?.hiddenAssignments, onClearFocusedAssign]);
 
   const handleToggleHiddenWithFilter = (targetAssign: EnhancedAssignment) => {
+    const targetUid = targetAssign.uid || getActivityUid(targetAssign);
     const isCurrentlyHidden = isActivityHidden(targetAssign, settings?.hiddenAssignments);
     if (isCurrentlyHidden) {
       const isCompleted = Boolean(targetAssign.isCompleted);
@@ -8272,10 +8360,10 @@ function AssignmentsTab({
           setFilterPending(true);
         }
       }
-    } else if (expandedAssignId === targetAssign.id) {
+    } else if (expandedAssignId === targetUid) {
       setExpandedAssignId(null);
     }
-    onToggleHidden?.(targetAssign.uid || getActivityUid(targetAssign));
+    onToggleHidden?.(targetUid);
   };
 
   // Sort assignments by due date ascending
@@ -8323,6 +8411,7 @@ function AssignmentsTab({
 
   // Select an assignment from the Calendar View -> ensure its filter is enabled, expand it, and scroll to it
   const handleSelectCalendarAssignment = (a: EnhancedAssignment) => {
+    const assignUid = a.uid || getActivityUid(a);
     const isHidden = isActivityHidden(a, settings?.hiddenAssignments);
     const isCompleted = Boolean(a.isCompleted);
     const hasDeadlinePassed = isAssignmentPastDeadline(a, now);
@@ -8334,9 +8423,9 @@ function AssignmentsTab({
       if (!hasDeadlinePassed && !filterPending) setFilterPending(true);
     }
 
-    setExpandedAssignId(a.id);
+    setExpandedAssignId(assignUid);
     setTimeout(() => {
-      const el = document.getElementById(`assign-card-${a.id}`);
+      const el = document.getElementById(`assign-card-${assignUid}`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
@@ -8355,8 +8444,9 @@ function AssignmentsTab({
     const graceTooltip = item.cutoffDate && hasGracePeriod(item)
       ? formatGracePeriodTooltip(item.cutoffDate, lang)
       : null;
+    const itemUid = item.uid || getActivityUid(item);
     assignmentCalendarItems.push({
-      key: `assign-${item.id}`,
+      key: `assign-${itemUid}`,
       kind: 'assignment',
       courseId: item.courseId,
       courseName,
@@ -8364,7 +8454,7 @@ function AssignmentsTab({
       dateKey,
       timeLabel: dueTimeStr,
       isDone: Boolean(item.isCompleted),
-      isSelected: expandedAssignId === item.id,
+      isSelected: expandedAssignId === itemUid,
       graceTooltip,
       onClick: () => handleSelectCalendarAssignment(item),
     });
@@ -8536,9 +8626,10 @@ function AssignmentsTab({
                 false,
                 a.status
               );
+              const assignUid = a.uid || getActivityUid(a);
               const isCompleted = Boolean(a.isCompleted);
               const isHidden = isActivityHidden(a, settings?.hiddenAssignments);
-              const isExpanded = expandedAssignId === a.id;
+              const isExpanded = expandedAssignId === assignUid;
               const courseDisplayName = getCourseDisplayName(a.courseId, a.courseName);
 
               const subjectFiles = (files || []).filter(
@@ -8551,13 +8642,13 @@ function AssignmentsTab({
 
               return (
                 <div
-                  key={a.uid || getActivityUid(a)}
-                  id={`assign-card-${a.id}`}
+                  key={assignUid}
+                  id={`assign-card-${assignUid}`}
                   className={`assignment-card glass-panel clickable-card ${isExpanded ? 'expanded is-expanded' : ''} ${isHidden ? 'is-hidden' : ''}`}
                   style={{ borderInlineStartColor: color }}
                   onClick={(e) => {
                     if ((e.target as HTMLElement).closest('a, button, input')) return;
-                    setExpandedAssignId(isExpanded ? null : a.id);
+                    setExpandedAssignId(isExpanded ? null : assignUid);
                   }}
                 >
                   {/* Minimized compact row */}
@@ -8639,7 +8730,7 @@ function AssignmentsTab({
                         className="card-chevron-btn btn-ghost"
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          setExpandedAssignId(isExpanded ? null : a.id);
+                          setExpandedAssignId(isExpanded ? null : assignUid);
                         }}
                         title={isExpanded ? (lang === 'he' ? 'צמצם' : 'Collapse') : (lang === 'he' ? 'הרחב' : 'Expand')}
                       >
@@ -8942,7 +9033,7 @@ function RecordingsTab({
   onEnablePanoptoWithDate?: (syncFromDate: string | null) => Promise<void>;
   focusedRecordingId?: string | null;
   onClearFocusedRecording?: () => void;
-  onFocusAssignment?: (assignmentId: number) => void;
+  onFocusAssignment?: (assignmentId: string) => void;
   onRefreshRecordings?: () => void;
   isSyncing?: boolean;
 } & TabProps) {
@@ -9192,8 +9283,9 @@ function RecordingsTab({
       const graceTooltip = a.cutoffDate && hasGracePeriod(a)
         ? formatGracePeriodTooltip(a.cutoffDate, lang)
         : null;
+      const assignUid = a.uid || getActivityUid(a);
       overlayAssignmentItems.push({
-        key: `assign-overlay-${a.id}`,
+        key: `assign-overlay-${assignUid}`,
         kind: 'assignment',
         courseId: a.courseId,
         courseName,
@@ -9203,7 +9295,7 @@ function RecordingsTab({
         typeBadge: t('assignments'),
         isDone: Boolean(a.isCompleted),
         graceTooltip,
-        onClick: () => onFocusAssignment?.(a.id),
+        onClick: () => onFocusAssignment?.(assignUid),
       });
     }
   }
@@ -9303,7 +9395,7 @@ function RecordingsTab({
                   className="secondary-btn btn-sm"
                   onClick={() => setEnablePickerOpen(false)}
                 >
-                  {t('cancel')}
+                  {t('cancel_btn')}
                 </button>
                 <button
                   type="button"
@@ -9852,7 +9944,7 @@ function GradesTab({
                           .trim()
                       : '';
                     return (
-                      <div key={a.id} className="grade-row" style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                      <div key={a.uid || getActivityUid(a)} className="grade-row" style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                           <span className="grade-assign-name">
                             {decodeHTMLEntities(a.name || '')}
@@ -9977,8 +10069,6 @@ function SettingsTab({
   onUpdateSavedCredentials?: (username: string, idNumber: string, password: string) => Promise<{ success: boolean; error?: string }>;
   onClearSavedCredentials?: () => Promise<{ success: boolean }>;
 }) {
-  if (!settings) return null;
-
   const [localWidth, setLocalWidth] = useState<number>(dashboardMaxWidth || 1200);
 
   useEffect(() => {
@@ -9998,6 +10088,8 @@ function SettingsTab({
   const [credPassword, setCredPassword] = useState<string>('');
   const [savingCreds, setSavingCreds] = useState<boolean>(false);
   const [credFormError, setCredFormError] = useState<string | null>(null);
+
+  if (!settings) return null;
 
   const isCredsFormOpen = showCredsForm ?? Boolean(sessionKeepAliveState?.credentialsInvalidatedAt);
 
@@ -11161,7 +11253,7 @@ function CourseDetailView({
     (settings?.coursesPanoptoMap as Record<string, string> | undefined)?.[String(courseId)] ||
     ''
   );
-  const [expandedDetailAssignId, setExpandedDetailAssignId] = useState<number | null>(null);
+  const [expandedDetailAssignId, setExpandedDetailAssignId] = useState<string | null>(null);
   const [showHiddenSidebarAssigns, setShowHiddenSidebarAssigns] = useState<boolean>(false);
   const [expandedHiddenSectionKeys, setExpandedHiddenSectionKeys] = useState<Set<string>>(() => new Set());
   const toggleHiddenSectionAssigns = (secKey: string) => {
@@ -12846,7 +12938,7 @@ function CourseDetailView({
                                     aria-label={isHiddenItem ? t('unhide_assignment') : t('queue_delete_task_tooltip')}
                                     onClick={(ev) => {
                                       ev.stopPropagation();
-                                      if (expandedDetailAssignId === a.id) setExpandedDetailAssignId(null);
+                                      if (expandedDetailAssignId === (a.uid || getActivityUid(a))) setExpandedDetailAssignId(null);
                                       onToggleHidden(a.uid || getActivityUid(a));
                                     }}
                                   >
@@ -13346,7 +13438,8 @@ function CourseDetailView({
             const hiddenSidebarAssigns = sortedCourseAssigns.filter((a) => isActivityHidden(a, settings?.hiddenAssignments));
 
             const renderSidebarAssignCard = (a: Assignment) => {
-              const isExpanded = expandedDetailAssignId === a.id;
+              const assignUid = a.uid || getActivityUid(a);
+              const isExpanded = expandedDetailAssignId === assignUid;
               const isHidden = isActivityHidden(a, settings?.hiddenAssignments);
               const assignSubjectFiles = (files || []).filter(
                 (f) =>
@@ -13358,7 +13451,7 @@ function CourseDetailView({
 
               return (
                 <div
-                  key={a.uid || getActivityUid(a)}
+                  key={assignUid}
                   className="sidebar-assign-card"
                   style={{
                     borderLeft: lang !== 'he' ? `3px solid ${(a as any).isCompleted || a.status === 'Submitted' ? '#10b981' : '#f59e0b'}` : undefined,
@@ -13366,7 +13459,7 @@ function CourseDetailView({
                     cursor: 'pointer',
                     opacity: isHidden ? 0.72 : 1,
                   }}
-                  onClick={() => setExpandedDetailAssignId(isExpanded ? null : a.id)}
+                  onClick={() => setExpandedDetailAssignId(isExpanded ? null : assignUid)}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
                     <h6 style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexWrap: 'wrap', margin: 0 }}>
@@ -13391,8 +13484,8 @@ function CourseDetailView({
                           aria-label={isHidden ? t('unhide_assignment') : t('queue_delete_task_tooltip')}
                           onClick={(ev) => {
                             ev.stopPropagation();
-                            if (expandedDetailAssignId === a.id) setExpandedDetailAssignId(null);
-                            onToggleHidden(a.uid || getActivityUid(a));
+                            if (expandedDetailAssignId === assignUid) setExpandedDetailAssignId(null);
+                            onToggleHidden(assignUid);
                           }}
                         >
                           {isHidden ? <EyeIcon size={13} /> : <TrashIcon size={13} />}
@@ -13554,8 +13647,8 @@ function CourseDetailView({
                       <button
                         className="secondary-btn btn-xs"
                         onClick={() => {
-                          if (expandedDetailAssignId === a.id) setExpandedDetailAssignId(null);
-                          onToggleHidden && onToggleHidden(a.uid || getActivityUid(a));
+                          if (expandedDetailAssignId === assignUid) setExpandedDetailAssignId(null);
+                          onToggleHidden && onToggleHidden(assignUid);
                         }}
                         style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                       >
@@ -14631,6 +14724,7 @@ interface TourOverlayProps {
   unwatchedRecordingsCount?: number;
   sampleSearchTerm?: string | null;
   isMac?: boolean;
+  isGlobalSearchOpen?: boolean;
 }
 
 function TourOverlay({
@@ -14643,6 +14737,7 @@ function TourOverlay({
   unwatchedRecordingsCount = 0,
   sampleSearchTerm = null,
   isMac: _isMac = false,
+  isGlobalSearchOpen = false,
 }: TourOverlayProps) {
 
   const steps: {
@@ -14727,6 +14822,16 @@ function TourOverlay({
   // Keyboard navigation: Esc, ArrowRight, ArrowLeft (RTL-aware)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isGlobalSearchOpen) return;
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget =
+        !!target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isTypingTarget) return;
+
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -14753,7 +14858,7 @@ function TourOverlay({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [safeStep, lang, onClose, setStep, steps.length]);
+  }, [safeStep, lang, onClose, setStep, steps.length, isGlobalSearchOpen]);
 
   const handleNext = () => {
     if (safeStep < steps.length - 1) {

@@ -26,6 +26,8 @@ import {
   parseParticipantsHtml,
   fetchCourseStaffFromParticipantsPage,
   discoverPanoptoFromMoodleBlocks,
+  resolvePanoptoViaLti,
+  ensureMoodleWebSessionWithCreds,
   ensurePanoptoAuthenticated,
   normalizePanoptoSyncFromDate,
   computePanoptoDateDaysAgo,
@@ -965,9 +967,10 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       ).toEqual({ primary: 'אלי אייזנברג', english: 'Eli Eisenberg' });
     });
 
-    it('uses root URL for current-year courses and year prefix for archive courses in getCourseStaff', async () => {
+    it('routes root-fetched courses (including Semester A next-year and prior-year titles) to root URL and archive-instance strategies to /YYYY in getCourseStaff', async () => {
       const currentYear = new Date().getFullYear();
       const archiveYear = currentYear - 1;
+      const semAYear = currentYear + 1;
       const staffRequestUrls: string[] = [];
       const origFetch = global.fetch;
 
@@ -980,7 +983,8 @@ describe('Panopto Lecture & Recitation Tracking', () => {
           return new Response(
             JSON.stringify([
               { id: 801, shortname: `0368-1111-01-${currentYear}-1`, fullname: 'Current Course', idnumber: `0368-1111-01-${currentYear}-1` },
-              { id: 802, shortname: `0368-1111-01-${archiveYear}-1`, fullname: 'Archive Course', idnumber: `0368-1111-01-${archiveYear}-1` },
+              { id: 802, shortname: `0368-1111-01-${archiveYear}-1`, fullname: `Safety Tutorial ${archiveYear}`, idnumber: `0368-1111-01-${archiveYear}-1` },
+              { id: 803, shortname: `0368-1111-01-${semAYear}-1`, fullname: 'Semester A Course', idnumber: `0368-1111-01-${semAYear}-1` },
             ]),
             { status: 200 }
           );
@@ -1000,22 +1004,36 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       }) as typeof fetch;
 
       try {
-        const strategy = new RestMoodleStrategy({
+        const rootStrategy = new RestMoodleStrategy({
           token: 'TEST_TOKEN',
           baseUrl: 'https://moodle.tau.ac.il',
           lang: 'en',
         });
-        await strategy.getEnrolledCourses(999);
-        const currentStaff = await strategy.getCourseStaff(801);
-        const archiveStaff = await strategy.getCourseStaff(802);
+        await rootStrategy.getEnrolledCourses(999);
+        const currentStaff = await rootStrategy.getCourseStaff(801);
+        const priorTitleStaff = await rootStrategy.getCourseStaff(802);
+        const semAStaff = await rootStrategy.getCourseStaff(803);
+
+        const archiveStrategy = new RestMoodleStrategy({
+          token: 'ARCHIVE_TOKEN',
+          baseUrl: `https://moodle.tau.ac.il/${archiveYear}`,
+          lang: 'en',
+        });
+        const archiveStaff = await archiveStrategy.getCourseStaff(802);
 
         expect(currentStaff).toHaveLength(1);
+        expect(priorTitleStaff).toHaveLength(1);
+        expect(semAStaff).toHaveLength(1);
         expect(archiveStaff).toHaveLength(1);
 
-        expect(staffRequestUrls).toHaveLength(2);
+        expect(staffRequestUrls).toHaveLength(4);
         expect(staffRequestUrls[0]).toContain('https://moodle.tau.ac.il/webservice/rest/server.php');
         expect(staffRequestUrls[0]).not.toContain(`/${currentYear}/`);
-        expect(staffRequestUrls[1]).toContain(`https://moodle.tau.ac.il/${archiveYear}/webservice/rest/server.php`);
+        expect(staffRequestUrls[1]).toContain('https://moodle.tau.ac.il/webservice/rest/server.php');
+        expect(staffRequestUrls[1]).not.toContain(`/${archiveYear}/`);
+        expect(staffRequestUrls[2]).toContain('https://moodle.tau.ac.il/webservice/rest/server.php');
+        expect(staffRequestUrls[2]).not.toContain(`/${semAYear}/`);
+        expect(staffRequestUrls[3]).toContain(`https://moodle.tau.ac.il/${archiveYear}/webservice/rest/server.php`);
       } finally {
         global.fetch = origFetch;
       }
@@ -1793,6 +1811,7 @@ describe('Panopto Lecture & Recitation Tracking', () => {
                 shortname: `0368-1111-01-${archiveYear}-1`,
                 idnumber: `0368-1111-01-${archiveYear}-1`,
                 fullname: 'Archive Course',
+                instanceUrl: `https://moodle.tau.ac.il/${archiveYear}`,
               },
             ]),
             { status: 200 }
@@ -2622,6 +2641,538 @@ describe('Panopto Lecture & Recitation Tracking', () => {
         fullName: 'Algorithms',
       });
       expect(wrongMatch).toBeNull();
+    });
+  });
+
+  describe('TC-PAN-12: Single-Flight Creds, LTI UUID Hardening, Archive Staff & Auth Chain Fixes', () => {
+    const originalFetch = global.fetch;
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+    });
+
+    it('inFlightMoodleWebSessionLogins isolates credential fingerprints and delivers callbacks & cookies to every joined caller', async () => {
+      // 1. Concurrent callers with same credentials share 1 flight and both receive cookies, sesskey, and onInvalidCredentials
+      let nidpPosts = 0;
+      const sharedSuccessFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/login/index.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=10',
+            headers: new Headers(),
+            text: async () => '<form action="sso?sid=1"><input name="x" value="1"></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('nidp.tau.ac.il')) {
+          nidpPosts++;
+          if (nidpPosts <= 3) {
+            await new Promise((r) => setTimeout(r, 20));
+            return { ok: true, status: 200, url: u, headers: new Headers(), text: async () => '{}' } as unknown as Response;
+          }
+          return {
+            ok: true,
+            status: 200,
+            url: u,
+            headers: new Headers(),
+            text: async () => '<form action="/auth/saml2/sp/acs.php" data-note="relative"><input name="SAMLResponse" value="S1" /></form>',
+          } as unknown as Response;
+        }
+        return { ok: false, status: 404, headers: new Headers(), text: async () => '' } as unknown as Response;
+      });
+
+      // Custom fetch with absolute SAML ACS and Moodle dashboard sesskey
+      let flightCount = 0;
+      const flightFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        const body = String(init?.body || '');
+        if (u.includes('/login/index.php')) {
+          flightCount++;
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=10',
+            headers: new Headers(),
+            text: async () => '<form action="sso?sid=1"><input name="x" value="1"></form>',
+          } as unknown as Response;
+        }
+        if (u.startsWith('https://nidp.tau.ac.il/nidp/saml2/sso')) {
+          if (body.includes('Ecom_Password=bad')) {
+            await new Promise((r) => setTimeout(r, 30));
+            return {
+              ok: true,
+              status: 200,
+              url: u,
+              headers: new Headers(),
+              text: async () => '{"isError":true}',
+            } as unknown as Response;
+          }
+          if (init?.method === 'POST') {
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+              ok: true,
+              status: 200,
+              url: u,
+              headers: new Headers({ 'set-cookie': 'JSESSIONID=nidpOk; Path=/' }),
+              text: async () => '{}',
+            } as unknown as Response;
+          }
+          return {
+            ok: true,
+            status: 200,
+            url: u,
+            headers: new Headers(),
+            text: async () =>
+              '<form action="https://moodle.tau.ac.il/auth/saml2/sp/acs.php"><input name="SAMLResponse" value="SAML_OK" /></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('/auth/saml2/sp/acs.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://moodle.tau.ac.il/my/',
+            headers: new Headers({ 'set-cookie': 'MoodleSession=freshShared; Path=/' }),
+            text: async () => '<html><script>M.cfg={"sesskey":"SK_SHARED_1"};</script></html>',
+          } as unknown as Response;
+        }
+        return { ok: false, status: 404, headers: new Headers(), text: async () => '' } as unknown as Response;
+      });
+      void sharedSuccessFetch;
+
+      const jarA = new CookieJar();
+      const jarB = new CookieJar();
+      const sesskeysA: string[] = [];
+      const sesskeysB: string[] = [];
+
+      const [okA, okB] = await Promise.all([
+        ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          { username: 'sameuser', idNumber: '111', password: 'good' },
+          jarA,
+          { fetch: flightFetch as any, onSesskeyExtracted: (s) => sesskeysA.push(s) }
+        ),
+        ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          { username: 'sameuser', idNumber: '111', password: 'good' },
+          jarB,
+          { fetch: flightFetch as any, onSesskeyExtracted: (s) => sesskeysB.push(s) }
+        ),
+      ]);
+
+      expect(okA).toBe(true);
+      expect(okB).toBe(true);
+      expect(flightCount).toBe(1);
+      expect(sesskeysA).toEqual(['SK_SHARED_1']);
+      expect(sesskeysB).toEqual(['SK_SHARED_1']);
+      expect(jarA.get('MoodleSession')).toBe('freshShared');
+      expect(jarB.get('MoodleSession')).toBe('freshShared');
+
+      // 2. Different password for same username does NOT join failing stale-password flight, and joined failing callers all get onInvalidCredentials
+      const invalidCb1 = jest.fn();
+      const invalidCb2 = jest.fn();
+      const [badOk1, badOk2, goodOk] = await Promise.all([
+        ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          { username: 'userX', idNumber: '111', password: 'bad' },
+          new CookieJar(),
+          { fetch: flightFetch as any, onInvalidCredentials: invalidCb1 }
+        ),
+        ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          { username: 'userX', idNumber: '111', password: 'bad' },
+          new CookieJar(),
+          { fetch: flightFetch as any, onInvalidCredentials: invalidCb2 }
+        ),
+        ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          { username: 'userX', idNumber: '111', password: 'good' },
+          new CookieJar(),
+          { fetch: flightFetch as any }
+        ),
+      ]);
+
+      expect(badOk1).toBe(false);
+      expect(badOk2).toBe(false);
+      expect(goodOk).toBe(true);
+      expect(invalidCb1).toHaveBeenCalledTimes(1);
+      expect(invalidCb2).toHaveBeenCalledTimes(1);
+    });
+
+    it('ensureMoodleWebSessionWithCreds rejects HTTP 200 /login/, /auth/saml2/, login forms, and missing sesskey responses', async () => {
+      const makePostAcsFetch = (finalUrl: string, html: string) =>
+        jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const u = String(input);
+          if (u.includes('/login/index.php')) {
+            return {
+              ok: true,
+              status: 200,
+              url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=1',
+              headers: new Headers(),
+              text: async () => '',
+            } as unknown as Response;
+          }
+          if (u.startsWith('https://nidp.tau.ac.il')) {
+            if (init?.method === 'POST') {
+              return { ok: true, status: 200, url: u, headers: new Headers(), text: async () => '{}' } as unknown as Response;
+            }
+            return {
+              ok: true,
+              status: 200,
+              url: u,
+              headers: new Headers(),
+              text: async () => '<form action="https://moodle.tau.ac.il/auth/saml2/sp/acs.php"><input name="SAMLResponse" value="S1" /></form>',
+            } as unknown as Response;
+          }
+          return {
+            ok: true,
+            status: 200,
+            url: finalUrl,
+            headers: new Headers(),
+            text: async () => html,
+          } as unknown as Response;
+        });
+
+      const creds = { username: 'u_reject', idNumber: '123', password: 'p' };
+      expect(
+        await ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          creds,
+          new CookieJar(),
+          { fetch: makePostAcsFetch('https://moodle.tau.ac.il/login/confirm.php', '{"sesskey":"ABC"}') as any }
+        )
+      ).toBe(false);
+
+      expect(
+        await ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          creds,
+          new CookieJar(),
+          { fetch: makePostAcsFetch('https://moodle.tau.ac.il/auth/saml2/sp/acs.php', '{"sesskey":"ABC"}') as any }
+        )
+      ).toBe(false);
+
+      expect(
+        await ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          creds,
+          new CookieJar(),
+          { fetch: makePostAcsFetch('https://moodle.tau.ac.il/my/', '<form id="login"><input name="logintoken" value="x"></form>{"sesskey":"ABC"}') as any }
+        )
+      ).toBe(false);
+
+      expect(
+        await ensureMoodleWebSessionWithCreds(
+          'https://moodle.tau.ac.il',
+          creds,
+          new CookieJar(),
+          { fetch: makePostAcsFetch('https://moodle.tau.ac.il/my/', '<html><body>No sesskey here</body></html>') as any }
+        )
+      ).toBe(false);
+    });
+
+    it('rejects arbitrary UUIDs from oauth/guid/non-folder Panopto URLs and prioritizes LTI response folder IDs', async () => {
+      const nonceUuid = 'aaaaaaaa-0000-0000-0000-000000000001';
+      const consumerUuid = 'aaaaaaaa-0000-0000-0000-000000000002';
+      const guidUuid = 'aaaaaaaa-0000-0000-0000-000000000003';
+      const paramFolderUuid = 'bbbbbbbb-1111-2222-3333-444444444444';
+      const responseFolderUuid = 'cccccccc-1111-2222-3333-444444444444';
+
+      // extractPanoptoFolderId rejects arbitrary Panopto URLs without folder path/param
+      expect(
+        extractPanoptoFolderId(`https://tau.cloud.panopto.eu/Panopto/LTI/LTI.aspx?oauth_nonce=${nonceUuid}`)
+      ).toBeNull();
+      expect(
+        extractPanoptoFolderId(`https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx?id=${guidUuid}`)
+      ).toBeNull();
+
+      // resolvePanoptoViaLti ignores oauth_nonce / oauth_consumer_key / tool_consumer_instance_guid and prioritizes response folder ID
+      const ltiFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('mod_lti_get_tool_launch_data')) {
+          return new Response(
+            JSON.stringify({
+              endpoint: `https://tau.cloud.panopto.eu/Panopto/LTI/LTI.aspx?id=${guidUuid}`,
+              parameters: [
+                { name: 'oauth_nonce', value: nonceUuid },
+                { name: 'oauth_consumer_key', value: consumerUuid },
+                { name: 'tool_consumer_instance_guid', value: guidUuid },
+                { name: 'custom_folder', value: paramFolderUuid },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          `<a href="https://tau.cloud.panopto.eu/Panopto/Pages/Sessions/List.aspx#folderID=%22${responseFolderUuid}%22">Recordings</a>`,
+          { status: 200 }
+        );
+      });
+
+      const res = await resolvePanoptoViaLti(
+        'tok',
+        77,
+        101,
+        'Course',
+        'https://moodle.tau.ac.il',
+        'https://tau.cloud.panopto.eu',
+        new CookieJar(),
+        { fetch: ltiFetch as any }
+      );
+
+      expect(res.folderIds).toEqual([responseFolderUuid, paramFolderUuid]);
+      expect(res.folderIds).not.toContain(nonceUuid);
+      expect(res.folderIds).not.toContain(consumerUuid);
+      expect(res.folderIds).not.toContain(guidUuid);
+    });
+
+    it('discoverPanoptoFromMoodleBlocks only seeds cookies missing from blockJar', async () => {
+      const blockJar = new CookieJar();
+      blockJar.set('MoodleSession', 'fresh_session_value');
+      let sentCookie = '';
+
+      const blockFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('core_block_get_course_blocks')) {
+          return new Response(
+            JSON.stringify({
+              blocks: [{ name: 'panopto', contents: { content: '<div id="panopto_block_loading_text">Loading</div>' } }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('panopto_content.php')) {
+          sentCookie = (init?.headers as Record<string, string>)?.['Cookie'] || '';
+          return new Response('<div></div>', { status: 200 });
+        }
+        return new Response('', { status: 404 });
+      });
+
+      await discoverPanoptoFromMoodleBlocks(
+        'tok',
+        101,
+        'https://moodle.tau.ac.il',
+        'https://tau.cloud.panopto.eu',
+        { fetch: blockFetch as any },
+        { jar: blockJar, moodleCookies: 'MoodleSession=stale_value; ExtraCookie=extra_val' }
+      );
+
+      expect(blockJar.get('MoodleSession')).toBe('fresh_session_value');
+      expect(blockJar.get('ExtraCookie')).toBe('extra_val');
+      expect(sentCookie).toContain('MoodleSession=fresh_session_value');
+      expect(sentCookie).toContain('ExtraCookie=extra_val');
+    });
+
+    it('ensurePanoptoAuthenticated avoids self-POSTing generic forms, checks auth markers when jar is null, and aborts on invalid credentials', async () => {
+      // 1. jar = null rejects guest Home.aspx / Error.aspx from followSsoChain and never self-POSTs Login.aspx
+      let loginPostCount = 0;
+      const guestChainFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('/Api/v1/users/me')) return new Response('', { status: 401 });
+        if (u.includes('/Pages/Home.aspx')) return new Response('<html>isAuthenticated: false</html>', { status: 200 });
+        if (u.includes('/Data.svc/GetSessions')) return new Response('{"d":{"Results":[]}}', { status: 200 });
+        if (u.includes('/blocks/panopto/SSO.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx',
+            headers: new Headers(),
+            text: async () => '<form action="./Login.aspx"><input name="__VIEWSTATE" value="abc"></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('/Auth/Login.aspx') && init?.method === 'POST') {
+          loginPostCount++;
+        }
+        return new Response('<html><form action="./Login.aspx"><input name="__VIEWSTATE" value="abc"></form></html>', {
+          status: 200,
+        });
+      });
+
+      const okGuestNullJar = await ensurePanoptoAuthenticated(
+        'https://tau.cloud.panopto.eu',
+        'https://moodle.tau.ac.il',
+        null,
+        undefined,
+        { fetch: guestChainFetch as any }
+      );
+      expect(okGuestNullJar).toBe(false);
+      expect(loginPostCount).toBe(0);
+
+      // 2. Aborts immediately when onInvalidCredentials fires (never hits SSO.php or AllowBounce)
+      const seenAfterInvalid: string[] = [];
+      const onInvalid = jest.fn();
+      const invalidFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        seenAfterInvalid.push(u);
+        if (u.includes('/Api/v1/users/me')) return new Response('', { status: 401 });
+        if (u.includes('/Pages/Home.aspx')) return new Response('<html>isAuthenticated: false</html>', { status: 200 });
+        if (u.includes('/Data.svc/GetSessions')) return new Response('{"d":{"Results":[]}}', { status: 200 });
+        if (u.includes('/login/index.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=1',
+            headers: new Headers(),
+            text: async () => '',
+          } as unknown as Response;
+        }
+        if (u.startsWith('https://nidp.tau.ac.il')) {
+          const body = String(init?.body || '');
+          if (body.includes('Ecom_Password')) {
+            return new Response('{"isError":true}', { status: 200 });
+          }
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('', { status: 404 });
+      });
+
+      const okInvalid = await ensurePanoptoAuthenticated(
+        'https://tau.cloud.panopto.eu',
+        'https://moodle.tau.ac.il',
+        new CookieJar(),
+        { username: 'u_abort', idNumber: '123', password: 'wrong' },
+        { fetch: invalidFetch as any, onInvalidCredentials: onInvalid }
+      );
+      expect(okInvalid).toBe(false);
+      expect(onInvalid).toHaveBeenCalledTimes(1);
+      expect(seenAfterInvalid.some((u) => u.includes('SSO.php') || u.includes('AllowBounce'))).toBe(false);
+    });
+
+    it('discoverCourseFolderFromBrowse strips course codes 2000-2099 before extracting folderYear', async () => {
+      const targetFolderId = 'dddd1111-2222-3333-4444-555555555555';
+      global.fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const qp = JSON.parse(String(init?.body || '{}')).queryParameters || {};
+        if (qp.query === '0368202501') {
+          return new Response(
+            JSON.stringify({
+              d: {
+                Subfolders: [
+                  {
+                    ID: targetFolderId,
+                    Name: '(0368-2025-01-2026-1) - Computational Complexity',
+                  },
+                ],
+                Results: [],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ d: { Subfolders: [], Results: [] } }), { status: 200 });
+      }) as any;
+
+      const found = await discoverCourseFolderFromBrowse({
+        courseCode: '0368-2025-01',
+        fullName: 'Computational Complexity',
+        year: '2026',
+      });
+      expect(found).toBe(targetFolderId);
+    });
+
+    it('fetchCourseStaffFromParticipantsPage preserves /YYYY archive baseUrl for SSO login and serializes lang toggles', async () => {
+      const loginUrls: string[] = [];
+      const langSequence: string[] = [];
+      let releaseFirstHe!: () => void;
+      const firstHeGate = new Promise<void>((resolve) => {
+        releaseFirstHe = resolve;
+      });
+
+      const archiveFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/2025/user/index.php') && !u.includes('lang=')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://moodle.tau.ac.il/2025/login/index.php',
+            headers: new Headers(),
+            text: async () => '<form id="login"></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('/login/index.php')) {
+          loginUrls.push(u);
+          return new Response('<html></html>', { status: 200 });
+        }
+        if (u.includes('id=1&perpage=5000&lang=he')) {
+          langSequence.push('he:1:start');
+          await firstHeGate;
+          langSequence.push('he:1:end');
+          return new Response(
+            '<html lang="he"><table id="participants"><tbody><tr><th><a href="/user/view.php?id=10">דנה לוי</a></th><td>מרצה</td></tr></tbody></table></html>',
+            { status: 200 }
+          );
+        }
+        if (u.includes('id=2&perpage=5000&lang=he')) {
+          langSequence.push('he:2');
+          return new Response(
+            '<html lang="he"><table id="participants"><tbody><tr><th><a href="/user/view.php?id=11">רוני כהן</a></th><td>מתרגל</td></tr></tbody></table></html>',
+            { status: 200 }
+          );
+        }
+        if (u.includes('/my/?lang=en')) {
+          langSequence.push('en:restore');
+          return new Response('<html></html>', { status: 200 });
+        }
+        return new Response(
+          '<html lang="en"><table id="participants"><tbody></tbody></table></html>',
+          { status: 200 }
+        );
+      });
+
+      await fetchCourseStaffFromParticipantsPage(
+        501,
+        'https://moodle.tau.ac.il/2025',
+        undefined,
+        new CookieJar(),
+        { username: 'u_arch', idNumber: '123', password: 'p' },
+        { fetch: archiveFetch as any }
+      );
+      expect(loginUrls).toContain('https://moodle.tau.ac.il/2025/login/index.php');
+
+      const pStaff1 = fetchCourseStaffFromParticipantsPage(1, 'https://moodle.tau.ac.il', undefined, new CookieJar(), undefined, {
+        fetch: archiveFetch as any,
+      });
+      const pStaff2 = fetchCourseStaffFromParticipantsPage(2, 'https://moodle.tau.ac.il', undefined, new CookieJar(), undefined, {
+        fetch: archiveFetch as any,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(langSequence).toEqual(['he:1:start']);
+      releaseFirstHe();
+      const [s1, s2] = await Promise.all([pStaff1, pStaff2]);
+      expect(s1[0]?.fullName).toBe('דנה לוי');
+      expect(s2[0]?.fullName).toBe('רוני כהן');
+      expect(langSequence).toEqual(['he:1:start', 'he:1:end', 'en:restore', 'he:2', 'en:restore']);
+    });
+
+    it('filterAndDeduplicateRecordings applies classified.type and extractPanoptoFromCourseHtml fills empty thumbnail titles', () => {
+      const recs = filterAndDeduplicateRecordings(
+        [
+          {
+            id: 'r-1',
+            title: 'Lecture 1', // title says Lecture, but host is mapped as Recitation TA
+            recordingUrl: 'https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=05c6571f-fd73-4f88-a06c-b3ff00a6d491',
+            publishedDate: '2026-11-12',
+            type: 'Lecture',
+            host: 'Noa Levi',
+            courseId: 101,
+            courseName: 'Course',
+          },
+        ],
+        {
+          staffEntries: [{ panoptoName: 'Noa Levi', role: 'Recitation' }],
+        }
+      );
+      expect(recs[0].type).toBe('Recitation');
+      expect(recs[0].classificationSource).toBe('staff');
+
+      const html = `
+        <div>
+          <a href="https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=05c6571f-fd73-4f88-a06c-b3ff00a6d491"><img src="thumb.jpg" /></a>
+          <a href="https://tau.cloud.panopto.eu/Panopto/Pages/Viewer.aspx?id=05c6571f-fd73-4f88-a06c-b3ff00a6d491">הרצאה 2 - אלגוריתמים</a>
+        </div>
+      `;
+      const extracted = extractPanoptoFromCourseHtml(html);
+      expect(extracted.deliveries).toHaveLength(1);
+      expect(extracted.deliveries[0].title).toBe('הרצאה 2 - אלגוריתמים');
     });
   });
 });

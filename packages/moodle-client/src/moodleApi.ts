@@ -4,6 +4,7 @@ import {
   RestMoodleStrategy,
   AjaxMoodleStrategy,
   ScraperMoodleStrategy,
+  UnsupportedStrategyError,
   executeWithFallback,
 } from './strategies/index.js';
 import type { CourseStaffMember } from './types.js';
@@ -527,7 +528,12 @@ export class MoodleClient {
     return executeWithFallback(
       'getQuizzes',
       this.strategies,
-      (s) => (s.getQuizzes ? s.getQuizzes(courseIds) : Promise.resolve([])),
+      (s) => {
+        if (!s.getQuizzes) {
+          throw new UnsupportedStrategyError(s.name, 'getQuizzes');
+        }
+        return s.getQuizzes(courseIds);
+      },
       this.devMode
     );
   }
@@ -536,7 +542,12 @@ export class MoodleClient {
     return executeWithFallback(
       'getQuizAttempts',
       this.strategies,
-      (s) => (s.getQuizAttempts ? s.getQuizAttempts(quizId) : Promise.resolve([])),
+      (s) => {
+        if (!s.getQuizAttempts) {
+          throw new UnsupportedStrategyError(s.name, 'getQuizAttempts');
+        }
+        return s.getQuizAttempts(quizId);
+      },
       this.devMode
     );
   }
@@ -545,7 +556,12 @@ export class MoodleClient {
     return executeWithFallback(
       'updateActivityCompletionManually',
       this.strategies,
-      (s) => (s.updateActivityCompletionManually ? s.updateActivityCompletionManually(cmid, completed) : Promise.resolve(false)),
+      (s) => {
+        if (!s.updateActivityCompletionManually) {
+          throw new UnsupportedStrategyError(s.name, 'updateActivityCompletionManually');
+        }
+        return s.updateActivityCompletionManually(cmid, completed);
+      },
       this.devMode
     );
   }

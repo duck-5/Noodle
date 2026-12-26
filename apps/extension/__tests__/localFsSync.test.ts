@@ -1009,4 +1009,51 @@ describe('localFsSync orchestrator', () => {
     expect(savedChunked).toBeDefined();
     expect(savedChunked?.byteLength).toBe(36 * 1024);
   });
+
+  it('clears LOCAL_FS_RESUME_ALARM on needs_auth and needs_permission transitions and exits early when initial state is needs_auth', async () => {
+    setMockExtensionRuntime('firefox');
+    await setStoredToken('tok_auth_alarm');
+    await setTrackedCourseIds([101], true);
+    await setLocalFsConfig({ enabled: true, rootLabel: 'Noodle' });
+    await setCachedSyncResult(makeSyncResult([{ id: 1, courseId: 101, fileName: 'auth.pdf' }]));
+
+    setMockDownloadHandler(async () => {
+      upsertMockDownloadItem({ id: 950, state: 'in_progress', exists: false });
+      setTimeout(() => {
+        emitMockDownloadChanged({
+          id: 950,
+          state: { current: 'interrupted' },
+          error: { current: 'SERVER_UNAUTHORIZED' },
+        });
+      }, 5);
+      return 950;
+    });
+
+    await enqueueLocalFsSync();
+    await waitForCondition(async () => (await getLocalFsStatus()).state === 'needs_auth');
+    expect(getMockAlarms().has(LOCAL_FS_RESUME_ALARM)).toBe(false);
+
+    // Even if an alarm were armed while status is needs_auth, processLocalFsQueue exits early and clears it
+    const browserPoly = (await import('webextension-polyfill')).default;
+    await browserPoly.alarms.create(LOCAL_FS_RESUME_ALARM, { periodInMinutes: 1 });
+    await processLocalFsQueue();
+    expect(getMockAlarms().has(LOCAL_FS_RESUME_ALARM)).toBe(false);
+    expect(mockState.downloadCalls).toHaveLength(1);
+
+    // Chromium needs_permission transition clears resume alarm as well
+    setMockExtensionRuntime('chrome');
+    const revokedFsa = createInMemoryFsaRoot({ throwOnDirNameError: 'NotAllowedError' });
+    setMockDirectoryHandle(revokedFsa.rootHandle);
+    await setLocalFsStatus({ state: 'idle' });
+    globalThis.fetch = jest.fn(async () =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': 'application/pdf', 'content-length': '3' },
+      })
+    ) as unknown as typeof fetch;
+
+    await enqueueLocalFsSync();
+    await waitForCondition(async () => (await getLocalFsStatus()).state === 'needs_permission');
+    expect(getMockAlarms().has(LOCAL_FS_RESUME_ALARM)).toBe(false);
+  });
 });

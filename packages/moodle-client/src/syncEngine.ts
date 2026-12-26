@@ -148,6 +148,7 @@ export interface RunSyncOptions {
   panoptoJar?: CookieJar;
   useNativeCookies?: boolean;
   timeoutMs?: number;
+  onInvalidCredentials?: () => void;
 }
 
 export type SyncOptions = RunSyncOptions;
@@ -170,16 +171,27 @@ export async function runSync(
   const runStage1Courses = syncScope === 'all';
   const runStage2Activities = syncScope === 'all' || syncScope === 'assignments';
   const runStage3Panopto = syncScope === 'recordings' || (syncScope === 'all' && enablePanopto);
+  const syncLang: 'he' | 'en' = options?.lang || 'he';
+  const normalizeBaseUrl = (url: string): string => url.replace(/\/+$/, '');
   const panoptoSyncFromDate = normalizePanoptoSyncFromDate(options?.panoptoSyncFromDate);
   const coursesPanoptoMap = options?.coursesPanoptoMap || {};
   const cachedDiscoveredPanoptoFolders = options?.cachedDiscoveredPanoptoFolders || {};
   const coursesPanoptoStaff = options?.coursesPanoptoStaff || {};
+  let credentialsInvalidated = false;
+  let invalidCredentialsNotified = false;
   const requestOpts: PanoptoRequestOptions = {
     ...(options?.fetch ? { fetch: options.fetch } : {}),
     ...(options?.cookieAdapter ? { cookieAdapter: options.cookieAdapter } : {}),
     ...(options?.userAgent !== undefined ? { userAgent: options.userAgent } : {}),
     ...(options?.useNativeCookies !== undefined ? { useNativeCookies: options.useNativeCookies } : {}),
     ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    onInvalidCredentials: () => {
+      credentialsInvalidated = true;
+      if (!invalidCredentialsNotified) {
+        invalidCredentialsNotified = true;
+        options?.onInvalidCredentials?.();
+      }
+    },
   };
   const client = new MoodleClient(token, baseUrl, {
     sesskey,
@@ -234,10 +246,12 @@ export async function runSync(
     }
 
     if (!enableScraping && !enablePanopto && !creds) return null;
+    if (credentialsInvalidated) return null;
     if (scrapeJarPromise) return scrapeJarPromise;
 
     if (creds) {
       scrapeJarPromise = (async () => {
+        if (credentialsInvalidated) return null;
         const jar = new CookieJar();
         try {
           const ok = await ensureMoodleWebSessionWithCreds(
@@ -246,7 +260,7 @@ export async function runSync(
             jar,
             requestOpts
           );
-          if (ok || Object.keys(jar.toRecord()).length > 0) {
+          if (!credentialsInvalidated && (ok || Object.keys(jar.toRecord()).length > 0)) {
             scrapedMeetingsJar = jar;
             return jar;
           }
@@ -273,6 +287,16 @@ export async function runSync(
   let panoptoForcedAuthPromise: Promise<boolean> | null = null;
   let panoptoSessionVerified = false;
 
+  const hasNonCredentialAuth = (jar: CookieJar | null): boolean =>
+    Boolean(
+      moodleCookies ||
+      options?.cookieJar ||
+      options?.panoptoJar ||
+      options?.cookieAdapter ||
+      options?.useNativeCookies ||
+      (jar && Object.keys(jar.toRecord()).length > 0)
+    );
+
   const ensurePanoptoSession = async (jar: CookieJar | null, forceRefresh = false): Promise<boolean> => {
     if (options?.onEnsurePanoptoAuth) {
       if (forceRefresh) {
@@ -292,13 +316,17 @@ export async function runSync(
       return panoptoAuthPromise;
     }
     if (!panoptoAuthPromise) {
-      panoptoAuthPromise = ensurePanoptoAuthenticated(
-        PANOPTO_BASE_URL,
-        baseUrl || 'https://moodle.tau.ac.il',
-        jar,
-        creds,
-        { ...requestOpts, sampleCourseId: trackedCourseIds[0] }
-      ).catch(() => false);
+      if (credentialsInvalidated && !hasNonCredentialAuth(jar)) {
+        panoptoAuthPromise = Promise.resolve(false);
+      } else {
+        panoptoAuthPromise = ensurePanoptoAuthenticated(
+          PANOPTO_BASE_URL,
+          baseUrl || 'https://moodle.tau.ac.il',
+          jar,
+          credentialsInvalidated ? undefined : creds,
+          { ...requestOpts, sampleCourseId: trackedCourseIds[0] }
+        ).catch(() => false);
+      }
     }
     return panoptoAuthPromise;
   };
@@ -388,22 +416,34 @@ export async function runSync(
   try {
     const courses = await client.getEnrolledCourses(userId);
     for (const c of courses) {
-      const shortname = c.shortname || '';
+      const shortname = (c.shortname || '').trim();
+      const fullname = (c.fullname || '').trim();
       const parts = shortname.split('-');
-      const courseIdExtracted = parts.length >= 2 ? parts[0].trim() : String(c.id);
+      const parsedMeta = parseTauCourseMetadata(c.idnumber || shortname || fullname);
+      const courseIdExtracted = parsedMeta?.courseCode || (parts.length >= 2 ? parts[0].trim() : String(c.id));
 
-      let display_name = shortname;
-      if (parts.length >= 2) {
-        const englishPart = parts[parts.length - 1].trim();
-        display_name = `${courseIdExtracted} - ${englishPart}`;
+      const lastPart = parts.length >= 2 ? parts[parts.length - 1].trim() : '';
+      const hasDescriptiveLastPart =
+        parts.length >= 2 &&
+        lastPart.length > 0 &&
+        !/^\d+$/.test(lastPart) &&
+        /[a-zA-Z\u0590-\u05FF]/.test(lastPart) &&
+        parseTauCourseMetadata(shortname) === null;
+
+      let display_name: string;
+      if (hasDescriptiveLastPart) {
+        display_name = `${parts[0].trim()} - ${lastPart}`;
+      } else {
+        const cleanedFullname = cleanMoodleString(fullname, syncLang);
+        display_name = cleanedFullname || shortname || String(c.id);
       }
 
       courseMap.set(c.id, {
         display_name,
-        name: c.fullname,
-        courseCode: c.idnumber || courseIdExtracted,
+        name: fullname || shortname,
+        courseCode: parsedMeta?.courseCode || c.idnumber || courseIdExtracted,
         year: c.year,
-        instanceUrl: c.instanceUrl,
+        instanceUrl: c.instanceUrl ? normalizeBaseUrl(c.instanceUrl) : undefined,
       });
     }
     try {
@@ -532,14 +572,14 @@ export async function runSync(
 
             items.push({
               cmid: item.cmid !== null ? Number(item.cmid) : null,
-              itemName: cleanMoodleString(item.itemname || ''),
+              itemName: cleanMoodleString(item.itemname || '', syncLang),
               itemType: item.itemtype,
               itemModule: item.itemmodule,
               gradeFormatted: item.gradeformatted || '-',
               gradeRaw: item.graderaw,
               gradeMax: item.grademax,
               isBonus,
-              feedback: item.feedback ? cleanMoodleString(item.feedback) : undefined,
+              feedback: item.feedback ? cleanMoodleString(item.feedback, syncLang) : undefined,
             });
           }
 
@@ -602,6 +642,22 @@ export async function runSync(
       }
     }
   }
+  const resolveCourseBaseUrl = (targetCourseId: number): string => {
+    const root = normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il');
+    const info = courseMap.get(targetCourseId);
+    if (info?.instanceUrl) {
+      return normalizeBaseUrl(info.instanceUrl);
+    }
+    if (info?.year && info.year !== String(new Date().getFullYear())) {
+      try {
+        return normalizeBaseUrl(`${new URL(root).origin}/${info.year}`);
+      } catch {
+        return root;
+      }
+    }
+    return root;
+  };
+
   if (runStage1Courses) {
     progress.setTotalCourses(trackedCourseIds.length);
   }
@@ -689,7 +745,7 @@ export async function runSync(
     if (gradeInfo && !gradeInfo.gradeishidden) {
       grade = gradeInfo.graderaw;
       gradeMax = gradeInfo.grademax;
-      if (gradeInfo.feedback) feedback = cleanMoodleString(gradeInfo.feedback);
+      if (gradeInfo.feedback) feedback = cleanMoodleString(gradeInfo.feedback, syncLang);
       if (/בונוס|bonus/i.test(gradeInfo.itemname || '')) {
         isBonus = true;
       }
@@ -753,20 +809,14 @@ export async function runSync(
       }
     }
 
-    const fallbackRootUrl = normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il');
-    const courseInfo = courseMap.get(assign.course);
-    const assignBaseUrl = courseInfo?.instanceUrl
-      ? courseInfo.instanceUrl
-      : courseInfo?.year && courseInfo.year !== String(new Date().getFullYear())
-        ? `${new URL(fallbackRootUrl).origin}/${courseInfo.year}`
-        : fallbackRootUrl;
+    const assignBaseUrl = resolveCourseBaseUrl(assign.course);
 
     const processedAssign: Assignment = {
       id: assign.id,
       cmid: assign.cmid,
       courseId: assign.course,
       courseName: getCourseDisplayName(assign.course),
-      name: cleanMoodleString(assign.name || ''),
+      name: cleanMoodleString(assign.name || '', syncLang),
       status,
       submittedFiles,
       deadline: deadlineIso,
@@ -845,7 +895,7 @@ export async function runSync(
     if (gradeInfo && !gradeInfo.gradeishidden) {
       grade = gradeInfo.graderaw;
       gradeMax = gradeInfo.grademax;
-      if (gradeInfo.feedback) feedback = cleanMoodleString(gradeInfo.feedback);
+      if (gradeInfo.feedback) feedback = cleanMoodleString(gradeInfo.feedback, syncLang);
       if (/בונוס|bonus/i.test(gradeInfo.itemname || '')) {
         isBonus = true;
       }
@@ -873,20 +923,14 @@ export async function runSync(
     const openTs = quiz.timeopen || 0;
     const openedIso = openTs > 0 ? new Date(openTs * 1000).toISOString() : null;
 
-    const fallbackQuizRootUrl = normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il');
-    const courseInfo = courseMap.get(quiz.course);
-    const quizBaseUrl = courseInfo?.instanceUrl
-      ? courseInfo.instanceUrl
-      : courseInfo?.year && courseInfo.year !== String(new Date().getFullYear())
-        ? `${new URL(fallbackQuizRootUrl).origin}/${courseInfo.year}`
-        : fallbackQuizRootUrl;
+    const quizBaseUrl = resolveCourseBaseUrl(quiz.course);
 
     const processedQuiz: Assignment = {
       id: quiz.id,
       cmid: quiz.coursemodule,
       courseId: quiz.course,
       courseName: getCourseDisplayName(quiz.course),
-      name: cleanMoodleString(quiz.name || ''),
+      name: cleanMoodleString(quiz.name || '', syncLang),
       status,
       deadline: deadlineIso,
       cutoffDate: null,
@@ -924,7 +968,6 @@ export async function runSync(
     discoveredPanoptoLtiInstances: number[];
   }>();
 
-  const normalizeBaseUrl = (url: string): string => url.replace(/\/+$/, '');
   const formatSesskeyCache = new Map<string, Promise<string | null>>();
   const allZoomScrapeTasks: Array<() => Promise<void>> = [];
 
@@ -934,11 +977,7 @@ export async function runSync(
     await batchPromises(trackedCourseIds, isBrowserEnv ? 20 : 12, async (courseId) => {
     const courseName = getCourseDisplayName(courseId);
     const courseInfo = courseMap.get(courseId);
-    const courseBaseUrl = courseInfo?.instanceUrl
-      ? courseInfo.instanceUrl
-      : courseInfo?.year && courseInfo.year !== String(new Date().getFullYear())
-        ? `https://moodle.tau.ac.il/${courseInfo.year}`
-        : (baseUrl || 'https://moodle.tau.ac.il');
+    const courseBaseUrl = resolveCourseBaseUrl(courseId);
 
     const seenMeetingKeys = new Set<string>();
     const courseSectionNames: string[] = [];
@@ -1048,32 +1087,50 @@ export async function runSync(
               }
             }
             if (mod.name) {
-              subsectionParentByTitle.set(cleanMoodleString(mod.name), sec.id);
+              const cleanedModName = cleanMoodleString(mod.name, syncLang);
+              if (cleanedModName) {
+                subsectionParentByTitle.set(cleanedModName, sec.id);
+              }
             }
           }
         }
       }
 
       for (const section of rawSections) {
-        const sectionName = cleanMoodleString(section.name || '');
+        const sectionName = cleanMoodleString(section.name || '', syncLang);
         if (sectionName && !courseSectionNames.includes(sectionName)) {
           courseSectionNames.push(sectionName);
         }
 
         const secState = formatState?.sections.get(section.id);
+        const secParentId =
+          secState?.parentSectionId !== undefined && secState.parentSectionId !== section.id
+            ? secState.parentSectionId
+            : undefined;
+        const candidateBySectionId = subsectionParentBySectionId.get(section.id);
+        const validSectionIdParent =
+          candidateBySectionId !== undefined && candidateBySectionId !== section.id
+            ? candidateBySectionId
+            : undefined;
+        const candidateByTitle = sectionName ? subsectionParentByTitle.get(sectionName) : undefined;
+        const validTitleParent =
+          candidateByTitle !== undefined && candidateByTitle !== section.id
+            ? candidateByTitle
+            : undefined;
+
         const isSubMod = (section as any).component === 'mod_subsection' ||
-          subsectionParentBySectionId.has(section.id) ||
-          subsectionParentByTitle.has(sectionName);
-        const inferredParentId = secState?.parentSectionId ??
-          subsectionParentBySectionId.get(section.id) ??
-          subsectionParentByTitle.get(sectionName) ??
+          validSectionIdParent !== undefined ||
+          validTitleParent !== undefined;
+        const inferredParentId = secParentId ??
+          validSectionIdParent ??
+          validTitleParent ??
           null;
         sections.push({
           id: section.id,
           courseId,
           sectionNumber: section.section ?? 0,
           name: sectionName || (section.section === 0 ? 'כללי' : `נושא ${section.section}`),
-          summaryHtml: section.summary ? cleanMoodleString(section.summary) : undefined,
+          summaryHtml: section.summary ? cleanMoodleString(section.summary, syncLang) : undefined,
           parentSectionId: inferredParentId,
           level: (secState?.level === 1 || inferredParentId !== null || isSubMod) ? 1 : 0,
           isSubsectionModule: isSubMod || undefined,
@@ -1142,7 +1199,7 @@ export async function runSync(
               announcements.push({
                 id: module.id,
                 courseId,
-                name: cleanMoodleString(name),
+                name: cleanMoodleString(name, syncLang),
                 moodleUrl: `${courseBaseUrl}/mod/forum/view.php?id=${module.id}`,
               });
             }
@@ -1351,8 +1408,8 @@ export async function runSync(
               courseName,
               sectionId: section.id,
               sectionName,
-              name: cleanMoodleString(name),
-              descriptionHtml: module.description ? cleanMoodleString(module.description) : undefined,
+              name: cleanMoodleString(name, syncLang),
+              descriptionHtml: module.description ? cleanMoodleString(module.description, syncLang) : undefined,
               moodleUrl: `${courseBaseUrl}/mod/folder/view.php?id=${module.id}`,
               files: folderFiles,
               totalSize: totalFolderSize,
@@ -1376,7 +1433,7 @@ export async function runSync(
                 courseName,
                 sectionId: section.id,
                 sectionName,
-                name: cleanMoodleString(name),
+                name: cleanMoodleString(name, syncLang),
                 targetUrl,
                 moodleUrl: `${courseBaseUrl}/mod/url/view.php?id=${module.id}`,
                 linkKind,
@@ -1396,7 +1453,7 @@ export async function runSync(
               courseName,
               sectionId: section.id,
               sectionName,
-              name: cleanMoodleString(name),
+              name: cleanMoodleString(name, syncLang),
               targetUrl,
               moodleUrl: `${courseBaseUrl}/mod/${modname}/view.php?id=${module.id}`,
               linkKind: 'zoom',
@@ -1705,19 +1762,29 @@ export async function runSync(
       return orderA - orderB;
     });
 
-    const stage2HadFetchError = errors.some((e) =>
+    const hadAssignOrQuizError = errors.some((e) =>
       e.context === 'Processing assignments' ||
-      e.context === 'Processing quizzes' ||
+      e.context === 'Processing quizzes'
+    );
+    const hadGradeError = errors.some((e) =>
       e.context.startsWith('Fetching grades for course')
     );
 
     // Level 2 Complete: Emit all assignments, quizzes, grade summaries, and any LTI-scraped Zoom meetings atomically
-    if (onPartialSync && (assignments.length > 0 || Object.keys(gradeSummaries).length > 0 || !stage2HadFetchError)) {
-      onPartialSync({
-        assignments: [...assignments],
-        gradeSummaries: { ...gradeSummaries },
-        ...(allZoomScrapeTasks.length > 0 ? { meetings: [...meetings] } : {}),
-      });
+    if (onPartialSync) {
+      const partial: Partial<SyncResult> = {};
+      if (assignments.length > 0 || !hadAssignOrQuizError) {
+        partial.assignments = [...assignments];
+      }
+      if (Object.keys(gradeSummaries).length > 0 || !hadGradeError) {
+        partial.gradeSummaries = { ...gradeSummaries };
+      }
+      if (allZoomScrapeTasks.length > 0) {
+        partial.meetings = [...meetings];
+      }
+      if (Object.keys(partial).length > 0) {
+        onPartialSync(partial);
+      }
     }
   }
 
@@ -1747,7 +1814,9 @@ export async function runSync(
     // can share staff mappings even when Stage 3 processes courses concurrently.
     await batchPromises(trackedCourseIds, 8, async (courseId) => {
       const panoptoMeta = coursePanoptoMetadataMap.get(courseId);
-      const courseBaseUrl = panoptoMeta?.courseBaseUrl || (baseUrl || 'https://moodle.tau.ac.il');
+      const courseBaseUrl = normalizeBaseUrl(
+        panoptoMeta?.courseBaseUrl || resolveCourseBaseUrl(courseId)
+      );
       try {
         const cachedForCourse =
           options?.cachedCourseStaff?.[courseId] ??
@@ -1759,14 +1828,16 @@ export async function runSync(
           moodleStaff = await client.getCourseStaff(courseId);
           if (moodleStaff.length === 0) {
             const jar = await getScrapeJar();
-            moodleStaff = await fetchCourseStaffFromParticipantsPage(
-              courseId,
-              courseBaseUrl,
-              sesskey,
-              jar,
-              creds,
-              requestOpts
-            );
+            if (!credentialsInvalidated || hasNonCredentialAuth(jar)) {
+              moodleStaff = await fetchCourseStaffFromParticipantsPage(
+                courseId,
+                courseBaseUrl,
+                activeBlockSesskey,
+                jar,
+                credentialsInvalidated ? undefined : creds,
+                requestOpts
+              );
+            }
           }
         }
         // Cache both positive and negative (empty) checked results so restricted courses
@@ -1781,7 +1852,9 @@ export async function runSync(
       const panoptoMeta = coursePanoptoMetadataMap.get(courseId);
       const courseName = panoptoMeta?.courseName || getCourseDisplayName(courseId);
       const courseInfo = panoptoMeta?.courseInfo || courseMap.get(courseId);
-      const courseBaseUrl = panoptoMeta?.courseBaseUrl || (baseUrl || 'https://moodle.tau.ac.il');
+      const courseBaseUrl = normalizeBaseUrl(
+        panoptoMeta?.courseBaseUrl || resolveCourseBaseUrl(courseId)
+      );
       const discoveredPanoptoFolderIds = panoptoMeta?.discoveredPanoptoFolderIds || [];
       const discoveredPanoptoDeliveries = panoptoMeta?.discoveredPanoptoDeliveries || [];
       const discoveredPanoptoLtiInstances = panoptoMeta?.discoveredPanoptoLtiInstances || [];
@@ -1979,8 +2052,8 @@ export async function runSync(
         // Tier 3: Panopto Data.svc/GetSessions search (un-gated when Panopto is enabled)
         if (!resolvedFolderId) {
           let hasPanoptoSession: boolean;
-          if (didForcePanoptoReauth && panoptoAuthPromise) {
-            const reauthed = await panoptoAuthPromise;
+          if (didForcePanoptoReauth && (panoptoForcedAuthPromise ?? panoptoAuthPromise)) {
+            const reauthed = await (panoptoForcedAuthPromise ?? panoptoAuthPromise)!;
             initialPanoptoAuthed = reauthed;
             hasPanoptoSession = reauthed;
           } else {
@@ -2016,8 +2089,16 @@ export async function runSync(
             panoptoSessionVerified = true;
           }
 
-          if (!resolvedFolderId && options?.onEnsurePanoptoAuth && !panoptoSessionVerified && !didSearchWithForceReauth) {
-            const reauthed = await ensurePanoptoSession(panoptoJar, true);
+          if (
+            !resolvedFolderId &&
+            !didSearchWithForceReauth &&
+            options?.onEnsurePanoptoAuth &&
+            (!panoptoSessionVerified || (didForcePanoptoReauth && panoptoForcedAuthPromise))
+          ) {
+            const reauthed =
+              didForcePanoptoReauth && panoptoForcedAuthPromise
+                ? await panoptoForcedAuthPromise
+                : await ensurePanoptoSession(panoptoJar, true);
             if (reauthed) {
               initialPanoptoAuthed = true;
               hasPanoptoSession = true;

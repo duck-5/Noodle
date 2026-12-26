@@ -137,6 +137,7 @@ describe('noodle feedback-server', () => {
     const strictTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-strict-'));
     const strictServer = createFeedbackServer({
       dataDir: strictTmp,
+      trustProxy: 'cloudflare',
       ipCooldownMs: 5000,
       globalCooldownMs: 1000,
       duplicateWindowMs: 60_000,
@@ -210,6 +211,223 @@ describe('noodle feedback-server', () => {
     } finally {
       await new Promise((resolve) => strictServer.close(resolve));
       await fs.rm(strictTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores spoofed proxy headers by default and honors TRUST_PROXY when configured', async () => {
+    // Default server (trustProxy unset/false): rotating proxy headers must NOT bypass per-IP rate limit
+    for (let i = 0; i < 3; i++) {
+      const okRes = await fetch(`${baseUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': `203.0.113.${10 + i}`,
+          'X-Forwarded-For': `198.51.100.${10 + i}`,
+          'X-Real-IP': `192.0.2.${10 + i}`,
+        },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(okRes.status, 201);
+    }
+
+    const spoofBlocked = await fetch(`${baseUrl}/api/feedback`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '203.0.113.99',
+        'X-Forwarded-For': '198.51.100.99',
+        'X-Real-IP': '192.0.2.99',
+      },
+      body: JSON.stringify({ rating: 5 }),
+    });
+    assert.equal(spoofBlocked.status, 429);
+
+    // TRUST_PROXY='nginx': reads X-Real-IP if non-empty, else rightmost hop of X-Forwarded-For
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = 'nginx';
+    const nginxTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-nginx-'));
+    const nginxServer = createFeedbackServer({
+      dataDir: nginxTmp,
+      rateLimitMax: 1,
+      rateLimitWindowMs: 60_000,
+      ipCooldownMs: 0,
+      globalCooldownMs: 0,
+      duplicateWindowMs: 0,
+    });
+    await new Promise((resolve) => nginxServer.listen(0, '127.0.0.1', resolve));
+    const nginxUrl = `http://127.0.0.1:${nginxServer.address().port}`;
+
+    try {
+      const firstXff = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '1.1.1.1, 198.51.100.50',
+        },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(firstXff.status, 201);
+
+      // Spoofing a new leftmost hop while rightmost hop stays 198.51.100.50 must still hit 429
+      const spoofedLeftHop = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '8.8.8.8, 198.51.100.50',
+        },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(spoofedLeftHop.status, 429);
+
+      // Different rightmost hop succeeds
+      const newRightHop = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '8.8.8.8, 198.51.100.51',
+        },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(newRightHop.status, 201);
+
+      // Non-empty X-Real-IP takes precedence over X-Forwarded-For
+      const realIpRes = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Real-IP': '192.0.2.77',
+          'X-Forwarded-For': '8.8.8.8, 198.51.100.50',
+        },
+        body: JSON.stringify({ rating: 4 }),
+      });
+      assert.equal(realIpRes.status, 201);
+    } finally {
+      if (prevTrustProxy === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = prevTrustProxy;
+      }
+      await new Promise((resolve) => nginxServer.close(resolve));
+      await fs.rm(nginxTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('caps tracked IP maps with oldest-entry eviction, rate-limits /api/feedback/list, and skips malformed JSONL lines', async () => {
+    const capTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-cap-'));
+    const capServer = createFeedbackServer({
+      dataDir: capTmp,
+      adminToken: 'cap-token',
+      trustProxy: 'cloudflare',
+      maxTrackedIps: 2,
+      rateLimitMax: 1,
+      rateLimitWindowMs: 60_000,
+      ipCooldownMs: 0,
+      globalCooldownMs: 0,
+      duplicateWindowMs: 0,
+      listRateLimitMax: 3,
+      listRateLimitWindowMs: 60_000,
+    });
+    await new Promise((resolve) => capServer.listen(0, '127.0.0.1', resolve));
+    const capUrl = `http://127.0.0.1:${capServer.address().port}`;
+
+    try {
+      // Populate ipTimestamps beyond maxTrackedIps=2: A -> B -> C evicts A
+      for (const ip of ['203.0.113.1', '203.0.113.2', '203.0.113.3']) {
+        const res = await fetch(`${capUrl}/api/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+          body: JSON.stringify({ rating: 5 }),
+        });
+        assert.equal(res.status, 201);
+      }
+
+      // IP C is still tracked -> 429; IP A was evicted -> 201
+      const cBlocked = await fetch(`${capUrl}/api/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.3' },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(cBlocked.status, 429);
+
+      const aEvicted = await fetch(`${capUrl}/api/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.1' },
+        body: JSON.stringify({ rating: 5 }),
+      });
+      assert.equal(aEvicted.status, 201);
+
+      // Malformed line in feedback.jsonl is skipped without 500
+      await fs.writeFile(
+        path.join(capTmp, 'feedback.jsonl'),
+        `${JSON.stringify({ id: '1', rating: 5 })}\n{not valid json\n\n${JSON.stringify({ id: '2', rating: 4 })}\n`,
+        'utf8'
+      );
+
+      // /api/feedback/list allows up to listRateLimitMax=3 requests, then returns 429
+      for (let i = 0; i < 3; i++) {
+        const listRes = await fetch(`${capUrl}/api/feedback/list`, {
+          headers: { Authorization: 'Bearer cap-token' },
+        });
+        assert.equal(listRes.status, 200);
+        const data = await listRes.json();
+        assert.equal(data.count, 2);
+        assert.deepEqual(
+          data.entries.map((e) => e.id),
+          ['1', '2']
+        );
+      }
+
+      const listLimited = await fetch(`${capUrl}/api/feedback/list`, {
+        headers: { Authorization: 'Bearer cap-token' },
+      });
+      assert.equal(listLimited.status, 429);
+      assert.ok(listLimited.headers.get('retry-after'));
+    } finally {
+      await new Promise((resolve) => capServer.close(resolve));
+      await fs.rm(capTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts oldest authFailureTimestamps entries when maxTrackedIps cap is reached', async () => {
+    const authTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-authcap-'));
+    const authServer = createFeedbackServer({
+      dataDir: authTmp,
+      adminToken: 'secret-token',
+      trustProxy: 'cloudflare',
+      maxTrackedIps: 2,
+      listRateLimitMax: 50,
+    });
+    await new Promise((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+    const authUrl = `http://127.0.0.1:${authServer.address().port}`;
+
+    try {
+      // Lock out IP 1 with 10 failed auth attempts
+      for (let i = 0; i < 10; i++) {
+        const res = await fetch(`${authUrl}/api/feedback/list`, {
+          headers: { Authorization: 'Bearer wrong', 'CF-Connecting-IP': '198.51.100.1' },
+        });
+        assert.equal(res.status, 401);
+      }
+      const lockedOut = await fetch(`${authUrl}/api/feedback/list`, {
+        headers: { Authorization: 'Bearer wrong', 'CF-Connecting-IP': '198.51.100.1' },
+      });
+      assert.equal(lockedOut.status, 429);
+
+      // Fail auth from two newer IPs -> evicts IP 1 because maxTrackedIps=2
+      for (const ip of ['198.51.100.2', '198.51.100.3']) {
+        const res = await fetch(`${authUrl}/api/feedback/list`, {
+          headers: { Authorization: 'Bearer wrong', 'CF-Connecting-IP': ip },
+        });
+        assert.equal(res.status, 401);
+      }
+
+      const evictedIpRes = await fetch(`${authUrl}/api/feedback/list`, {
+        headers: { Authorization: 'Bearer wrong', 'CF-Connecting-IP': '198.51.100.1' },
+      });
+      assert.equal(evictedIpRes.status, 401);
+    } finally {
+      await new Promise((resolve) => authServer.close(resolve));
+      await fs.rm(authTmp, { recursive: true, force: true });
     }
   });
 });

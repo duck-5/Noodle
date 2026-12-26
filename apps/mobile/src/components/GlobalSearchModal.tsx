@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -64,17 +64,52 @@ export function GlobalSearchModal({
   } = useAppState();
 
   const [query, setQuery] = useState(initialQuery);
+  const [prevVisible, setPrevVisible] = useState(false);
   const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null);
   const inputRef = useRef<TextInput | null>(null);
+  const pendingAssignmentRef = useRef<Assignment | null>(null);
+  const openSheetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
+    if (visible) {
+      setQuery(initialQuery);
+    }
+  }
+
+  const flushPendingAssignment = useCallback(() => {
+    if (openSheetTimerRef.current !== null) {
+      clearTimeout(openSheetTimerRef.current);
+      openSheetTimerRef.current = null;
+    }
+    const next = pendingAssignmentRef.current;
+    if (next) {
+      pendingAssignmentRef.current = null;
+      setSelectedAssignment(next);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (openSheetTimerRef.current !== null) {
+        clearTimeout(openSheetTimerRef.current);
+        openSheetTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible) return;
-    setQuery(initialQuery);
+    pendingAssignmentRef.current = null;
+    if (openSheetTimerRef.current !== null) {
+      clearTimeout(openSheetTimerRef.current);
+      openSheetTimerRef.current = null;
+    }
     const focusTimer = setTimeout(() => {
       inputRef.current?.focus();
     }, 60);
     return () => clearTimeout(focusTimer);
-  }, [visible, initialQuery]);
+  }, [visible]);
 
   const rowDir = isRtl ? 'row-reverse' : 'row';
   const textAlign = isRtl ? 'right' : 'left';
@@ -166,7 +201,15 @@ export function GlobalSearchModal({
       if (assign) {
         // Close search modal first so AssignmentDetailSheet opens cleanly as a single top-level Modal
         handleClose();
-        setSelectedAssignment(assign);
+        if (Platform.OS === 'ios') {
+          pendingAssignmentRef.current = assign;
+          if (openSheetTimerRef.current !== null) {
+            clearTimeout(openSheetTimerRef.current);
+          }
+          openSheetTimerRef.current = setTimeout(flushPendingAssignment, 250);
+        } else {
+          setSelectedAssignment(assign);
+        }
         return;
       }
       handleClose();
@@ -210,6 +253,23 @@ export function GlobalSearchModal({
     router.push(`/course/${item.courseId}` as Href);
   };
 
+  const liveSelectedAssignment = useMemo(() => {
+    if (!selectedAssignment) return null;
+    const list = syncResult?.assignments || [];
+    return (
+      list.find((a) => {
+        if (selectedAssignment.uid && a.uid) {
+          return a.uid === selectedAssignment.uid;
+        }
+        return (
+          a.id === selectedAssignment.id &&
+          a.courseId === selectedAssignment.courseId &&
+          (a.activityType || 'assign') === (selectedAssignment.activityType || 'assign')
+        );
+      }) ?? selectedAssignment
+    );
+  }, [selectedAssignment, syncResult?.assignments]);
+
   return (
     <>
     <Modal
@@ -217,6 +277,7 @@ export function GlobalSearchModal({
       transparent
       animationType="fade"
       onRequestClose={handleClose}
+      onDismiss={flushPendingAssignment}
     >
       <KeyboardAvoidingView
         style={styles.backdrop}
@@ -380,16 +441,16 @@ export function GlobalSearchModal({
     </Modal>
 
       <AssignmentDetailSheet
-        visible={selectedAssignment !== null}
-        assignment={selectedAssignment}
+        visible={liveSelectedAssignment !== null}
+        assignment={liveSelectedAssignment}
         courseColor={
-          selectedAssignment ? getCourseColor(selectedAssignment.courseId) : undefined
+          liveSelectedAssignment ? getCourseColor(liveSelectedAssignment.courseId) : undefined
         }
         courseDisplayName={
-          selectedAssignment
+          liveSelectedAssignment
             ? getCourseDisplayName(
-                selectedAssignment.courseId,
-                selectedAssignment.courseName
+                liveSelectedAssignment.courseId,
+                liveSelectedAssignment.courseName
               )
             : undefined
         }

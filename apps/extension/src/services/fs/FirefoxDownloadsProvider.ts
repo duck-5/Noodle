@@ -46,36 +46,44 @@ export function normalizeFsPath(p: string): string {
   return (p || '').replace(/\\/g, '/').replace(/\/+/g, '/');
 }
 
-export function findBestMatchingDownload(
-  completedItems: browser.Downloads.DownloadItem[],
+export function doesDownloadMatchPath(
+  item: browser.Downloads.DownloadItem,
   rootSubfolder: string,
   relativePath: string
-): browser.Downloads.DownloadItem | null {
+): boolean {
   const cleanRel = normalizeFsPath(sanitizeRelativePath(relativePath)).replace(/^\/+|\/+$/g, '');
-  if (!cleanRel) return null;
+  if (!cleanRel) return false;
+
+  const itemPath = normalizeFsPath(item.filename || '');
+  if (!itemPath) return false;
 
   const cleanRoot = normalizeFsPath(rootSubfolder).replace(/^\/+|\/+$/g, '');
   const fullExact = cleanRoot ? `${cleanRoot}/${cleanRel}` : cleanRel;
   const fullExactLower = fullExact.toLowerCase();
   const fullSuffix = `/${fullExact}`;
   const fullSuffixLower = fullSuffix.toLowerCase();
+  const itemPathLower = itemPath.toLowerCase();
 
+  return (
+    itemPath === fullExact ||
+    itemPath.endsWith(fullSuffix) ||
+    itemPathLower === fullExactLower ||
+    itemPathLower.endsWith(fullSuffixLower)
+  );
+}
+
+export function findBestMatchingDownload(
+  completedItems: browser.Downloads.DownloadItem[],
+  rootSubfolder: string,
+  relativePath: string
+): browser.Downloads.DownloadItem | null {
   let exactMatch: browser.Downloads.DownloadItem | null = null;
 
   for (const item of completedItems) {
     if (item.state !== 'complete' || item.exists !== true || typeof item.id !== 'number') {
       continue;
     }
-    const itemPath = normalizeFsPath(item.filename || '');
-    if (!itemPath) continue;
-    const itemPathLower = itemPath.toLowerCase();
-
-    if (
-      itemPath === fullExact ||
-      itemPath.endsWith(fullSuffix) ||
-      itemPathLower === fullExactLower ||
-      itemPathLower.endsWith(fullSuffixLower)
-    ) {
+    if (doesDownloadMatchPath(item, rootSubfolder, relativePath)) {
       if (!exactMatch || item.id > exactMatch.id) {
         exactMatch = item;
       }
@@ -145,7 +153,12 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
 
       for (const [moodleFileId, rec] of Object.entries(manifest.files || {})) {
         const currentItem = typeof rec.downloadId === 'number' ? byId.get(rec.downloadId) : undefined;
-        if (currentItem && currentItem.state === 'complete' && currentItem.exists === true) {
+        if (
+          currentItem &&
+          currentItem.state === 'complete' &&
+          currentItem.exists === true &&
+          doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
+        ) {
           continue;
         }
 
@@ -160,7 +173,12 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           continue;
         }
 
-        if (currentItem && currentItem.state === 'complete' && currentItem.exists === false) {
+        if (
+          currentItem &&
+          currentItem.state === 'complete' &&
+          currentItem.exists === false &&
+          doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
+        ) {
           confirmedMissingIds.push(moodleFileId);
           continue;
         }
@@ -227,14 +245,24 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
   ): FilePresenceState {
     if (typeof record.downloadId === 'number') {
       const item = byId.get(record.downloadId);
-      if (item && item.state === 'complete' && item.exists === true) {
+      if (
+        item &&
+        item.state === 'complete' &&
+        item.exists === true &&
+        doesDownloadMatchPath(item, rootSubfolder, record.relativePath)
+      ) {
         return 'present';
       }
       const match = findBestMatchingDownload(completedLive, rootSubfolder, record.relativePath);
       if (match && typeof match.id === 'number') {
         return 'present';
       }
-      if (item && item.state === 'complete' && item.exists === false) {
+      if (
+        item &&
+        item.state === 'complete' &&
+        item.exists === false &&
+        doesDownloadMatchPath(item, rootSubfolder, record.relativePath)
+      ) {
         return 'missing';
       }
       // Download history cleared/purged -> cannot verify disk deletion without false positives
@@ -331,7 +359,10 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
     }
 
     const rootSubfolder = await this.getRootSubfolder();
-    const cleanRel = sanitizeRelativePath(record.relativePath);
+    const cleanRel = sanitizeRelativePath(
+      record.relativePath,
+      Math.max(80, 190 - rootSubfolder.length)
+    );
     const filename = `${rootSubfolder}/${cleanRel}`;
     const maxBytes = typeof source.maxBytes === 'number' && Number.isFinite(source.maxBytes) && source.maxBytes > 0
       ? source.maxBytes
@@ -529,14 +560,29 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         finalUrl.includes('nidp.tau.ac.il') ||
         finalUrl.includes('/login/index.php') ||
         finalUrl.includes('/auth/saml2/') ||
-        (!isHtmlTarget && actualMime.includes('text/html')) ||
-        (!isJsonTarget && actualMime.includes('application/json') && (actualSize <= 0 || actualSize < 32768))
+        (!isHtmlTarget && actualMime.includes('text/html'))
       ) {
         await cleanupDownload(targetDownloadId, false);
         throw new LocalFsDownloadAuthError(
           `Session expired (${actualMime || finalUrl || 'auth redirect'} received instead of ${cleanRel})`,
           401
         );
+      }
+
+      if (
+        !isJsonTarget &&
+        actualMime.includes('application/json') &&
+        (actualSize <= 0 || actualSize < 32768)
+      ) {
+        await cleanupDownload(targetDownloadId, false);
+        const probeResult = await this.classifyUnexpectedJsonDownloadError(
+          completedExt?.finalUrl || completedItem?.url || source.url,
+          cleanRel
+        );
+        if (probeResult.isAuthError) {
+          throw new LocalFsDownloadAuthError(probeResult.message, probeResult.httpStatus);
+        }
+        throw new Error(probeResult.message);
       }
 
       const persistedSize =
@@ -563,20 +609,98 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
     }
   }
 
+  private async classifyUnexpectedJsonDownloadError(
+    probeUrl: string,
+    cleanRel: string
+  ): Promise<{ isAuthError: boolean; message: string; httpStatus?: number }> {
+    const fallbackMsg = `Session expired (application/json received instead of ${cleanRel})`;
+    if (!probeUrl || !/^https?:/i.test(probeUrl) || typeof fetch !== 'function') {
+      return { isAuthError: true, message: fallbackMsg, httpStatus: 401 };
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(probeUrl, {
+        credentials: 'include',
+        signal: ctrl.signal,
+      });
+      if (res.status === 401 || res.status === 403) {
+        return {
+          isAuthError: true,
+          message: `HTTP ${res.status} received instead of ${cleanRel}`,
+          httpStatus: res.status,
+        };
+      }
+      const text = await res.text();
+      const json = JSON.parse(text) as Record<string, unknown>;
+      if (json && (json.exception || json.errorcode || json.error)) {
+        const code = String(json.errorcode || json.error || '').toLowerCase();
+        const msg = String(json.message || code || 'Moodle JSON API error');
+        const msgLower = msg.toLowerCase();
+        const isAuthError =
+          code === 'invalidtoken' ||
+          code === 'accessexception' ||
+          code === 'requireloginerror' ||
+          msgLower.includes('invalid token') ||
+          msgLower.includes('invalidtoken') ||
+          msgLower.includes('not logged in');
+        return {
+          isAuthError,
+          message: msg,
+          ...(isAuthError ? { httpStatus: 401 } : {}),
+        };
+      }
+      return {
+        isAuthError: false,
+        message: `Unexpected JSON response received instead of ${cleanRel}`,
+      };
+    } catch {
+      return { isAuthError: true, message: fallbackMsg, httpStatus: 401 };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async getVerifiedDownloadId(record: SyncedFileRecord): Promise<number | null> {
+    if (
+      typeof record.downloadId !== 'number' ||
+      typeof browser.downloads?.search !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const [rootSubfolder, items] = await Promise.all([
+        this.getRootSubfolder(),
+        browser.downloads.search({ id: record.downloadId }),
+      ]);
+      const item = items[0];
+      if (
+        item &&
+        item.state === 'complete' &&
+        item.exists === true &&
+        doesDownloadMatchPath(item, rootSubfolder, record.relativePath)
+      ) {
+        return record.downloadId;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   public async openLocalFile(record: SyncedFileRecord): Promise<boolean> {
     const downloadsApi = browser.downloads as unknown as { open?: (id: number) => Promise<void> };
     if (typeof downloadsApi.open !== 'function') {
       return false;
     }
 
-    if (typeof record.downloadId === 'number') {
+    const verifiedId = await this.getVerifiedDownloadId(record);
+    if (verifiedId !== null) {
       try {
-        // Call browser.downloads.open() synchronously before any awaits so Firefox
-        // preserves user click activation on the happy path.
-        await downloadsApi.open(record.downloadId);
+        await downloadsApi.open(verifiedId);
         return true;
       } catch (err) {
-        console.warn('[LocalFS][Firefox] downloads.open failed for stored ID, searching by filename:', err);
+        console.warn('[LocalFS][Firefox] downloads.open failed for verified ID, searching by filename:', err);
       }
     }
 
@@ -595,8 +719,8 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
   }
 
   public async revealInFileManager(record: SyncedFileRecord): Promise<void> {
-    let targetId = typeof record.downloadId === 'number' ? record.downloadId : null;
-    if (targetId === null || !(await this.fileExists(record))) {
+    let targetId = await this.getVerifiedDownloadId(record);
+    if (targetId === null) {
       targetId = await this.healDownloadId(record);
     }
     if (targetId !== null) {

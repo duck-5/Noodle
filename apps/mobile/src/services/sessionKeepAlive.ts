@@ -7,9 +7,11 @@ import {
   recordAutoReauthFailure,
   recordAutoReauthSuccess,
   touchMoodleWebSession,
+  type SessionKeepAliveState,
 } from '@tautracker/moodle-client';
 import {
   clearCredentials,
+  getAuthSessionEpoch,
   getStoredCredentials,
   getStoredSesskey,
   savePrivateToken,
@@ -60,10 +62,18 @@ export interface KeepMobileSessionsAliveResult {
 
 let activeKeepAlivePromise: Promise<KeepMobileSessionsAliveResult> | null = null;
 let activeKeepAliveOptions: KeepMobileSessionsAliveOptions | null = null;
+let activeKeepAliveEpoch = 0;
+
+function readAuthSessionEpoch(): number {
+  return typeof getAuthSessionEpoch === 'function' ? getAuthSessionEpoch() : 0;
+}
 
 async function runKeepMobileSessionsAlive(
   options?: KeepMobileSessionsAliveOptions
 ): Promise<KeepMobileSessionsAliveResult> {
+  const epochAtStart = readAuthSessionEpoch();
+  const isStaleSession = () => readAuthSessionEpoch() !== epochAtStart;
+
   const settings = getLocalSettingsSnapshot();
   if (!settings.keepSessionsAlive && !options?.force) {
     return {
@@ -74,7 +84,7 @@ async function runKeepMobileSessionsAlive(
     };
   }
 
-  let state = getMobileSessionKeepAliveState();
+  const state = getMobileSessionKeepAliveState();
   const reauthCheck = canAttemptAutoReauth(state);
   const credsInvalidated = reauthCheck.reason === 'credentials_invalidated';
   const allowCredsReauth =
@@ -94,6 +104,16 @@ async function runKeepMobileSessionsAlive(
       ? reauthCheck.reason
       : undefined;
 
+  const stateMutations: ((s: SessionKeepAliveState) => SessionKeepAliveState)[] = [];
+  const recordSuccess = (which: 'moodle' | 'panopto') => {
+    const now = Date.now();
+    stateMutations.push((s) => recordAutoReauthSuccess(s, which, now));
+  };
+  const recordFailure = (category: ReturnType<typeof classifySsoLoginErrorCategory>) => {
+    const now = Date.now();
+    stateMutations.push((s) => recordAutoReauthFailure(s, category, now));
+  };
+
   if (runMoodle) {
     if (
       !options?.force &&
@@ -105,11 +125,18 @@ async function runKeepMobileSessionsAlive(
         typeof getStoredSesskey === 'function'
           ? await getStoredSesskey().catch(() => null)
           : null;
+      if (isStaleSession()) {
+        return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+      }
+
       const touchRes = await touchMoodleWebSession({ sesskey }).catch(() => ({
         alive: false,
         reason: 'network_error' as const,
         sesskey: null as string | null,
       }));
+      if (isStaleSession()) {
+        return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+      }
 
       if (touchRes.alive) {
         moodleAlive = true;
@@ -120,14 +147,17 @@ async function runKeepMobileSessionsAlive(
         ) {
           await saveSesskey(touchRes.sesskey).catch(() => {});
         }
-        state = recordAutoReauthSuccess(state, 'moodle');
+        recordSuccess('moodle');
       } else if (touchRes.reason === 'network_error') {
-        state = recordAutoReauthFailure(state, 'network_timeout');
+        recordFailure('network_timeout');
       } else {
         const creds =
           allowCredsReauth && typeof getStoredCredentials === 'function'
             ? await getStoredCredentials().catch(() => null)
             : null;
+        if (isStaleSession()) {
+          return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+        }
         const hasCreds = Boolean(
           creds && creds.username && creds.idNumber && creds.password
         );
@@ -135,6 +165,9 @@ async function runKeepMobileSessionsAlive(
         const nativeRes = await fetchMoodleMobileTokenViaLaunchNative(
           hasCreds ? creds! : undefined
         );
+        if (isStaleSession()) {
+          return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+        }
 
         if (nativeRes.errorCode === 'INVALID_CREDENTIALS') {
           tripMobileInvalidCredentialsBreaker();
@@ -164,7 +197,7 @@ async function runKeepMobileSessionsAlive(
           }
           await flushCookiesNative().catch(() => false);
           moodleAlive = true;
-          state = recordAutoReauthSuccess(state, 'moodle');
+          recordSuccess('moodle');
         } else if (nativeRes.unsupported) {
           if (hasCreds && creds) {
             let jsInvalidCreds = false;
@@ -183,6 +216,9 @@ async function runKeepMobileSessionsAlive(
                 },
               }
             ).catch(() => false);
+            if (isStaleSession()) {
+              return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+            }
 
             if (jsInvalidCreds) {
               tripMobileInvalidCredentialsBreaker();
@@ -202,18 +238,15 @@ async function runKeepMobileSessionsAlive(
               }
               await flushCookiesNative().catch(() => false);
               moodleAlive = true;
-              state = recordAutoReauthSuccess(state, 'moodle');
+              recordSuccess('moodle');
             } else {
-              state = recordAutoReauthFailure(state, 'generic');
+              recordFailure('generic');
             }
           } else if (!allowCredsReauth) {
             skippedReason = skippedReason || reauthCheck.reason;
           }
         } else if (hasCreds) {
-          state = recordAutoReauthFailure(
-            state,
-            classifySsoLoginErrorCategory(nativeRes.errorCode)
-          );
+          recordFailure(classifySsoLoginErrorCategory(nativeRes.errorCode));
         } else if (!allowCredsReauth) {
           skippedReason = skippedReason || reauthCheck.reason;
         }
@@ -228,10 +261,17 @@ async function runKeepMobileSessionsAlive(
     ) {
       panoptoAlive = true;
     } else {
+      const latestCheck = canAttemptAutoReauth(getMobileSessionKeepAliveState());
+      const panoptoCredsAllowed =
+        latestCheck.reason !== 'credentials_invalidated' &&
+        (latestCheck.allowed || Boolean(options?.force));
       const creds =
-        allowCredsReauth && typeof getStoredCredentials === 'function'
+        panoptoCredsAllowed && typeof getStoredCredentials === 'function'
           ? await getStoredCredentials().catch(() => null)
           : null;
+      if (isStaleSession()) {
+        return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+      }
       const hasCreds = Boolean(
         creds && creds.username && creds.idNumber && creds.password
       );
@@ -247,6 +287,9 @@ async function runKeepMobileSessionsAlive(
         forceRefresh: Boolean(options?.force),
         sampleCourseId: options?.sampleCourseId,
       });
+      if (isStaleSession()) {
+        return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+      }
 
       if (nativeRes.errorCode === 'INVALID_CREDENTIALS') {
         tripMobileInvalidCredentialsBreaker();
@@ -264,7 +307,7 @@ async function runKeepMobileSessionsAlive(
       if (nativeRes.authenticated) {
         await flushCookiesNative().catch(() => false);
         panoptoAlive = true;
-        state = recordAutoReauthSuccess(state, 'panopto');
+        recordSuccess('panopto');
       } else if (nativeRes.unsupported) {
         let jsInvalidCreds = false;
         let extractedSesskey: string | null = null;
@@ -284,6 +327,9 @@ async function runKeepMobileSessionsAlive(
             },
           }
         ).catch(() => false);
+        if (isStaleSession()) {
+          return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+        }
 
         if (jsInvalidCreds) {
           tripMobileInvalidCredentialsBreaker();
@@ -304,24 +350,43 @@ async function runKeepMobileSessionsAlive(
           }
           await flushCookiesNative().catch(() => false);
           panoptoAlive = true;
-          state = recordAutoReauthSuccess(state, 'panopto');
+          recordSuccess('panopto');
         } else if (hasCreds) {
-          state = recordAutoReauthFailure(state, 'generic');
-        } else if (!allowCredsReauth) {
-          skippedReason = skippedReason || reauthCheck.reason;
+          recordFailure('generic');
+        } else if (!panoptoCredsAllowed) {
+          skippedReason = skippedReason || latestCheck.reason;
         }
       } else if (hasCreds) {
-        state = recordAutoReauthFailure(
-          state,
-          classifySsoLoginErrorCategory(nativeRes.errorCode)
-        );
-      } else if (!allowCredsReauth) {
-        skippedReason = skippedReason || reauthCheck.reason;
+        recordFailure(classifySsoLoginErrorCategory(nativeRes.errorCode));
+      } else if (!panoptoCredsAllowed) {
+        skippedReason = skippedReason || latestCheck.reason;
       }
     }
   }
 
-  saveMobileSessionKeepAliveState(state);
+  if (isStaleSession()) {
+    return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+  }
+
+  // Merge updates onto a fresh store read so concurrent breaker trips are never clobbered
+  let mergedState = getMobileSessionKeepAliveState();
+  const concurrentBreakerTripped = Boolean(
+    mergedState.credentialsInvalidatedAt !== null && mergedState.credentialsInvalidatedAt > 0
+  );
+  for (const mutate of stateMutations) {
+    mergedState = mutate(mergedState);
+  }
+  if (concurrentBreakerTripped) {
+    mergedState = {
+      ...mergedState,
+      lastErrorCategory: 'invalid_credentials',
+    };
+    credentialsInvalidated = true;
+    skippedReason = 'credentials_invalidated';
+  }
+  if (stateMutations.length > 0) {
+    saveMobileSessionKeepAliveState(mergedState);
+  }
   await flushCookiesNative().catch(() => false);
 
   return {
@@ -339,7 +404,8 @@ async function runKeepMobileSessionsAlive(
 export function keepMobileSessionsAlive(
   options?: KeepMobileSessionsAliveOptions
 ): Promise<KeepMobileSessionsAliveResult> {
-  if (activeKeepAlivePromise) {
+  const currentEpoch = readAuthSessionEpoch();
+  if (activeKeepAlivePromise && activeKeepAliveEpoch === currentEpoch) {
     const reqTarget = options?.target ?? 'all';
     const actTarget = activeKeepAliveOptions?.target ?? 'all';
     const targetCovered = actTarget === 'all' || actTarget === reqTarget;
@@ -359,5 +425,6 @@ export function keepMobileSessionsAlive(
   });
   activeKeepAlivePromise = promise;
   activeKeepAliveOptions = options ?? {};
+  activeKeepAliveEpoch = currentEpoch;
   return promise;
 }

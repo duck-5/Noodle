@@ -167,7 +167,7 @@ jobs:
             PRERELEASE="true"
           fi
 
-          VERSION_CODE="$(node -p "require('./apps/mobile/plugins/withNoodleNative').computeAndroidVersionCode('${BASE_VERSION}')")"
+          VERSION_CODE="$(node -p "require('./apps/mobile/plugins/withNoodleNative').computeAndroidVersionCode('${TAG_VERSION}')")"
           echo "version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"

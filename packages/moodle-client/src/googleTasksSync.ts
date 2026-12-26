@@ -195,6 +195,28 @@ export async function syncAssignmentsToGoogleTasks(
     }
   }
 
+  const deleteGoogleTask = async (task: GoogleTask, contextLabel: string): Promise<void> => {
+    if (deletedTaskIds.has(task.id)) return;
+    deletedTaskIds.add(task.id);
+    try {
+      const deleteResponse = await fetch(
+        `https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks/${task.id}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }
+      );
+      if (!deleteResponse.ok && deleteResponse.status !== 404) {
+        deletedTaskIds.delete(task.id);
+        throw new Error(`Failed to delete task: ${deleteResponse.statusText}`);
+      }
+    } catch (delErr: any) {
+      errors.push(`Failed to delete ${contextLabel} "${task.title}": ${delErr.message}`);
+    }
+  };
+
   // Deduplicate activities across different sub-courses/portals prioritizing completed/submitted/graded or visible versions.
   // Never drop two distinct activity UIDs belonging to the same courseId.
   const deduplicatedAssignments: Assignment[] = [];
@@ -255,25 +277,7 @@ export async function syncAssignmentsToGoogleTasks(
       // If such a task exists in Google Tasks, delete it!
       if (isHidden || isDone || isExcludedNoDeadline) {
         for (const task of matchedTasks) {
-          if (deletedTaskIds.has(task.id)) continue;
-          deletedTaskIds.add(task.id);
-          try {
-            const deleteResponse = await fetch(
-              `https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks/${task.id}`,
-              {
-                method: 'DELETE',
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                },
-              }
-            );
-            if (!deleteResponse.ok && deleteResponse.status !== 404) {
-              deletedTaskIds.delete(task.id);
-              throw new Error(`Failed to delete task: ${deleteResponse.statusText}`);
-            }
-          } catch (delErr: any) {
-            errors.push(`Failed to delete hidden/completed/no-deadline task "${task.title}": ${delErr.message}`);
-          }
+          await deleteGoogleTask(task, 'hidden/completed/no-deadline task');
         }
         // Do not create or update hidden, completed, or no-deadline tasks
         return;
@@ -288,29 +292,16 @@ export async function syncAssignmentsToGoogleTasks(
         dueIso = new Date(assign.deadline).toISOString();
       }
 
-      const matchedTask = matchedTasks[0];
+      const activeMatchedTasks = matchedTasks.filter((t) => t.hidden !== true);
+      const matchedTask = activeMatchedTasks[0];
+      for (const extraTask of activeMatchedTasks.slice(1)) {
+        await deleteGoogleTask(extraTask, 'duplicate task');
+      }
 
       if (matchedTask) {
         // If task was marked completed in Google Tasks, delete it as done!
         if (matchedTask.status === 'completed') {
-          deletedTaskIds.add(matchedTask.id);
-          try {
-            const deleteResponse = await fetch(
-              `https://tasks.googleapis.com/tasks/v1/lists/${taskListId}/tasks/${matchedTask.id}`,
-              {
-                method: 'DELETE',
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                },
-              }
-            );
-            if (!deleteResponse.ok && deleteResponse.status !== 404) {
-              deletedTaskIds.delete(matchedTask.id);
-              throw new Error(`Failed to delete task: ${deleteResponse.statusText}`);
-            }
-          } catch (delErr: any) {
-            errors.push(`Failed to delete completed task "${matchedTask.title}": ${delErr.message}`);
-          }
+          await deleteGoogleTask(matchedTask, 'completed task');
           return;
         }
 

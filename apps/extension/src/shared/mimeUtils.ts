@@ -1,5 +1,7 @@
 export function getInlineMimeType(fileName: string): string | null {
-  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const ext = fileName.slice(dotIdx + 1).toLowerCase();
   switch (ext) {
     case 'pdf':
       return 'application/pdf';
@@ -12,8 +14,6 @@ export function getInlineMimeType(fileName: string): string | null {
       return 'image/gif';
     case 'webp':
       return 'image/webp';
-    case 'svg':
-      return 'image/svg+xml';
     case 'txt':
     case 'log':
     case 'py':
@@ -45,11 +45,6 @@ export function getInlineMimeType(fileName: string): string | null {
       return 'text/plain;charset=utf-8';
     case 'json':
       return 'application/json;charset=utf-8';
-    case 'html':
-    case 'htm':
-      return 'text/html;charset=utf-8';
-    case 'xml':
-      return 'text/xml;charset=utf-8';
     default:
       return null;
   }

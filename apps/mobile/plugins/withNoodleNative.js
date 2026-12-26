@@ -2,23 +2,61 @@ const fs = require('fs');
 const path = require('path');
 
 /**
- * Computes a monotonically increasing Android integer versionCode from a dotted version string.
- * Formula: major * 10000 + minor * 100 + patch (e.g., "4.1.0" -> 40100, "4.1.1" -> 40101).
- * Clamps minor and patch segments to [0, 99] so major boundaries never collide.
+ * Computes a monotonically increasing Android integer versionCode from a semver / dotted version string,
+ * encoding prerelease channels (`alpha.N`, `beta.N`, `rc.N`) and an optional 4th numeric segment without collisions.
+ * Formula: base = (major * 10000 + minor * 100 + patch) * 100, plus channelOffset:
+ * - alpha.N -> clamp(N, 1, 29)
+ * - beta.N  -> 30 + clamp(N, 1, 40) - 1
+ * - rc.N    -> 70 + clamp(N, 1, 20) - 1
+ * - final / 4th segment W -> 90 + clamp(W, 0, 9) (e.g., "4.3.1" -> 4030190, "4.3.1.1" -> 4030191)
  */
 function computeAndroidVersionCode(rawVersion) {
-  const cleaned = String(rawVersion || '1.0.0')
-    .trim()
-    .replace(/^v/i, '');
-  const segments = cleaned.split('.').map((part) => {
+  const clamp = (val, min, max) => Math.min(max, Math.max(min, val));
+  const parsePart = (part) => {
     const parsed = parseInt(part, 10);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-  });
+  };
+
+  const cleaned = String(rawVersion || '1.0.0')
+    .trim()
+    .replace(/^v/i, '')
+    .split('+')[0];
+
+  const dashIdx = cleaned.indexOf('-');
+  const corePart = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const prePart = dashIdx >= 0 ? cleaned.slice(dashIdx + 1).trim().toLowerCase() : '';
+
+  const segments = corePart.split('.').map(parsePart);
   const major = segments[0] || 0;
-  const minor = Math.min(99, segments[1] || 0);
-  const patch = Math.min(99, segments[2] || 0);
-  const code = major * 10000 + minor * 100 + patch;
-  return Math.max(1, code);
+  const minor = clamp(segments[1] || 0, 0, 99);
+  const patch = clamp(segments[2] || 0, 0, 99);
+  const fourth = clamp(segments[3] || 0, 0, 9);
+
+  let channelOffset;
+  if (prePart) {
+    const alphaMatch = prePart.match(/^alpha(?:[.-]?(\d+))?/);
+    const betaMatch = prePart.match(/^beta(?:[.-]?(\d+))?/);
+    const rcMatch = prePart.match(/^rc(?:[.-]?(\d+))?/);
+    if (alphaMatch) {
+      const n = alphaMatch[1] ? parsePart(alphaMatch[1]) : 1;
+      channelOffset = clamp(n, 1, 29);
+    } else if (betaMatch) {
+      const n = betaMatch[1] ? parsePart(betaMatch[1]) : 1;
+      channelOffset = 30 + clamp(n, 1, 40) - 1;
+    } else if (rcMatch) {
+      const n = rcMatch[1] ? parsePart(rcMatch[1]) : 1;
+      channelOffset = 70 + clamp(n, 1, 20) - 1;
+    } else {
+      const numMatch = prePart.match(/(\d+)/);
+      const n = numMatch ? parsePart(numMatch[1]) : 1;
+      channelOffset = clamp(n, 1, 29);
+    }
+  } else {
+    channelOffset = 90 + fourth;
+  }
+
+  const base = (major * 10000 + minor * 100 + patch) * 100;
+  return Math.max(1, base + channelOffset);
 }
 
 function ensureUsesPermission(manifest, permissionName) {

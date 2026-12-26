@@ -194,6 +194,8 @@ Noodle synchronizes pending assignments to the user's Google Tasks account using
     *   **To Do Override:** If an assignment was submitted in Moodle but the student explicitly marked it as To Do (`uncompletedAssignmentIds`), it remains active with `status: 'needsAction'`.
     *   **Assignments Without Deadline Policy (`syncWithoutDeadline`):** If `syncWithoutDeadline` is falsy or `false` (default), assignments lacking explicit deadlines (`duedate === 0` or missing) are excluded from Google Tasks synchronization. Any pre-existing Google Task matching an undated assignment is pruned via `DELETE`. When `syncWithoutDeadline === true`, undated assignments are synchronized with the `due` field omitted.
     *   **Orphaned Cleanup:** Any task bearing a `Noodle:assignId` that is untracked or deleted is removed via `DELETE`. Personal non-Noodle tasks are strictly preserved.
+*   **Strict Strategy Contracts & Cloud Sync Safety:** `RestMoodleStrategy` keeps root-fetched `core_enrol_get_users_courses` items on the active `baseUrl` (preserving explicit `instanceUrl`), only activates REST cooldown gating when `enableScraping === true`, fetches `NOODLE_SYNC_DATA` with `moodlewssettingfilter: 'false'` (rethrowing JSON parse errors so `SettingsSyncManager.sync()` never overwrites malformed events with defaults), and throws `UnsupportedStrategyError` when optional strategy methods (`getQuizzes`, `getQuizAttempts`, `updateActivityCompletionManually`) are unavailable.
+*   **Local File Preview Filtering (`mimeUtils.ts`):** Extension `blob:` inline previews exclude active document types (`html`, `htm`, `svg`, `xml`) and extensionless filenames so untrusted course files never execute inside the extension origin.
 
 ---
 
@@ -233,6 +235,8 @@ The scraper supports two authentication schemes depending on the execution conte
    Performs a programmatic SAML SSO handshake with `nidp.tau.ac.il` using the student's stored credentials. It builds a `CookieJar` which retains the `MoodleSessionMoodle2025` session cookie.
 2. **Browser-Implicit Authentication (Chrome Extension)**:
    Leverages the browser's native cookie handling. By sending requests with `credentials: 'include'`, the browser automatically forwards the active `MoodleSession` session cookies and manages intermediate Zoom LTI cookies, bypassing any credential or custom cookie-injection requirements.
+
+*   **Per-Context Isolation & LTI Serialization:** `CookieJar` scopes cookies by `(domain, path, name)` and honours `Max-Age <= 0` / past `Expires` deletions so Moodle, NIDP, and Panopto session cookies never leak to `applications.zoom.us`. Concurrent shared-cookie Zoom LTI launches (`isBrowserEnvironment()`, `useNativeCookies`, or `cookieAdapter`) are serialized behind `withZoomLtiMutex`, and `fetchLtiApi` paginates boundedly across `page=1..5`.
 
 ### Scraping Pipeline
 For each tracked course:

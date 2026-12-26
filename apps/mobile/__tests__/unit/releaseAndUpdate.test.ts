@@ -32,17 +32,38 @@ describe('D6 (#62): Android Release Signing Plugin, Native Bridge Contract & APK
   });
 
   describe('withNoodleNative Expo config plugin helpers', () => {
-    it('computes strictly monotonic Android versionCode from semver tags', () => {
+    it('computes strictly monotonic Android versionCode from semver, prerelease, and 4-segment tags', () => {
       const { computeAndroidVersionCode } = withNoodleNative;
-      expect(computeAndroidVersionCode('1.0.0')).toBe(10000);
-      expect(computeAndroidVersionCode('4.1.0')).toBe(40100);
-      expect(computeAndroidVersionCode('v4.1.0')).toBe(40100);
-      expect(computeAndroidVersionCode('4.1.1')).toBe(40101);
-      expect(computeAndroidVersionCode('4.2.0')).toBe(40200);
-      expect(computeAndroidVersionCode('4.10.3')).toBe(41003);
-      expect(computeAndroidVersionCode('5.0.0')).toBe(50000);
+      expect(computeAndroidVersionCode('1.0.0')).toBe(1000090);
+      expect(computeAndroidVersionCode('4.1.0')).toBe(4010090);
+      expect(computeAndroidVersionCode('v4.1.0')).toBe(4010090);
+      expect(computeAndroidVersionCode('4.1.1')).toBe(4010190);
+      expect(computeAndroidVersionCode('4.2.0')).toBe(4020090);
+      expect(computeAndroidVersionCode('4.10.3')).toBe(4100390);
+      expect(computeAndroidVersionCode('5.0.0')).toBe(5000090);
+      expect(computeAndroidVersionCode('4.3.1')).toBe(4030190);
+      expect(computeAndroidVersionCode('4.3.1.1')).toBe(4030191);
+      expect(computeAndroidVersionCode('4.3.1-alpha.1')).toBe(4030101);
+      expect(computeAndroidVersionCode('4.3.1-beta.1')).toBe(4030130);
+      expect(computeAndroidVersionCode('4.3.1-rc.1')).toBe(4030170);
 
-      const sequence = ['1.0.0', '4.0.0', '4.0.2', '4.1.0', '4.1.1', '4.2.0', '5.0.0'];
+      const sequence = [
+        '1.0.0',
+        '4.0.0',
+        '4.0.2',
+        '4.1.0',
+        '4.1.1',
+        '4.2.0',
+        '4.3.1-alpha.1',
+        '4.3.1-alpha.2',
+        '4.3.1-beta.1',
+        '4.3.1-beta.2',
+        '4.3.1-rc.1',
+        '4.3.1',
+        '4.3.1.1',
+        '4.3.2-alpha.1',
+        '5.0.0',
+      ];
       for (let i = 1; i < sequence.length; i++) {
         expect(computeAndroidVersionCode(sequence[i])).toBeGreaterThan(
           computeAndroidVersionCode(sequence[i - 1])
@@ -167,6 +188,9 @@ dependencies {
       expect(moduleKt).toContain('nidp.tau.ac.il');
       expect(moduleKt).toContain('@TargetApi(Build.VERSION_CODES.Q)');
       expect(moduleKt).toContain('val nextReq: Request = client.newCall(currentReq).execute().use');
+      expect(moduleKt).toContain('synchronized(ssoAuthLock)');
+      expect(moduleKt).toContain('mergedByName.putIfAbsent(cName, built)');
+      expect(moduleKt).toContain('if (err.code == "INVALID_CREDENTIALS")');
       expect(packageKt).toContain('class NoodleNativePackage : BaseReactPackage()');
     });
 

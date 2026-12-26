@@ -93,7 +93,7 @@ class NoodleNativeModule(
 
   private val ioExecutor = Executors.newCachedThreadPool()
   private val saveLock = Any()
-  private val panoptoSsoLock = Any()
+  private val ssoAuthLock = Any()
   private var pendingSavePromise: Promise? = null
   private var pendingSaveSourcePath: String? = null
 
@@ -466,7 +466,8 @@ class NoodleNativeModule(
               existing.domain.equals(cookie.domain, ignoreCase = true) &&
               existing.path == cookie.path
           }
-          val key = "${cookie.domain.lowercase()}|${cookie.name}"
+          val normalizedDomain = cookie.domain.lowercase().trimStart('.')
+          val key = "$normalizedDomain|${cookie.name}"
           if (cookie.expiresAt >= now && cookie.value.isNotEmpty()) {
             deletedCookieNames.remove(key)
             sessionCookies.add(cookie)
@@ -476,11 +477,24 @@ class NoodleNativeModule(
         }
       }
 
+      private fun isCookieDeletedForHost(host: String, cookieName: String): Boolean {
+        val hostLower = host.lowercase()
+        return deletedCookieNames.any { delEntry ->
+          val sep = delEntry.indexOf('|')
+          if (sep <= 0) return@any false
+          val delDomain = delEntry.substring(0, sep).trimStart('.')
+          val delName = delEntry.substring(sep + 1)
+          delName == cookieName &&
+            (hostLower == delDomain || hostLower.endsWith(".$delDomain"))
+        }
+      }
+
       override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
         val mergedByName = LinkedHashMap<String, Cookie>()
 
-        // Seed from Android WebView CookieManager first so WebView SSO sessions work seamlessly
+        // Seed from Android WebView CookieManager first so WebView SSO sessions work seamlessly.
+        // CookieManager orders cookies from most-specific path to least-specific, so preserve first-seen.
         val webViewCookieHeader = try {
           cookieManager?.getCookie(url.toString())
         } catch (_: Throwable) {
@@ -493,8 +507,7 @@ class NoodleNativeModule(
             if (eqIdx > 0) {
               val cName = trimmed.substring(0, eqIdx).trim()
               val cVal = trimmed.substring(eqIdx + 1).trim()
-              val delKey = "${url.host.lowercase()}|$cName"
-              if (cName.isNotEmpty() && !deletedCookieNames.contains(delKey)) {
+              if (cName.isNotEmpty() && !isCookieDeletedForHost(url.host, cName)) {
                 try {
                   val built = Cookie.Builder()
                     .name(cName)
@@ -502,7 +515,7 @@ class NoodleNativeModule(
                     .domain(url.host)
                     .path("/")
                     .build()
-                  mergedByName[cName] = built
+                  mergedByName.putIfAbsent(cName, built)
                 } catch (_: Throwable) {
                 }
               }
@@ -766,7 +779,7 @@ class NoodleNativeModule(
     promise: Promise,
   ) {
     ioExecutor.execute {
-      synchronized(panoptoSsoLock) {
+      synchronized(ssoAuthLock) {
       try {
         val cookieManager = getSafeCookieManager()
         val client = buildHybridOkHttpClient(cookieManager)
@@ -854,8 +867,10 @@ class NoodleNativeModule(
             authed = runPanoptoBounceChain(bounceUrl)
           }
         } catch (err: NidpAuthError) {
-          promise.reject(err.code, err.message)
-          return@execute
+          if (err.code == "INVALID_CREDENTIALS") {
+            promise.reject(err.code, err.message)
+            return@execute
+          }
         } catch (_: Throwable) {
         }
 
@@ -905,6 +920,7 @@ class NoodleNativeModule(
     promise: Promise,
   ) {
     ioExecutor.execute {
+      synchronized(ssoAuthLock) {
       try {
         val cookieManager = getSafeCookieManager()
         val client = buildHybridOkHttpClient(cookieManager)
@@ -971,6 +987,7 @@ class NoodleNativeModule(
           err.message ?: "Native Moodle token launch flow failed.",
           err,
         )
+      }
       }
     }
   }

@@ -1,6 +1,7 @@
 import { runSync } from '../src/syncEngine.js';
 import type { SyncProgressState } from '../src/syncProgress.js';
-import type { Assignment } from '../src/types.js';
+import type { Assignment, SyncResult } from '../src/types.js';
+import { calculateGradesSummary } from '../src/gradesCalculation.js';
 
 describe('Scoped Partial Sync (C1)', () => {
   const originalFetch = global.fetch;
@@ -392,5 +393,521 @@ describe('Scoped Partial Sync (C1)', () => {
     expect(manual?.isManualCompletionDone).toBe(true);
     expect(manual?.status).toBe('Submitted');
     expect(res.gradeSummaries?.[101]?.items).toHaveLength(0);
+  });
+
+  it('prevents shortname mangling for numeric TAU catalog codes, preserves 5900-* GPA exclusion, normalizes links, avoids subsection self-parenting, and passes lang to cleanMoodleString', async () => {
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      const hasFn = (fn: string) => body.includes(`wsfunction=${fn}`) || urlStr.includes(`wsfunction=${fn}`);
+
+      if (hasFn('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (hasFn('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: 101,
+              shortname: '0368-1111-01-2026-1',
+              idnumber: '0368-1111-01-2026-1',
+              fullname: '03681111 - אלגוריתמים',
+            },
+            {
+              id: 901,
+              shortname: '59004350-01-2026-0',
+              idnumber: '59004350-01-2026-0',
+              fullname: '59004350 - Lab Safety Training',
+            },
+          ],
+        };
+      }
+      if (hasFn('mod_assign_get_assignments')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            courses: [
+              {
+                id: 101,
+                assignments: [
+                  {
+                    id: 501,
+                    cmid: 1501,
+                    course: 101,
+                    name: '<span class="multilang" lang="he">מטלה 1</span><span class="multilang" lang="en">HW 1</span>',
+                    duedate: 1790000000,
+                  },
+                ],
+              },
+              {
+                id: 901,
+                assignments: [
+                  {
+                    id: 502,
+                    cmid: 1502,
+                    course: 901,
+                    name: 'Safety Quiz',
+                    duedate: 1790000000,
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (hasFn('mod_quiz_get_quizzes_by_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            quizzes: [
+              {
+                id: 701,
+                course: 101,
+                coursemodule: 1701,
+                name: '<span class="multilang" lang="he">בוחן</span><span class="multilang" lang="en">Quiz 1</span>',
+                timeclose: 1790000000,
+                sumgrades: 100,
+              },
+            ],
+          }),
+        };
+      }
+      if (hasFn('mod_quiz_get_user_attempts')) {
+        return { ok: true, status: 200, json: async () => ({ attempts: [] }) };
+      }
+      if (hasFn('gradereport_user_get_grade_items')) {
+        const isSafety = body.includes('courseid=901');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            usergrades: [
+              {
+                courseid: isSafety ? 901 : 101,
+                gradeitems: isSafety
+                  ? [
+                      {
+                        itemtype: 'mod',
+                        itemmodule: 'assign',
+                        cmid: 1502,
+                        itemname: 'Safety Quiz',
+                        gradeformatted: '100',
+                        graderaw: 100,
+                        grademax: 100,
+                        gradeishidden: false,
+                      },
+                    ]
+                  : [
+                      {
+                        itemtype: 'mod',
+                        itemmodule: 'assign',
+                        cmid: 1501,
+                        itemname: '<span class="multilang" lang="he">מטלה</span><span class="multilang" lang="en">HW 1 Grade</span>',
+                        gradeformatted: '90',
+                        graderaw: 90,
+                        grademax: 100,
+                        gradeishidden: false,
+                        feedback: '<span class="multilang" lang="he">יפה</span><span class="multilang" lang="en">Nice work</span>',
+                      },
+                    ],
+              },
+            ],
+          }),
+        };
+      }
+      if (hasFn('mod_assign_get_submission_status')) {
+        return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'submitted' } } }) };
+      }
+      if (hasFn('core_course_get_contents')) {
+        if (body.includes('courseid=101')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              {
+                id: 10,
+                section: 1,
+                name: '<span class="multilang" lang="he">שבוע 1</span><span class="multilang" lang="en">Week 1</span>',
+                modules: [
+                  { id: 100, modname: 'subsection', name: '<span class="multilang" lang="he">שבוע 1</span><span class="multilang" lang="en">Week 1</span>' },
+                  { id: 101, modname: 'subsection', name: '<span></span>' },
+                  {
+                    id: 102,
+                    modname: 'folder',
+                    name: '<span class="multilang" lang="he">תיקייה</span><span class="multilang" lang="en">Slides Folder</span>',
+                    contents: [],
+                  },
+                ],
+              },
+              {
+                id: 11,
+                section: 2,
+                name: '',
+                modules: [],
+              },
+            ],
+          };
+        }
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const res = await runSync(
+      'tok',
+      [101, 901],
+      () => {},
+      'https://moodle.tau.ac.il/',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { lang: 'en' }
+    );
+
+    const hw1 = res.assignments.find((a) => a.id === 501)!;
+    const safety = res.assignments.find((a) => a.id === 502)!;
+    const quiz1 = res.assignments.find((a) => a.id === 701)!;
+
+    // Numeric TAU shortname no longer mangled to '0368 - 1'
+    expect(hw1.courseName).toBe('03681111 - אלגוריתמים');
+    expect(hw1.name).toBe('HW 1');
+    expect(hw1.feedback).toBe('Nice work');
+    expect(hw1.link).toBe('https://moodle.tau.ac.il/mod/assign/view.php?id=1501');
+    expect(hw1.link).not.toContain('//mod/');
+    expect(quiz1.name).toBe('Quiz 1');
+    expect(quiz1.link).toBe('https://moodle.tau.ac.il/mod/quiz/view.php?id=1701');
+    expect(quiz1.link).not.toContain('//mod/');
+
+    // 5900-* course preserves code in courseName so calculateGradesSummary excludes it from GPA
+    expect(safety.courseName).toBe('59004350 - Lab Safety Training');
+    const gpa = calculateGradesSummary({ assignments: res.assignments });
+    expect(gpa.courseGroups[901]).toBeUndefined();
+    expect(gpa.overallGpa).toBe('90.00');
+
+    // Multilang lang='en' respected for grades, sections, folders, and no self-parenting / empty-title matching
+    expect(res.gradeSummaries?.[101]?.items[0].itemName).toBe('HW 1 Grade');
+    expect(res.gradeSummaries?.[101]?.items[0].feedback).toBe('Nice work');
+    const sec10 = res.sections?.find((s) => s.id === 10)!;
+    const sec11 = res.sections?.find((s) => s.id === 11)!;
+    expect(sec10.name).toBe('Week 1');
+    expect(sec10.parentSectionId).toBeNull();
+    expect(sec10.level).toBe(0);
+    expect(sec10.sectionUrl).toBe('https://moodle.tau.ac.il/course/view.php?id=101&section=1');
+    expect(sec11.parentSectionId).toBeNull();
+    expect(res.folders?.[0].name).toBe('Slides Folder');
+  });
+
+  it('gates Stage 2 onPartialSync assignments and gradeSummaries independently on fetch errors', async () => {
+    let failGrades = true;
+    const partials: Array<Partial<SyncResult>> = [];
+
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      const hasFn = (fn: string) => body.includes(`wsfunction=${fn}`) || urlStr.includes(`wsfunction=${fn}`);
+
+      if (hasFn('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (hasFn('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 101, shortname: '0368111101', fullname: 'Algorithms' }],
+        };
+      }
+      if (hasFn('core_course_get_contents')) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (hasFn('mod_assign_get_assignments')) {
+        if (!failGrades) {
+          return { ok: true, status: 200, json: async () => ({ exception: 'err', message: 'Assign failed' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            courses: [{ id: 101, assignments: [{ id: 1, cmid: 11, name: 'HW 1', duedate: 0 }] }],
+          }),
+        };
+      }
+      if (hasFn('mod_assign_get_submission_status')) {
+        return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'new' } } }) };
+      }
+      if (hasFn('mod_quiz_get_quizzes_by_courses')) {
+        return { ok: true, status: 200, json: async () => ({ quizzes: [] }) };
+      }
+      if (hasFn('gradereport_user_get_grade_items')) {
+        if (failGrades) {
+          return { ok: true, status: 200, json: async () => ({ exception: 'err', message: 'Grades failed' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            usergrades: [{ courseid: 101, gradeitems: [] }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    await runSync('tok', [101], () => {}, 'https://moodle.tau.ac.il', undefined, undefined, undefined, (p) => partials.push(p));
+    const stage2WhenGradesFailed = partials[partials.length - 1];
+    expect(stage2WhenGradesFailed.assignments).toHaveLength(1);
+    expect(stage2WhenGradesFailed.gradeSummaries).toBeUndefined();
+
+    partials.length = 0;
+    failGrades = false;
+    await runSync('tok', [101], () => {}, 'https://moodle.tau.ac.il', undefined, undefined, undefined, (p) => partials.push(p));
+    const stage2WhenAssignFailed = partials[partials.length - 1];
+    expect(stage2WhenAssignFailed.assignments).toBeUndefined();
+    expect(stage2WhenAssignFailed.gradeSummaries).toBeDefined();
+  });
+
+  it('wires onInvalidCredentials per-sync to skip repeated NIDP attempts, handles concurrent Tier 3 re-auth race, and uses course instanceUrl + activeBlockSesskey in scope="recordings"', async () => {
+    const requestedUrls: string[] = [];
+    let nidpAttempts = 0;
+    let onInvalidCredsCalls = 0;
+
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      requestedUrls.push(urlStr);
+
+      if (body.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 101, shortname: '0368111101', fullname: 'Course 101', instanceUrl: 'https://moodle.tau.ac.il/2025/' },
+            { id: 102, shortname: '0368222201', fullname: 'Course 102', instanceUrl: 'https://moodle.tau.ac.il/2025/' },
+          ],
+        };
+      }
+      if (body.includes('core_enrol_get_enrolled_users')) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (urlStr.includes('/my/')) {
+        return {
+          ok: true,
+          status: 200,
+          url: urlStr,
+          headers: new Headers(),
+          text: async () => '<html><script>M.cfg={"sesskey":"sess_from_my"}</script></html>',
+        };
+      }
+      if (urlStr.includes('/user/index.php') || urlStr.includes('/login/index.php')) {
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://nidp.tau.ac.il/nidp/saml2/sso?sid=0',
+          headers: new Headers(),
+          text: async () => '<form action="https://nidp.tau.ac.il/nidp/saml2/sso?sid=1"><input name="x" value="1"></form>',
+        };
+      }
+      if (urlStr.includes('nidp.tau.ac.il')) {
+        if (body.includes('Ecom_Password')) {
+          nidpAttempts += 1;
+          return {
+            ok: true,
+            status: 200,
+            url: urlStr,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ isError: true, errorCode: 'WRONG_USERNAME_OR_PASSWORD' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          url: urlStr,
+          headers: new Headers(),
+          text: async () => '{}',
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers(), text: async () => '{}', json: async () => ({}) };
+    });
+
+    await runSync(
+      'tok',
+      [101, 102],
+      () => {},
+      'https://moodle.tau.ac.il/2025/',
+      { username: 'u', idNumber: '123456789', password: 'bad' },
+      undefined,
+      undefined,
+      undefined,
+      {
+        scope: 'recordings',
+        enablePanopto: true,
+        useNativeCookies: true,
+        onInvalidCredentials: () => {
+          onInvalidCredsCalls += 1;
+        },
+        cachedDiscoveredPanoptoFolders: {
+          101: '11111111-1111-1111-1111-111111111111',
+          102: '22222222-2222-2222-2222-222222222222',
+        },
+        onEnsurePanoptoAuth: async () => true,
+      }
+    );
+
+    expect(onInvalidCredsCalls).toBe(1);
+    expect(nidpAttempts).toBe(1);
+    expect(requestedUrls.some((u) => u.startsWith('https://moodle.tau.ac.il/2025/user/index.php?id=101'))).toBe(true);
+
+    // Verify concurrent Panopto Tier 3 re-auth race: Course 1 finishes initial browse (null) while Course 2 triggers force re-auth
+    let reauthed = false;
+    let resolveBrowse1!: (v: any) => void;
+    const browse1Gate = new Promise((r) => {
+      resolveBrowse1 = r;
+    });
+    let alphaHeldOnLastQuery = false;
+
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      if (urlStr.includes('core_webservice_get_site_info') || body.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (urlStr.includes('core_enrol_get_users_courses') || body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 101, shortname: '0368111101', fullname: 'Alpha Course' },
+            { id: 102, shortname: '0368222201', fullname: 'Beta Course' },
+          ],
+        };
+      }
+      if (urlStr.includes('GetSessions')) {
+        const parsedBody = body ? JSON.parse(body) : {};
+        const qp = parsedBody?.queryParameters || {};
+        if (qp.folderID) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                d: {
+                  Results: [
+                    {
+                      DeliveryID: `del-${qp.folderID}`,
+                      SessionName: 'Lecture 1',
+                      StartTime: '/Date(1764500000000)/',
+                      Duration: 600,
+                    },
+                  ],
+                },
+              }),
+          };
+        }
+
+        const q = String(qp.query || '');
+        const isAlpha = q.includes('03681111') || q.includes('alpha');
+        const isBeta = q.includes('03682222') || q.includes('beta');
+
+        // Hold Alpha's last query of its pre-reauth search until Beta triggers force re-auth,
+        // then return empty so Alpha's first discoverCourseFolderFromBrowse returns null despite panoptoSessionVerified=true.
+        if (q === 'alpha course' && !alphaHeldOnLastQuery) {
+          alphaHeldOnLastQuery = true;
+          await browse1Gate;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ d: { Subfolders: [], Results: [] } }),
+            json: async () => ({ d: { Subfolders: [], Results: [] } }),
+          };
+        }
+        if (!reauthed) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ d: { Subfolders: [], Results: [] } }),
+            json: async () => ({ d: { Subfolders: [], Results: [] } }),
+          };
+        }
+        if (isAlpha) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                d: {
+                  Subfolders: [{ ID: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', Name: '0368111101 - Alpha Course' }],
+                  Results: [],
+                },
+              }),
+            json: async () => ({
+              d: {
+                Subfolders: [{ ID: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', Name: '0368111101 - Alpha Course' }],
+                Results: [],
+              },
+            }),
+          };
+        }
+        if (isBeta) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                d: {
+                  Subfolders: [{ ID: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', Name: '0368222201 - Beta Course' }],
+                  Results: [],
+                },
+              }),
+            json: async () => ({
+              d: {
+                Subfolders: [{ ID: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', Name: '0368222201 - Beta Course' }],
+                Results: [],
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ d: { Subfolders: [], Results: [] } }),
+          json: async () => ({ d: { Subfolders: [], Results: [] } }),
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers(), text: async () => '{}', json: async () => ({}) };
+    });
+
+    const raceRes = await runSync(
+      'tok',
+      [101, 102],
+      () => {},
+      'https://moodle.tau.ac.il',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        scope: 'recordings',
+        enablePanopto: true,
+        cachedCourseStaff: { 101: [], 102: [] },
+        onEnsurePanoptoAuth: async (force?: boolean) => {
+          if (force) {
+            reauthed = true;
+            resolveBrowse1(undefined);
+            return true;
+          }
+          return true;
+        },
+      }
+    );
+
+    expect(raceRes.discoveredPanoptoFolders?.[101]).toBe('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+    expect(raceRes.discoveredPanoptoFolders?.[102]).toBe('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
   });
 });

@@ -182,6 +182,44 @@ describe('Always Stay Logged In & In-App Authenticated WebView Viewer', () => {
         }
       });
     });
+
+    it('returns targetUrl immediately without network calls when privateToken is missing', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const originalOs = RN.Platform.OS;
+        Object.defineProperty(RN.Platform, 'OS', { value: 'android', configurable: true });
+        try {
+          const getAutoLoginKeyMock = jest.fn();
+          const getSiteInfoMock = jest.fn();
+          jest.doMock('@tautracker/moodle-client', () => {
+            const actual = jest.requireActual('@tautracker/moodle-client');
+            return {
+              ...actual,
+              MoodleClient: jest.fn().mockImplementation(() => ({
+                getSiteInfo: getSiteInfoMock,
+                getAutoLoginKey: getAutoLoginKeyMock,
+              })),
+            };
+          });
+          jest.doMock('@/services/auth', () => ({
+            getStoredToken: jest.fn(async () => '0123456789abcdef0123456789abcdef'),
+            getStoredSesskey: jest.fn(async () => 'sess_1'),
+            getStoredPrivateToken: jest.fn(async () => null),
+          }));
+          jest.doMock('@/services/database', () => ({
+            getPreference: jest.fn(() => null),
+          }));
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { resolveAutoLoginUrl } = require('@/services/moodleLink');
+          const url = await resolveAutoLoginUrl('https://moodle.tau.ac.il/course/view.php?id=99');
+          expect(url).toBe('https://moodle.tau.ac.il/course/view.php?id=99');
+          expect(getSiteInfoMock).not.toHaveBeenCalled();
+          expect(getAutoLoginKeyMock).not.toHaveBeenCalled();
+        } finally {
+          Object.defineProperty(RN.Platform, 'OS', { value: originalOs, configurable: true });
+        }
+      });
+    });
   });
 
   describe('privatetoken extraction & Kotlin native contract', () => {
@@ -527,6 +565,156 @@ describe('Always Stay Logged In & In-App Authenticated WebView Viewer', () => {
         });
         expect(secondRes.credentialsInvalidated).toBe(true);
         expect(nativeLaunchMock).toHaveBeenCalledWith(undefined);
+      });
+    });
+
+    it('merges keep-alive state onto fresh store read so concurrent credentialsInvalidatedAt is never clobbered', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const prefs = new Map<string, string>();
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+        }));
+        jest.doMock('@/services/auth', () => ({
+          getAuthSessionEpoch: jest.fn(() => 0),
+          getStoredCredentials: jest.fn(async () => ({
+            username: 'alice',
+            idNumber: '123456782',
+            password: 'secret',
+          })),
+          getStoredSesskey: jest.fn(async () => 'sess'),
+          saveSesskey: jest.fn(async () => {}),
+          saveToken: jest.fn(async () => {}),
+          savePrivateToken: jest.fn(async () => {}),
+          clearCredentials: jest.fn(async () => {}),
+          tryExtractTokenBundleFromUrl: jest.fn(() => null),
+        }));
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const store = require('@/services/sessionKeepAliveStore');
+
+        jest.doMock('@/services/nativeBridge', () => ({
+          fetchMoodleMobileTokenViaLaunchNative: jest.fn(),
+          ensurePanoptoSsoNative: jest.fn(async () => {
+            // Simulate concurrent invalid-credentials breaker trip mid-flight
+            store.tripMobileInvalidCredentialsBreaker(1234567);
+            return { authenticated: false };
+          }),
+          flushCookiesNative: jest.fn(async () => true),
+        }));
+        jest.doMock('@/services/settingsSyncService', () => ({
+          getLocalSettingsSnapshot: () => ({
+            ...DEFAULT_MOBILE_SETTINGS,
+            keepSessionsAlive: true,
+            panoptoEnabled: true,
+          }),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            touchMoodleWebSession: jest.fn(async () => ({ alive: true, sesskey: 'sess', reason: 'alive' })),
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const keepAlive = require('@/services/sessionKeepAlive');
+        const res = await keepAlive.keepMobileSessionsAlive({ force: true });
+        expect(res.credentialsInvalidated).toBe(true);
+        const persisted = store.getMobileSessionKeepAliveState();
+        expect(persisted.credentialsInvalidatedAt).toBe(1234567);
+        expect(persisted.lastErrorCategory).toBe('invalid_credentials');
+        expect(persisted.moodleLastVerifiedAt).toBeGreaterThan(0);
+      });
+    });
+
+    it('renewTokenSilently enforces single-flight, backoff_active, native-only failure recording, and authSessionEpoch cancellation', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const prefs = new Map<string, string>();
+        const secureMap = new Map<string, string>();
+        let resolveLaunch: ((v: any) => void) | null = null;
+        const nativeLaunchMock = jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveLaunch = resolve;
+            })
+        );
+        const performLoginMock = jest.fn();
+
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+          clearUserTablesOnLogout: jest.fn(),
+        }));
+        jest.doMock('expo-secure-store', () => ({
+          getItemAsync: jest.fn(async (k: string) => secureMap.get(k) ?? null),
+          setItemAsync: jest.fn(async (k: string, v: string) => {
+            secureMap.set(k, v);
+          }),
+          deleteItemAsync: jest.fn(async (k: string) => {
+            secureMap.delete(k);
+          }),
+        }));
+        jest.doMock('@/services/nativeBridge', () => ({
+          clearAllCookiesNative: jest.fn(async () => true),
+          fetchMoodleMobileTokenViaLaunchNative: nativeLaunchMock,
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            performLogin: performLoginMock,
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const auth = require('@/services/auth');
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const store = require('@/services/sessionKeepAliveStore');
+
+        await auth.saveCredentials('alice', '123456782', 'secret');
+
+        // 1. Concurrent renewTokenSilently calls share one flight; native failure does NOT call JS fallback
+        const p1 = auth.renewTokenSilently();
+        const p2 = auth.renewTokenSilently();
+        expect(p1).toBe(p2);
+        for (let i = 0; i < 6; i++) {
+          await Promise.resolve();
+        }
+        expect(nativeLaunchMock).toHaveBeenCalledTimes(1);
+
+        resolveLaunch!({ errorCode: 'TOKEN_LAUNCH_FAILED' });
+        expect(await p1).toBeNull();
+        expect(performLoginMock).not.toHaveBeenCalled();
+
+        // 2. Transient failure recorded backoff (backoff_active -> next call does NOT submit creds)
+        const stateAfterFail = store.getMobileSessionKeepAliveState();
+        expect(stateAfterFail.consecutiveTransientFailures).toBe(1);
+        expect(stateAfterFail.nextRetryAt).toBeGreaterThan(Date.now());
+
+        nativeLaunchMock.mockClear();
+        nativeLaunchMock.mockResolvedValueOnce({ errorCode: 'NO_ACTIVE_SESSION' });
+        await auth.renewTokenSilently();
+        expect(nativeLaunchMock).toHaveBeenCalledWith(undefined);
+
+        // 3. authSessionEpoch bump during flight discards result without saving token
+        store.resetMobileCircuitBreaker();
+        nativeLaunchMock.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveLaunch = resolve;
+            })
+        );
+        const inflight = auth.renewTokenSilently();
+        for (let i = 0; i < 6; i++) {
+          await Promise.resolve();
+        }
+        auth.bumpAuthSessionEpoch();
+        resolveLaunch!({ token: '0123456789abcdef0123456789abcdef' });
+        expect(await inflight).toBeNull();
+        expect(await auth.getStoredToken()).toBeNull();
       });
     });
   });

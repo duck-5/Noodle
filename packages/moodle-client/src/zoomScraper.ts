@@ -22,8 +22,9 @@ export interface LtiZoomMeeting {
 export function decodeHTMLEntities(text: string): string {
   return text
     .replace(/&quot;/g, '"')
-    .replace(/&#x3d;/g, '=')
-    .replace(/&#x3D;/g, '=')
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#61;|&#x3d;/gi, '=')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&');
@@ -123,12 +124,14 @@ export function parseZoomUrl(rawUrl: string): { meetingUrl: string; meetingNumbe
     }
 
     const host = urlObj.hostname.toLowerCase();
-    if (
-      meetingNumber &&
-      /^\d+$/.test(meetingNumber) &&
-      (host === 'zoom.us' || host === 'www.zoom.us' || host === 'tau.zoom.us' || host === 'tau-ac-il.zoom.us' || host.endsWith('.zoom.us'))
-    ) {
-      cleanUrl = `https://tau-ac-il.zoom.us/j/${meetingNumber}${password ? `?pwd=${password}` : ''}`;
+    const isTauOrGenericZoomHost =
+      host === 'zoom.us' ||
+      host === 'www.zoom.us' ||
+      host === 'tau.zoom.us' ||
+      host === 'tau-ac-il.zoom.us';
+    if (meetingNumber && /^\d+$/.test(meetingNumber) && isTauOrGenericZoomHost) {
+      const routeKind = /\/w\//i.test(urlObj.pathname) ? 'w' : 'j';
+      cleanUrl = `https://tau-ac-il.zoom.us/${routeKind}/${meetingNumber}${password ? `?pwd=${encodeURIComponent(password)}` : ''}`;
     }
   } catch {}
 
@@ -166,7 +169,7 @@ export function extractZoomLinksFromHtml(html: string): { url: string; title?: s
   // 2. Match raw text URLs (e.g. plain text Zoom links not in <a> tags)
   const rawUrlRegex = /https?:\/\/[a-zA-Z0-9.\-]*zoom\.(?:us|com|gov)\/[^\s"'<>\\]+/gi;
   while ((match = rawUrlRegex.exec(html)) !== null) {
-    const rawMatch = decodeHTMLEntities(match[0]).trim();
+    const rawMatch = decodeHTMLEntities(match[0]).trim().replace(/[.,;:!?)\]]+$/, '');
     const parsed = parseZoomUrl(rawMatch);
     if (!isZoomJoinUrl(parsed.meetingUrl, parsed.meetingNumber)) continue;
     const key = parsed.meetingNumber || parsed.meetingUrl;
@@ -179,22 +182,51 @@ export function extractZoomLinksFromHtml(html: string): { url: string; title?: s
   return results;
 }
 
-export class CookieJar implements CookieAdapter {
-  private store: Record<string, string> = {};
+interface CookieEntry {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  expiresAt?: number;
+}
 
-  ingest(raw: string | null): void {
-    if (!raw) return;
-    const normalized = raw.replace(/\r?\n/g, ', ');
-    const parts = normalized.split(/,\s*(?=[a-zA-Z0-9_\-!#$%&'*+.^`|~]+=)/);
-    for (const part of parts) {
-      const nameVal = part.split(';')[0].trim();
-      const eq = nameVal.indexOf('=');
-      if (eq > 0) {
-        const name = nameVal.slice(0, eq).trim();
-        const value = nameVal.slice(eq + 1).trim();
-        if (name) this.store[name] = value;
+export class CookieJar implements CookieAdapter {
+  private entries = new Map<string, CookieEntry>();
+
+  private static makeKey(domain: string, path: string, name: string): string {
+    return `${domain}\t${path}\t${name}`;
+  }
+
+  private static defaultPathForUrl(pathname: string): string {
+    if (!pathname || !pathname.startsWith('/')) return '/';
+    if (pathname === '/') return '/';
+    const lastSlash = pathname.lastIndexOf('/');
+    return lastSlash <= 0 ? '/' : pathname.slice(0, lastSlash);
+  }
+
+  private static domainMatches(entry: CookieEntry, reqHost: string): boolean {
+    if (!entry.domain) return true;
+    if (entry.hostOnly) return reqHost === entry.domain;
+    return reqHost === entry.domain || reqHost.endsWith('.' + entry.domain);
+  }
+
+  private static pathMatches(cookiePath: string, reqPath: string): boolean {
+    if (reqPath === cookiePath) return true;
+    if (!reqPath.startsWith(cookiePath)) return false;
+    return cookiePath.endsWith('/') || reqPath[cookiePath.length] === '/';
+  }
+
+  private purgeExpired(now: number = Date.now()): void {
+    for (const [k, entry] of this.entries) {
+      if (entry.expiresAt !== undefined && entry.expiresAt <= now) {
+        this.entries.delete(k);
       }
     }
+  }
+
+  ingest(raw: string | null): void {
+    this.ingestSetCookie('', raw);
   }
 
   ingestCookieHeader(raw: string | null): void {
@@ -205,43 +237,214 @@ export class CookieJar implements CookieAdapter {
       if (eq > 0) {
         const name = trimmed.slice(0, eq).trim();
         const value = trimmed.slice(eq + 1).trim();
-        if (name) this.store[name] = value;
+        if (name) {
+          this.set(name, value);
+        }
       }
     }
   }
 
   set(name: string, value: string): void {
-    if (name) this.store[name] = value;
+    if (!name) return;
+    const key = CookieJar.makeKey('', '/', name);
+    this.entries.set(key, {
+      name,
+      value,
+      domain: '',
+      hostOnly: false,
+      path: '/',
+    });
   }
 
   get(name: string): string | undefined {
-    return this.store[name];
+    this.purgeExpired();
+    const hostless = this.entries.get(CookieJar.makeKey('', '/', name));
+    if (hostless) return hostless.value;
+    let found: string | undefined;
+    for (const entry of this.entries.values()) {
+      if (entry.name === name) found = entry.value;
+    }
+    return found;
   }
 
   has(name: string): boolean {
-    return Object.prototype.hasOwnProperty.call(this.store, name);
+    return this.get(name) !== undefined;
   }
 
   clear(): void {
-    this.store = {};
+    this.entries.clear();
   }
 
   toRecord(): Record<string, string> {
-    return { ...this.store };
+    this.purgeExpired();
+    const out: Record<string, string> = {};
+    for (const entry of this.entries.values()) {
+      out[entry.name] = entry.value;
+    }
+    return out;
   }
 
   header(): string {
-    return Object.entries(this.store)
+    return Object.entries(this.toRecord())
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
   }
 
-  getCookieHeader(_url: string): string {
-    return this.header();
+  getCookieHeader(url: string): string {
+    this.purgeExpired();
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return this.header();
+    }
+
+    const reqHost = parsed.hostname.toLowerCase();
+    const reqPath = parsed.pathname || '/';
+    const matched: CookieEntry[] = [];
+
+    for (const entry of this.entries.values()) {
+      if (CookieJar.domainMatches(entry, reqHost) && CookieJar.pathMatches(entry.path, reqPath)) {
+        matched.push(entry);
+      }
+    }
+
+    // Order hostless first, then by domain specificity and path length so more specific cookies win
+    matched.sort((a, b) => {
+      const aHasDomain = a.domain ? 1 : 0;
+      const bHasDomain = b.domain ? 1 : 0;
+      if (aHasDomain !== bHasDomain) return aHasDomain - bHasDomain;
+      if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+      return a.domain.length - b.domain.length;
+    });
+
+    const dedup = new Map<string, string>();
+    for (const entry of matched) {
+      dedup.set(entry.name, entry.value);
+    }
+
+    return Array.from(dedup.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
   }
 
-  ingestSetCookie(_url: string, raw: string | null): void {
-    this.ingest(raw);
+  ingestSetCookie(url: string, raw: string | null): void {
+    if (!raw) return;
+    let reqHost = '';
+    let defaultPath = '/';
+    if (url) {
+      try {
+        const parsed = new URL(url);
+        reqHost = parsed.hostname.toLowerCase();
+        defaultPath = CookieJar.defaultPathForUrl(parsed.pathname || '/');
+      } catch {
+        // Treat invalid URL as hostless
+      }
+    }
+
+    const now = Date.now();
+    const normalized = raw.replace(/\r?\n/g, ', ');
+    const parts = normalized.split(/,\s*(?=[a-zA-Z0-9_\-!#$%&'*+.^`|~]+=)/);
+
+    for (const part of parts) {
+      const segments = part.split(';');
+      const nameVal = segments[0].trim();
+      const eq = nameVal.indexOf('=');
+      if (eq <= 0) continue;
+
+      const name = nameVal.slice(0, eq).trim();
+      const value = nameVal.slice(eq + 1).trim();
+      if (!name) continue;
+
+      let domain = reqHost;
+      let hostOnly = Boolean(reqHost);
+      let path = defaultPath;
+      let maxAgeSeconds: number | undefined;
+      let expiresMs: number | undefined;
+      let domainRejected = false;
+
+      for (let i = 1; i < segments.length; i++) {
+        const attr = segments[i].trim();
+        if (!attr) continue;
+        const attrEq = attr.indexOf('=');
+        const attrName = (attrEq > 0 ? attr.slice(0, attrEq) : attr).trim().toLowerCase();
+        const attrVal = attrEq > 0 ? attr.slice(attrEq + 1).trim() : '';
+
+        if (attrName === 'domain' && attrVal) {
+          const cleanDomain = attrVal.toLowerCase().replace(/^\.+/, '');
+          if (reqHost) {
+            if (cleanDomain && (reqHost === cleanDomain || reqHost.endsWith('.' + cleanDomain))) {
+              domain = cleanDomain;
+              hostOnly = false;
+            } else {
+              domainRejected = true;
+              break;
+            }
+          } else {
+            domain = cleanDomain;
+            hostOnly = false;
+          }
+        } else if (attrName === 'path' && attrVal.startsWith('/')) {
+          path = attrVal;
+        } else if (attrName === 'max-age') {
+          const parsedMaxAge = Number(attrVal);
+          if (!Number.isNaN(parsedMaxAge)) {
+            maxAgeSeconds = parsedMaxAge;
+          }
+        } else if (attrName === 'expires' && attrVal) {
+          const parsedExp = Date.parse(attrVal);
+          if (!Number.isNaN(parsedExp)) {
+            expiresMs = parsedExp;
+          }
+        }
+      }
+
+      if (domainRejected) continue;
+
+      let expiresAt: number | undefined;
+      if (maxAgeSeconds !== undefined) {
+        expiresAt = maxAgeSeconds <= 0 ? 0 : now + maxAgeSeconds * 1000;
+      } else if (expiresMs !== undefined) {
+        expiresAt = expiresMs;
+      }
+
+      const key = CookieJar.makeKey(domain, path, name);
+      const isDeletion =
+        value === '' ||
+        (maxAgeSeconds !== undefined && maxAgeSeconds <= 0) ||
+        (expiresAt !== undefined && expiresAt <= now);
+
+      if (isDeletion) {
+        this.entries.delete(key);
+        this.entries.delete(CookieJar.makeKey('', '/', name));
+        continue;
+      }
+
+      this.entries.set(key, {
+        name,
+        value,
+        domain,
+        hostOnly,
+        path,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      });
+    }
+  }
+
+  clone(): CookieJar {
+    this.purgeExpired();
+    const copy = new CookieJar();
+    for (const [k, entry] of this.entries) {
+      copy.entries.set(k, { ...entry });
+    }
+    return copy;
+  }
+
+  mergeFrom(other: CookieJar): void {
+    other.purgeExpired();
+    for (const [k, entry] of other.entries) {
+      this.entries.set(k, { ...entry });
+    }
   }
 
   static fromCookies(cookies: string | Record<string, string>): CookieJar {
@@ -301,7 +504,7 @@ export async function mfetch(jar: CookieJar, url: string, init: ManagedInit = {}
     delete headers['cookie'];
   } else {
     const adapterCookie = cookieAdapter ? await cookieAdapter.getCookieHeader(url) : undefined;
-    const cookieStr = mergeCookieHeaders(adapterCookie, jar.header());
+    const cookieStr = mergeCookieHeaders(adapterCookie, jar.getCookieHeader(url));
     if (cookieStr) headers['Cookie'] = cookieStr;
   }
 
@@ -309,7 +512,7 @@ export async function mfetch(jar: CookieJar, url: string, init: ManagedInit = {}
 
   if (!isBrowser) {
     const setCookie = extractSetCookieHeader(res.headers);
-    jar.ingest(setCookie);
+    jar.ingestSetCookie(url, setCookie);
     if (cookieAdapter?.ingestSetCookie) {
       await cookieAdapter.ingestSetCookie(url, setCookie);
     }
@@ -388,6 +591,18 @@ export function tryExtractTokenFromUrl(url: string): string | null {
   }
 }
 
+function assertTrustedNidpUrl(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`SSO Authentication failed: invalid SSO URL`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'nidp.tau.ac.il') {
+    throw new Error(`Refusing to POST credentials to untrusted SSO host: ${parsed.protocol}//${parsed.hostname}`);
+  }
+}
+
 export async function performLogin(
   jar: CookieJar,
   creds: MoodleCredentials,
@@ -412,7 +627,11 @@ export async function performLogin(
   const formMatch1 = html1.match(/<form[^>]+action=["']([^"']+)["']/i);
   if (formMatch1) {
     const action = decodeHTMLEntities(formMatch1[1]);
-    ssoUrl = action.startsWith('http') ? action : new URL(action, 'https://nidp.tau.ac.il').href;
+    try {
+      ssoUrl = action.startsWith('http') ? action : new URL(action, ssoUrl || 'https://nidp.tau.ac.il').href;
+    } catch {
+      ssoUrl = new URL(action, 'https://nidp.tau.ac.il').href;
+    }
     const initParams = new URLSearchParams();
     const inputTags = html1.match(/<input\b[^>]*>/gi) || [];
     for (const tag of inputTags) {
@@ -422,20 +641,26 @@ export async function performLogin(
         initParams.append(decodeHTMLEntities(nameMatch[1]), valMatch ? decodeHTMLEntities(valMatch[1]) : '');
       }
     }
-    await mfetch(jar, ssoUrl, {
+    const { finalUrl: afterInitForm } = await mfetchFollow(jar, ssoUrl, {
       ...reqOpts,
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: initParams.toString(),
     });
+    if (afterInitForm) ssoUrl = afterInitForm;
   }
 
-  await mfetch(jar, ssoUrl, {
+  assertTrustedNidpUrl(ssoUrl);
+
+  const { finalUrl: afterInitSeq } = await mfetchFollow(jar, ssoUrl, {
     ...reqOpts,
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'option=credential&initiateLoginSequence=true&isAjax=true',
   });
+  if (afterInitSeq) ssoUrl = afterInitSeq;
+
+  assertTrustedNidpUrl(ssoUrl);
 
   const credBody = [
     'option=credential',
@@ -445,31 +670,46 @@ export async function performLogin(
     `Ecom_Password=${encodeURIComponent(creds.password)}`,
   ].join('&');
 
-  const credRes = await mfetch(jar, ssoUrl, {
+  const { response: credRes, finalUrl: afterCredUrl } = await mfetchFollow(jar, ssoUrl, {
     ...reqOpts,
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: credBody,
   });
+  if (afterCredUrl) ssoUrl = afterCredUrl;
+
   const credText = await credRes.text();
   if (credText.replace(/\s/g, '').includes('"isError":true')) {
     throw new Error('SSO Authentication failed: invalid credentials');
   }
 
-  const samlRes = await mfetch(jar, ssoUrl, reqOpts);
+  const { response: samlRes, finalUrl: afterSamlGetUrl } = await mfetchFollow(jar, ssoUrl, reqOpts);
+  if (afterSamlGetUrl) ssoUrl = afterSamlGetUrl;
   const html2 = await samlRes.text();
 
-  const actionMatch = html2.match(/<form[^>]+action=["']([^"']+)["']/i);
-  const samlValMatch = html2.match(/<input[^>]+name=["']SAMLResponse["'][^>]+value=["']([^"']+)["']/i);
-  const relayMatch = html2.match(/<input[^>]+name=["']RelayState["'][^>]+value=["']([^"']+)["']/i);
+  const samlForms = html2.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) || [];
+  const samlFormHtml = samlForms.find((f) => /\bname=["']SAMLResponse["']/i.test(f)) || html2;
+  const actionMatch = samlFormHtml.match(/<form[^>]+action=["']([^"']+)["']/i);
 
-  if (!actionMatch || !samlValMatch) {
+  let samlResponse = '';
+  let relayState = '';
+  const samlInputs = samlFormHtml.match(/<input\b[^>]*>/gi) || [];
+  for (const tag of samlInputs) {
+    const nMatch = tag.match(/\bname=["']([^"']+)["']/i);
+    const vMatch = tag.match(/\bvalue=["']([^"']*)["']/i);
+    if (!nMatch || !vMatch) continue;
+    const fieldName = decodeHTMLEntities(nMatch[1]);
+    const fieldVal = decodeHTMLEntities(vMatch[1]);
+    if (fieldName === 'SAMLResponse') samlResponse = fieldVal;
+    else if (fieldName === 'RelayState') relayState = fieldVal;
+  }
+
+  if (!actionMatch || !samlResponse) {
     throw new Error('Failed to parse SAML assertion from SSO page');
   }
 
-  const actionUrl = decodeHTMLEntities(actionMatch[1]);
-  const samlResponse = decodeHTMLEntities(samlValMatch[1]);
-  const relayState = relayMatch ? decodeHTMLEntities(relayMatch[1]) : '';
+  const rawActionUrl = decodeHTMLEntities(actionMatch[1]);
+  const actionUrl = rawActionUrl.startsWith('http') ? rawActionUrl : new URL(rawActionUrl, ssoUrl).href;
 
   const bodyParams = new URLSearchParams();
   bodyParams.append('SAMLResponse', samlResponse);
@@ -492,25 +732,33 @@ export async function performLogin(
 function parseLtiForm(html: string): { actionUrl: string; params: URLSearchParams } {
   const forms = html.match(/<form[\s\S]*?<\/form>/gi);
   if (!forms) throw new Error('No LTI launch form found in page');
-  
-  const ltiForm = forms.find(f => f.includes('id="tool_launch_form"') || f.includes('name="ltiLaunchForm"'));
+
+  const ltiForm = forms.find(
+    (f) =>
+      f.includes('id="tool_launch_form"') ||
+      f.includes("id='tool_launch_form'") ||
+      f.includes('name="ltiLaunchForm"') ||
+      f.includes("name='ltiLaunchForm'")
+  );
   if (!ltiForm) throw new Error('LTI launch form (id=tool_launch_form) not found');
-  
-  const actionMatch = ltiForm.match(/action=["']([^"']+)["']/i);
+
+  const actionMatch = ltiForm.match(/\baction=["']([^"']+)["']/i);
   if (!actionMatch) throw new Error('LTI launch form action attribute not found');
-  
+
   const actionUrl = decodeHTMLEntities(actionMatch[1]);
-  
-  const inputMatches = ltiForm.match(/<input[^>]+>/g) || [];
+
+  const inputMatches = ltiForm.match(/<input\b[^>]+>/gi) || [];
   const params = new URLSearchParams();
   for (const input of inputMatches) {
-    const nameMatch = input.match(/name=["']([^"']+)["']/i);
-    const valueMatch = input.match(/value=["']([^"']+)["']/i);
-    if (nameMatch && valueMatch) {
-      params.append(nameMatch[1], decodeHTMLEntities(valueMatch[1]));
-    }
+    const nameMatch = input.match(/\bname=["']([^"']+)["']/i);
+    if (!nameMatch) continue;
+    const valueMatch = input.match(/\bvalue=["']([^"']*)["']/i);
+    params.append(
+      decodeHTMLEntities(nameMatch[1]),
+      valueMatch ? decodeHTMLEntities(valueMatch[1]) : ''
+    );
   }
-  
+
   return { actionUrl, params };
 }
 
@@ -528,7 +776,7 @@ export function parseAppConf(html: string): any {
   }
 
   // 2. Extract ajaxHeaders block
-  const headersBlockMatch = html.match(/ajaxHeaders\s*:\s*\[([\s\S]*?)\]/);
+  const headersBlockMatch = html.match(/["']?ajaxHeaders["']?\s*:\s*\[([\s\S]*?)\]/);
   if (headersBlockMatch) {
     const blockContent = headersBlockMatch[1];
     const ajaxHeaders: { key: string; value: string }[] = [];
@@ -572,7 +820,7 @@ export async function scrapeZoomMeetings(
     for (const [k, v] of Object.entries(allParams)) {
       urlParams.append(k, String(v));
     }
-    const res = await fetch(`${wsBaseUrl}?${urlParams.toString()}`);
+    const res = await fetchWithTimeout(fetch, `${wsBaseUrl}?${urlParams.toString()}`, undefined, DEFAULT_FETCH_TIMEOUT_MS);
     if (!res.ok) throw new Error(`Moodle WS API failed: ${res.statusText}`);
     const data = await res.json();
     if (data && typeof data === 'object' && ('exception' in data || 'errorcode' in data)) {
@@ -590,10 +838,14 @@ export async function scrapeZoomMeetings(
 
   // Find course matching number
   const normalizedCourseNum = courseNumber.replace(/\D/g, ''); // strip dashes/dots
+  const trimmedCourseNumber = courseNumber.trim();
   const targetCourse = coursesResponse.find(c => {
     const idNum = String(c.idnumber || '').replace(/\D/g, '');
     const fullname = String(c.fullname || '');
-    return idNum.includes(normalizedCourseNum) || fullname.includes(courseNumber);
+    return (
+      (normalizedCourseNum.length > 0 && idNum.includes(normalizedCourseNum)) ||
+      (trimmedCourseNumber.length > 0 && fullname.includes(trimmedCourseNumber))
+    );
   });
 
   if (!targetCourse) {
@@ -621,7 +873,7 @@ export async function scrapeZoomMeetings(
     throw new Error(`Zoom LTI activity was not found in the course "${targetCourse.fullname}"`);
   }
 
-  return scrapeZoomMeetingsWithToken(token, zoomModule.instance);
+  return scrapeZoomMeetingsWithToken(token, zoomModule.instance, 'https://moodle.tau.ac.il', zoomModule.id, jar);
 }
 
 /**
@@ -696,12 +948,27 @@ export function parseZoomHumanDateTime(rawStr: string, referenceDate: Date = new
     return d;
   }
 
-  // Handle "Thu, Nov 12 4:00 AM" or "Mon, Nov 16 7:00 AM" or "Nov 12 4:00 AM"
-  const dateMatch = clean.match(/(?:[a-zA-Z]{3},\s*)?([a-zA-Z]{3})\s+(\d{1,2})(?:,?\s*(\d{4}))?\s*(?:at\s*)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?/i);
+  // Handle "Thu, Nov 12 4:00 AM", "Thursday, November 12, 2026 4:00 AM", "Nov 12 4:00 AM"
+  const dateMatch = clean.match(
+    /(?:[a-zA-Z]+,\s*)?([a-zA-Z]{3,9})\s+(\d{1,2})(?:,?\s*(\d{4}))?\s*(?:at\s*)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?/i
+  );
   if (dateMatch) {
-    const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-    const monthIdx = monthNames.indexOf(dateMatch[1].toLowerCase());
-    if (monthIdx !== -1) {
+    const monthMap: Record<string, number> = {
+      jan: 0, january: 0,
+      feb: 1, february: 1,
+      mar: 2, march: 2,
+      apr: 3, april: 3,
+      may: 4,
+      jun: 5, june: 5,
+      jul: 6, july: 6,
+      aug: 7, august: 7,
+      sep: 8, sept: 8, september: 8,
+      oct: 9, october: 9,
+      nov: 10, november: 10,
+      dec: 11, december: 11,
+    };
+    const monthIdx = monthMap[dateMatch[1].toLowerCase()];
+    if (monthIdx !== undefined) {
       const day = parseInt(dateMatch[2], 10);
       const year = dateMatch[3] ? parseInt(dateMatch[3], 10) : referenceDate.getFullYear();
       let hours = parseInt(dateMatch[4], 10);
@@ -710,10 +977,14 @@ export function parseZoomHumanDateTime(rawStr: string, referenceDate: Date = new
       if (meridiem === 'pm' && hours < 12) hours += 12;
       if (meridiem === 'am' && hours === 12) hours = 0;
       const candidate = new Date(year, monthIdx, day, hours, minutes, 0, 0);
-      if (!dateMatch[3] && monthIdx === 0 && referenceDate.getMonth() === 11) {
-        candidate.setFullYear(year + 1);
-      } else if (!dateMatch[3] && monthIdx === 11 && referenceDate.getMonth() === 0) {
-        candidate.setFullYear(year - 1);
+      if (!dateMatch[3]) {
+        const halfYearMs = 180 * 24 * 60 * 60 * 1000;
+        const diff = candidate.getTime() - referenceDate.getTime();
+        if (diff < -halfYearMs) {
+          candidate.setFullYear(year + 1);
+        } else if (diff > halfYearMs) {
+          candidate.setFullYear(year - 1);
+        }
       }
       return candidate;
     }
@@ -732,78 +1003,106 @@ export function parseZoomHumanDateTime(rawStr: string, referenceDate: Date = new
 export function extractZoomMeetingsFromHtml(html: string, referenceDate: Date = new Date()): LtiZoomMeeting[] {
   if (!html) return [];
   const results: LtiZoomMeeting[] = [];
-  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
 
-  const rowMatches = html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi);
-  for (const rm of rowMatches) {
-    const row = rm[1];
-    const idMatch = row.match(/\b(\d{3}[\s-]*\d{3,4}[\s-]*\d{4})\b/) || row.match(/\b(\d{9,11})\b/);
-    if (!idMatch) continue;
+  const tableMatches = Array.from(html.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/gi)).map((m) => m[0]);
+  const containers = tableMatches.length > 0 ? tableMatches : [html];
 
-    const rawId = idMatch[1].replace(/[\s-]/g, '');
-    if (!/^\d{9,11}$/.test(rawId)) continue;
-    if (seenIds.has(rawId)) continue;
+  for (const container of containers) {
+    const hasTableZoomContext =
+      /<th\b[^>]*>[\s\S]*?(?:meeting\s*id|מזהה\s*פגישה|zoom|זום)[\s\S]*?<\/th>/i.test(container) ||
+      /\b(?:id|class)=["'][^"']*zoom[^"']*["']/i.test(container);
 
-    const cells = Array.from(row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)).map((m) =>
-      decodeHTMLEntities(
-        m[1]
-          .replace(/<br\s*\/?>/gi, ' ')
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-      )
-    );
+    const rowMatches = container.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi);
+    for (const rm of rowMatches) {
+      const row = rm[1];
+      const cells = Array.from(row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)).map((m) =>
+        decodeHTMLEntities(
+          m[1]
+            .replace(/<br\s*\/?>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        )
+      );
+      if (cells.length === 0) continue;
 
-    let topic = '';
-    let startTimeRaw = '';
+      let matchedIdRaw = '';
+      let rawId = '';
+      for (const cell of cells) {
+        const idMatch = cell.match(/\b(\d{3}[\s-]*\d{3,4}[\s-]*\d{4})\b/) || cell.match(/\b(\d{9,11})\b/);
+        if (idMatch) {
+          const candidate = idMatch[1].replace(/[\s-]/g, '');
+          if (/^\d{9,11}$/.test(candidate)) {
+            matchedIdRaw = idMatch[1];
+            rawId = candidate;
+            break;
+          }
+        }
+      }
+      if (!rawId) continue;
 
-    for (const cell of cells) {
-      if (!cell) continue;
-      if (cell.includes(idMatch[1]) || cell.replace(/[\s-]/g, '').includes(rawId)) continue;
-      if (/^(?:join|invitation|delete|edit|start|details|הצטרף|הזמנה|הצטרפות)$/i.test(cell)) continue;
-
-      if (
-        /\b(?:recurring|tomorrow|yesterday|today|mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(cell) ||
-        /\b\d{1,2}:\d{2}\s*(?:am|pm)\b/i.test(cell)
-      ) {
-        if (!startTimeRaw) startTimeRaw = cell;
-        continue;
+      let joinUrl = '';
+      const anchorMatches = row.matchAll(/href=["']([^"']+)["']/gi);
+      for (const am of anchorMatches) {
+        const href = decodeHTMLEntities(am[1]);
+        if (isZoomJoinUrl(href, rawId)) {
+          joinUrl = href;
+          break;
+        }
       }
 
-      if (!topic) {
-        topic = cell;
+      const hasRowZoomContext =
+        Boolean(joinUrl) ||
+        cells.some((cell) => /\b(?:join|invitation|recurring|zoom)\b|הצטרף|הצטרפות|הזמנה|זום/i.test(cell)) ||
+        /https?:\/\/[a-zA-Z0-9.\-]*zoom\.(?:us|com|gov)\//i.test(row);
+
+      if (!hasRowZoomContext && !hasTableZoomContext) continue;
+
+      let topic = '';
+      let startTimeRaw = '';
+
+      for (const cell of cells) {
+        if (!cell) continue;
+        if (cell.includes(matchedIdRaw) || cell.replace(/[\s-]/g, '').includes(rawId)) continue;
+        if (/^(?:join|invitation|delete|edit|start|details|הצטרף|הזמנה|הצטרפות)$/i.test(cell)) continue;
+
+        if (
+          /\b(?:recurring|tomorrow|yesterday|today|mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december)\b/i.test(cell) ||
+          /\b\d{1,2}:\d{2}\s*(?:am|pm)\b/i.test(cell)
+        ) {
+          if (!startTimeRaw) startTimeRaw = cell;
+          continue;
+        }
+
+        if (!topic) {
+          topic = cell;
+        }
       }
-    }
 
-    let joinUrl = '';
-    const anchorMatches = row.matchAll(/href=["']([^"']+)["']/gi);
-    for (const am of anchorMatches) {
-      const href = decodeHTMLEntities(am[1]);
-      if (isZoomJoinUrl(href, rawId)) {
-        joinUrl = href;
-        break;
+      const pwdMatch = row.match(/[?&]pwd=([a-zA-Z0-9._-]+)/i);
+      const password = pwdMatch ? pwdMatch[1] : undefined;
+
+      if (!joinUrl) {
+        joinUrl = `https://tau-ac-il.zoom.us/j/${rawId}${password ? `?pwd=${encodeURIComponent(password)}` : ''}`;
       }
+
+      const parsedDate = startTimeRaw ? parseZoomHumanDateTime(startTimeRaw, referenceDate) : undefined;
+      const startTimeIso = parsedDate && !isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : undefined;
+      const dedupKey = `${rawId}_${startTimeIso || ''}`;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+
+      results.push({
+        topic: topic || `Meeting ${rawId}`,
+        meetingId: rawId,
+        meetingNumber: rawId,
+        startTime: startTimeIso,
+        joinUrl,
+        password,
+        isUpcoming: true,
+      });
     }
-    const pwdMatch = row.match(/[?&]pwd=([a-zA-Z0-9._-]+)/i);
-    const password = pwdMatch ? pwdMatch[1] : undefined;
-
-    if (!joinUrl) {
-      joinUrl = `https://tau-ac-il.zoom.us/j/${rawId}${password ? `?pwd=${password}` : ''}`;
-    }
-
-    seenIds.add(rawId);
-    const parsedDate = startTimeRaw ? parseZoomHumanDateTime(startTimeRaw, referenceDate) : undefined;
-    const startTimeIso = parsedDate && !isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : undefined;
-
-    results.push({
-      topic: topic || `Meeting ${rawId}`,
-      meetingId: rawId,
-      meetingNumber: rawId,
-      startTime: startTimeIso,
-      joinUrl,
-      password,
-      isUpcoming: true,
-    });
   }
 
   return results;
@@ -889,6 +1188,99 @@ export function normalizeZoomStartTime(
   return date.toISOString();
 }
 
+let zoomLtiMutexTail: Promise<void> = Promise.resolve();
+
+async function withZoomLtiMutex<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = zoomLtiMutexTail;
+  let release!: () => void;
+  zoomLtiMutexTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Extracts balanced `[...]` JSON arrays from a script string that contain Zoom meeting keys,
+ * avoiding greedy cross-array regex matches.
+ */
+function extractBalancedMeetingArrays(scriptContent: string): any[][] {
+  const arrays: any[][] = [];
+  const stack: number[] = [];
+  let inString: '"' | "'" | '`' | null = null;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < scriptContent.length; i++) {
+    const ch = scriptContent[i];
+    const next = i + 1 < scriptContent.length ? scriptContent[i + 1] : '';
+
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+      continue;
+    }
+
+    if (ch === '[') {
+      stack.push(i);
+    } else if (ch === ']' && stack.length > 0) {
+      const start = stack.pop()!;
+      const candidate = scriptContent.slice(start, i + 1);
+      if (
+        /^\[\s*\{/.test(candidate) &&
+        /"(?:topic|meetingNumber|meetingId|joinUrl)"/.test(candidate)
+      ) {
+        try {
+          const parsed = JSON.parse(candidate);
+          if (Array.isArray(parsed)) {
+            arrays.push(parsed);
+          }
+        } catch {
+          // Ignore non-JSON JS array fragments
+        }
+      }
+    }
+  }
+
+  return arrays;
+}
+
 export async function scrapeZoomMeetingsWithToken(
   token: string,
   instanceId: number,
@@ -920,7 +1312,9 @@ export async function scrapeZoomMeetingsWithToken(
     }
   };
 
-  const zoomJar = jar || new CookieJar();
+  const isSharedCookieMode =
+    isBrowserEnvironment() || reqOpts.useNativeCookies === true || Boolean(reqOpts.cookieAdapter);
+  const zoomJar = !isBrowserEnvironment() && jar ? jar.clone() : (jar || new CookieJar());
   const targetCmid = cmid || instanceId;
 
   let endpoint: string | undefined;
@@ -1080,103 +1474,108 @@ export async function scrapeZoomMeetingsWithToken(
 
   // 4. If endpoint was found, POST to Zoom LTI endpoint and fetch LTI API
   if (endpoint) {
-    let zoomHtml = '';
-    try {
-      const { response: zoomRes } = await mfetchFollow(zoomJar, endpoint, {
-        ...reqOpts,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        },
-        body: ltiParams.toString(),
-      });
-      if (zoomRes.ok) {
-        zoomHtml = await zoomRes.text();
+    const targetEndpoint = endpoint;
+    const executeZoomLtiLaunch = async () => {
+      let zoomHtml = '';
+      try {
+        const { response: zoomRes } = await mfetchFollow(zoomJar, targetEndpoint, {
+          ...reqOpts,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          },
+          body: ltiParams.toString(),
+        });
+        if (zoomRes.ok) {
+          zoomHtml = await zoomRes.text();
+        }
+      } catch (postErr: any) {
+        console.warn('[ZoomScraper] POST to Zoom LTI endpoint failed:', postErr);
       }
-    } catch (postErr: any) {
-      console.warn('[ZoomScraper] POST to Zoom LTI endpoint failed:', postErr);
-    }
 
-    if (zoomHtml) {
-      // 4a. JSON blocks inside scripts
-      const jsonMatches = zoomHtml.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi);
-      for (const sm of jsonMatches) {
-        const scriptContent = sm[1];
-        const listMatches = scriptContent.match(/\[\s*\{[\s\S]*?"(?:topic|meetingNumber|meetingId|joinUrl)"[\s\S]*?\}\s*\]/g);
-        if (listMatches) {
-          for (const lm of listMatches) {
-            try {
-              const parsed = JSON.parse(lm);
-              if (Array.isArray(parsed)) {
-                for (const item of parsed) {
-                  const num = String(item.meetingNumber || item.meetingId || item.id || '').replace(/[\s-]/g, '');
-                  const url = item.joinUrl || item.join_url || (num ? `https://tau-ac-il.zoom.us/j/${num}` : '');
-                  if (url && isZoomJoinUrl(url, num)) {
-                    addParsedMeetings([
-                      {
-                        topic: item.topic || item.title || (num ? `Meeting ${num}` : 'Zoom Meeting'),
-                        meetingId: num,
-                        meetingNumber: num,
-                        startTime: normalizeZoomStartTime(item, true),
-                        joinUrl: url,
-                        password: item.password,
-                        isUpcoming: true,
-                      },
-                    ]);
-                  }
-                }
+      if (zoomHtml) {
+        // 4a. JSON blocks inside scripts
+        const jsonMatches = zoomHtml.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi);
+        for (const sm of jsonMatches) {
+          const parsedArrays = extractBalancedMeetingArrays(sm[1]);
+          for (const parsed of parsedArrays) {
+            for (const item of parsed) {
+              if (!item || typeof item !== 'object') continue;
+              const num = String(item.meetingNumber || item.meetingId || item.id || '').replace(/[\s-]/g, '');
+              const url = item.joinUrl || item.join_url || (num ? `https://tau-ac-il.zoom.us/j/${num}` : '');
+              if (url && isZoomJoinUrl(url, num)) {
+                addParsedMeetings([
+                  {
+                    topic: item.topic || item.title || (num ? `Meeting ${num}` : 'Zoom Meeting'),
+                    meetingId: num,
+                    meetingNumber: num,
+                    startTime: normalizeZoomStartTime(item, true),
+                    joinUrl: url,
+                    password: item.password,
+                    isUpcoming: true,
+                  },
+                ]);
               }
-            } catch (_) {}
+            }
           }
         }
-      }
 
-      // 4b. Table rows from Zoom HTML
-      const zoomTableMeetings = extractZoomMeetingsFromHtml(zoomHtml);
-      if (zoomTableMeetings.length > 0) {
-        addParsedMeetings(zoomTableMeetings);
-      }
-
-      // 4c. Embedded Zoom links
-      const embeddedLinks = extractZoomLinksFromHtml(zoomHtml);
-      for (const el of embeddedLinks) {
-        const parsed = parseZoomUrl(el.url);
-        if (isZoomJoinUrl(parsed.meetingUrl, parsed.meetingNumber)) {
-          addParsedMeetings([
-            {
-              topic: el.title || (parsed.meetingNumber ? `Meeting ${parsed.meetingNumber}` : 'Zoom Meeting'),
-              meetingId: parsed.meetingNumber || '',
-              meetingNumber: parsed.meetingNumber || '',
-              joinUrl: parsed.meetingUrl,
-              password: parsed.password,
-              isUpcoming: true,
-            },
-          ]);
+        // 4b. Table rows from Zoom HTML
+        const zoomTableMeetings = extractZoomMeetingsFromHtml(zoomHtml);
+        if (zoomTableMeetings.length > 0) {
+          addParsedMeetings(zoomTableMeetings);
         }
-      }
 
-      // 4d. Zoom LTI Rich API calls
-      const appConf = parseAppConf(zoomHtml);
-      const ajaxHeaders: Record<string, string> = {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        Accept: 'application/json, text/plain, */*',
-      };
-      if (appConf?.ajaxHeaders) {
-        for (const h of appConf.ajaxHeaders) {
-          ajaxHeaders[h.key] = h.value;
+        // 4c. Embedded Zoom links
+        const embeddedLinks = extractZoomLinksFromHtml(zoomHtml);
+        for (const el of embeddedLinks) {
+          const parsed = parseZoomUrl(el.url);
+          if (isZoomJoinUrl(parsed.meetingUrl, parsed.meetingNumber)) {
+            addParsedMeetings([
+              {
+                topic: el.title || (parsed.meetingNumber ? `Meeting ${parsed.meetingNumber}` : 'Zoom Meeting'),
+                meetingId: parsed.meetingNumber || '',
+                meetingNumber: parsed.meetingNumber || '',
+                joinUrl: parsed.meetingUrl,
+                password: parsed.password,
+                isUpcoming: true,
+              },
+            ]);
+          }
         }
-      }
 
-      const fetchLtiApi = async (apiUrl: string, isUpcoming: boolean) => {
-        try {
-          const apiRes = await mfetch(zoomJar, apiUrl, { ...reqOpts, method: 'GET', headers: ajaxHeaders });
-          if (apiRes.ok) {
-            const data = await apiRes.json();
-            if (Array.isArray(data?.result?.list)) {
-              for (const m of data.result.list) {
+        // 4d. Zoom LTI Rich API calls (with bounded pagination up to 5 pages)
+        const appConf = parseAppConf(zoomHtml);
+        const ajaxHeaders: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          Accept: 'application/json, text/plain, */*',
+        };
+        if (appConf?.ajaxHeaders) {
+          for (const h of appConf.ajaxHeaders) {
+            ajaxHeaders[h.key] = h.value;
+          }
+        }
+
+        const MAX_LTI_PAGES = 5;
+        const fetchLtiApi = async (apiUrl: string, isUpcoming: boolean) => {
+          let fetchedCount = 0;
+          let knownTotal = 0;
+          for (let page = 1; page <= MAX_LTI_PAGES; page++) {
+            try {
+              const pageUrlObj = new URL(apiUrl);
+              pageUrlObj.searchParams.set('page', String(page));
+              pageUrlObj.searchParams.set('total', String(knownTotal));
+
+              const apiRes = await mfetch(zoomJar, pageUrlObj.toString(), { ...reqOpts, method: 'GET', headers: ajaxHeaders });
+              if (!apiRes.ok) break;
+              const data = await apiRes.json();
+              const list = data?.result?.list;
+              if (!Array.isArray(list) || list.length === 0) break;
+
+              for (const m of list) {
                 const num = String(m.meetingNumber || m.meetingId || m.id || '').replace(/[\s-]/g, '');
                 const url = m.joinUrl || m.join_url || (num ? `https://tau-ac-il.zoom.us/j/${num}` : '');
                 if (url && isZoomJoinUrl(url, num)) {
@@ -1193,15 +1592,28 @@ export async function scrapeZoomMeetingsWithToken(
                   ]);
                 }
               }
+
+              fetchedCount += list.length;
+              const total = Number(data?.result?.total ?? 0);
+              if (!Number.isFinite(total) || total <= 0 || fetchedCount >= total) break;
+              knownTotal = total;
+            } catch {
+              break;
             }
           }
-        } catch (_) {}
-      };
+        };
 
-      await Promise.all([
-        fetchLtiApi('https://applications.zoom.us/api/v1/lti/rich/meeting/upComing/COURSE/all?page=1&total=0', true),
-        fetchLtiApi('https://applications.zoom.us/api/v1/lti/rich/meeting/previous/COURSE/all?page=1&total=0', false),
-      ]);
+        await Promise.all([
+          fetchLtiApi('https://applications.zoom.us/api/v1/lti/rich/meeting/upComing/COURSE/all?page=1&total=0', true),
+          fetchLtiApi('https://applications.zoom.us/api/v1/lti/rich/meeting/previous/COURSE/all?page=1&total=0', false),
+        ]);
+      }
+    };
+
+    if (isSharedCookieMode) {
+      await withZoomLtiMutex(executeZoomLtiLaunch);
+    } else {
+      await executeZoomLtiLaunch();
     }
   }
 
@@ -1270,20 +1682,26 @@ export function collapseRecurringMeetings(meetings: ZoomMeeting[], referenceDate
 
   // Sort: active/upcoming first (chronological), then undated, then past
   return result.sort((a, b) => {
-    const timeA = a.startTime ? new Date(a.startTime).getTime() : 0;
-    const timeB = b.startTime ? new Date(b.startTime).getTime() : 0;
+    const validTimeA = a.startTime ? new Date(a.startTime).getTime() : NaN;
+    const validTimeB = b.startTime ? new Date(b.startTime).getTime() : NaN;
+    const hasTimeA = !isNaN(validTimeA);
+    const hasTimeB = !isNaN(validTimeB);
 
-    const isFutureA = timeA > 0 && isActiveOrFuture(timeA);
-    const isFutureB = timeB > 0 && isActiveOrFuture(timeB);
+    const isFutureA = hasTimeA && isActiveOrFuture(validTimeA);
+    const isFutureB = hasTimeB && isActiveOrFuture(validTimeB);
 
     if (isFutureA && isFutureB) {
-      return timeA - timeB;
+      return validTimeA - validTimeB;
     }
-    if (isFutureA && !isFutureB) return -1;
-    if (!isFutureA && isFutureB) return 1;
+    if (isFutureA !== isFutureB) return isFutureA ? -1 : 1;
 
-    if (timeA && !timeB) return -1;
-    if (!timeA && timeB) return 1;
+    // Undated rooms come before past meetings
+    if (!hasTimeA && hasTimeB) return -1;
+    if (hasTimeA && !hasTimeB) return 1;
+
+    if (hasTimeA && hasTimeB && validTimeA !== validTimeB) {
+      return validTimeB - validTimeA;
+    }
 
     return (a.title || '').localeCompare(b.title || '');
   });

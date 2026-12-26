@@ -327,6 +327,37 @@ describe('Mobile Foundation Slice (F1)', () => {
       expect(getPreference('theme_time_day_end')).toBe('19');
     });
 
+    it('preserves migration flags on logout and does not duplicate Zoom meetings across partial/content-failed saves', () => {
+      setPreference('migrated_zoom_unique_v2', '1');
+      setPreference('migrated_assignments_v2', '1');
+
+      saveTrackedCourses([{ moodle_id: 101, name: 'Algorithms', is_active: 1 }]);
+      const baseMeeting = {
+        courseId: 101,
+        courseName: 'Algorithms',
+        title: 'Lecture Zoom',
+        meetingUrl: 'https://tau-ac-il.zoom.us/j/12345',
+        sectionId: 1,
+        sectionName: 'General',
+      };
+
+      // Partial save + repeated final save with a content error on the same course must not duplicate meetings
+      saveSyncResultToDatabase({ meetings: [baseMeeting] }, { scope: 'all', activeCourseIds: [101] });
+      saveSyncResultToDatabase(
+        {
+          meetings: [baseMeeting],
+          errors: [{ context: 'Course 101 content', message: 'failed course 101' }],
+          syncedAt: '2026-12-26T00:00:00.000Z',
+        },
+        { scope: 'all', activeCourseIds: [101], syncedCourseIds: [101] }
+      );
+      expect(getMeetings(101)).toHaveLength(1);
+
+      clearUserTablesOnLogout();
+      expect(getPreference('migrated_zoom_unique_v2')).toBe('1');
+      expect(getPreference('migrated_assignments_v2')).toBe('1');
+    });
+
     it('works safely when Platform.OS === "web"', () => {
       const originalOs = Platform.OS;
       Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
@@ -525,6 +556,215 @@ describe('Mobile Foundation Slice (F1)', () => {
       expect(getPreference('user_fullname')).toBeNull();
       expect(getPreference('theme')).toBe('coffee');
       expect(getPreference('language')).toBe('en');
+    });
+
+    it('rejects untrusted SAML init form action hosts and trips credential breaker on ACCOUNT_LOCKED / PASSWORD_EXPIRED', async () => {
+      await saveCredentials('alice', '123456782', 'secret');
+      (globalThis as any).fetch = jest.fn().mockImplementation(async (url: string) => {
+        const u = String(url);
+        if (u.includes('launch.php')) {
+          return { status: 200, ok: true, headers: new Headers(), text: async () => '<html>No scheme</html>' };
+        }
+        if (u.includes('login/index.php')) {
+          return {
+            status: 302,
+            ok: false,
+            headers: new Headers({ location: 'https://nidp.tau.ac.il/nidp/saml2/sso' }),
+            text: async () => '',
+          };
+        }
+        if (u.includes('nidp.tau.ac.il')) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            text: async () =>
+              '<form action="https://evil.example.com/steal?a=1&amp;b=2"><input type="hidden" name="option" value="credential" /></form>',
+          };
+        }
+        return { status: 200, ok: true, headers: new Headers(), text: async () => '' };
+      });
+
+      await expect(loginTauSso('alice', '123456782', 'secret')).rejects.toThrow(
+        'SSO_TOKEN_EXTRACTION_FAILED'
+      );
+
+      // Verify ACCOUNT_LOCKED trips credential breaker via SAML login
+      (globalThis as any).fetch = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        const bodyStr = String(init?.body || '');
+        if (u.includes('launch.php')) {
+          return { status: 200, ok: true, headers: new Headers(), text: async () => '<html>No scheme</html>' };
+        }
+        if (u.includes('login/index.php')) {
+          return {
+            status: 302,
+            ok: false,
+            headers: new Headers({ location: 'https://nidp.tau.ac.il/nidp/saml2/sso' }),
+            text: async () => '',
+          };
+        }
+        if (u.includes('nidp.tau.ac.il')) {
+          if (bodyStr.includes('Ecom_User_ID')) {
+            return {
+              status: 200,
+              ok: true,
+              headers: new Headers(),
+              text: async () => '{"isError":true,"errorCode":"ACCOUNT_LOCKED"}',
+            };
+          }
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            text: async () =>
+              '<form action="/nidp/saml2/sso?sid=0&amp;step=1"><input type="hidden" name="option" value="credential" /></form>',
+          };
+        }
+        return { status: 200, ok: true, headers: new Headers(), text: async () => '' };
+      });
+
+      await expect(loginTauSso('alice', '123456782', 'secret')).rejects.toThrow('ACCOUNT_LOCKED');
+    });
+  });
+
+  describe('fileDownloadService.ts & googleTasks.ts hardening', () => {
+    it('serves locally cached files without calling getStoredToken and clears cache cleanly', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const originalOs = Platform.OS;
+        Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+        try {
+          const getStoredTokenMock = jest.fn(async () => {
+            throw new Error('Should not require token for cached file');
+          });
+          const shareAsyncMock = jest.fn(async () => {});
+          const deleteDirMock = jest.fn();
+
+          jest.doMock('@/services/auth', () => ({
+            getStoredToken: getStoredTokenMock,
+            renewTokenSilently: jest.fn(async () => null),
+          }));
+          jest.doMock('expo-sharing', () => ({
+            isAvailableAsync: jest.fn(async () => true),
+            shareAsync: shareAsyncMock,
+          }));
+          jest.doMock('expo-file-system', () => {
+            class MockDirectory {
+              exists = true;
+              create() {}
+              delete = deleteDirMock;
+            }
+            class MockFile {
+              exists = true;
+              size = 2048;
+              uri = 'file:///cache/noodle-files/hash/lecture.pdf';
+            }
+            return {
+              Paths: { cache: 'file:///cache', document: 'file:///doc' },
+              Directory: MockDirectory,
+              File: MockFile,
+              FileMode: { ReadOnly: 0, WriteOnly: 1 },
+            };
+          });
+          jest.doMock('expo-file-system/legacy', () => ({}));
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const fds = require('@/services/fileDownloadService');
+          const res = await fds.openMoodleFile({
+            file_name: 'lecture.pdf',
+            file_url: 'https://moodle.tau.ac.il/pluginfile.php/123/mod_resource/content/1/lecture.pdf',
+          });
+          expect(res.success).toBe(true);
+          expect(getStoredTokenMock).not.toHaveBeenCalled();
+          expect(shareAsyncMock).toHaveBeenCalledTimes(1);
+          expect(fds.isFileCachedLocally('lecture.pdf', 'https://moodle.tau.ac.il/pluginfile.php/123/mod_resource/content/1/lecture.pdf')).toBe(true);
+
+          await fds.clearFileDownloadCache();
+          expect(deleteDirMock).toHaveBeenCalledTimes(1);
+        } finally {
+          Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+        }
+      });
+    });
+
+    it('migrates google_tasks_client_secret to secure store, clears tokens on invalid_grant, and clears syncErrors on 401 retry', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const originalOs = Platform.OS;
+        Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+        try {
+          const prefs = new Map<string, string>([
+            ['google_tasks_enabled', 'true'],
+            ['google_tasks_client_secret', 'legacy-secret-123'],
+          ]);
+          const secureMap = new Map<string, string>([
+            ['google_access_token', 'expired-access-tok'],
+            ['google_refresh_token', 'refresh-tok-1'],
+          ]);
+
+          jest.doMock('@/services/database', () => ({
+            getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+            setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+            removePreference: jest.fn((k: string) => prefs.delete(k)),
+            getDb: jest.fn(() => ({ getAllSync: () => [] })),
+          }));
+          jest.doMock('expo-secure-store', () => ({
+            getItemAsync: jest.fn(async (k: string) => secureMap.get(k) ?? null),
+            setItemAsync: jest.fn(async (k: string, v: string) => {
+              secureMap.set(k, v);
+            }),
+            deleteItemAsync: jest.fn(async (k: string) => {
+              secureMap.delete(k);
+            }),
+          }));
+          jest.doMock('expo-web-browser', () => ({ openAuthSessionAsync: jest.fn() }));
+          jest.doMock('expo-linking', () => ({ createURL: jest.fn(() => 'noodle://oauth2redirect') }));
+
+          const getOrCreateTaskListMock = jest
+            .fn()
+            .mockImplementationOnce(async (_tok: string, _name: string, onErr: (e: string) => void) => {
+              onErr('401 Unauthorized');
+              throw new Error('401 Unauthorized');
+            })
+            .mockImplementationOnce(async () => 'list-id-1');
+          const syncAssignmentsMock = jest.fn(async () => ({ syncedCount: 2, errors: [] }));
+
+          jest.doMock('@tautracker/moodle-client', () => {
+            const actual = jest.requireActual('@tautracker/moodle-client');
+            return {
+              ...actual,
+              getOrCreateTaskList: getOrCreateTaskListMock,
+              syncAssignmentsToGoogleTasks: syncAssignmentsMock,
+            };
+          });
+
+          (globalThis as any).fetch = jest
+            .fn()
+            .mockResolvedValueOnce({
+              ok: true,
+              json: async () => ({ access_token: 'fresh-access-tok' }),
+            })
+            .mockResolvedValueOnce({
+              ok: false,
+              json: async () => ({ error: 'invalid_grant' }),
+            });
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const gt = require('@/services/googleTasks');
+          const res = await gt.performGoogleTasksSync([]);
+          expect(res).toEqual({ success: true, message: 'Synced 2 tasks successfully.' });
+          // Migrated secret from SQLite pref to SecureStore
+          expect(secureMap.get('google_tasks_client_secret')).toBe('legacy-secret-123');
+          expect(prefs.has('google_tasks_client_secret')).toBe(false);
+
+          // invalid_grant clears stored Google tokens
+          const failedRefresh = await gt.refreshGoogleAccessToken();
+          expect(failedRefresh).toBeNull();
+          expect(secureMap.has('google_access_token')).toBe(false);
+          expect(secureMap.has('google_refresh_token')).toBe(false);
+        } finally {
+          Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+        }
+      });
     });
   });
 });

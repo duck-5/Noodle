@@ -1,8 +1,7 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
-  PanResponder,
   Platform,
   ScrollView,
   StyleSheet,
@@ -25,6 +24,7 @@ export interface ColorPalettePickerModalProps {
   visible: boolean;
   initialColor: string;
   courseName?: string;
+  inlineOverlay?: boolean;
   onSelectColor: (hex: string) => void;
   onClose: () => void;
 }
@@ -147,6 +147,7 @@ export function ColorPalettePickerModal({
   visible,
   initialColor,
   courseName,
+  inlineOverlay = false,
   onSelectColor,
   onClose,
 }: ColorPalettePickerModalProps) {
@@ -160,6 +161,7 @@ export function ColorPalettePickerModal({
     normalizeHex(initialColor) ?? COURSE_COLOR_PALETTE[0] ?? '#E58C7A';
 
   const [hsv, setHsv] = useState<HsvColor>(() => hexToHsv(safeInitial));
+  const hsvRef = useRef<HsvColor>(hsv);
   const [hexInput, setHexInput] = useState<string>(safeInitial);
   const [prevVisible, setPrevVisible] = useState<boolean>(false);
   const [svSize, setSvSize] = useState<{ w: number; h: number }>({ w: 280, h: 170 });
@@ -176,6 +178,10 @@ export function ColorPalettePickerModal({
     }
   }
 
+  useEffect(() => {
+    hsvRef.current = hsv;
+  }, [hsv]);
+
   const selectedHex = useMemo(
     () => hsvToHex(hsv.h, hsv.s, hsv.v),
     [hsv.h, hsv.s, hsv.v]
@@ -186,60 +192,33 @@ export function ColorPalettePickerModal({
     [selectedHex]
   );
 
-  const svPanResponder = useMemo(() => {
-    const applySvFromEvent = (evt: { nativeEvent: { locationX?: number; locationY?: number } }) => {
-      if (svSize.w <= 0 || svSize.h <= 0) return;
-      const x = clamp(evt.nativeEvent.locationX ?? svSize.w * 0.5, 0, svSize.w);
-      const y = clamp(evt.nativeEvent.locationY ?? svSize.h * 0.5, 0, svSize.h);
-      const nextS = clamp(x / svSize.w, 0, 1);
-      const nextV = clamp(1 - y / svSize.h, 0, 1);
-      setHsv((prev) => {
-        const next: HsvColor = { h: prev.h, s: nextS, v: nextV };
-        setHexInput(hsvToHex(next.h, next.s, next.v));
-        return next;
-      });
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (evt) => {
-        applySvFromEvent(evt);
-      },
-      onPanResponderMove: (evt) => {
-        applySvFromEvent(evt);
-      },
-    });
-  }, [svSize.h, svSize.w]);
+  const applySvFromEvent = (evt: { nativeEvent: { locationX?: number; locationY?: number } }) => {
+    if (svSize.w <= 0 || svSize.h <= 0) return;
+    const x = clamp(evt.nativeEvent.locationX ?? svSize.w * 0.5, 0, svSize.w);
+    const y = clamp(evt.nativeEvent.locationY ?? svSize.h * 0.5, 0, svSize.h);
+    const nextS = clamp(x / svSize.w, 0, 1);
+    const nextV = clamp(1 - y / svSize.h, 0, 1);
+    const next: HsvColor = { h: hsvRef.current.h, s: nextS, v: nextV };
+    hsvRef.current = next;
+    setHsv(next);
+    setHexInput(hsvToHex(next.h, next.s, next.v));
+  };
 
-  const huePanResponder = useMemo(() => {
-    const applyHueFromEvent = (evt: { nativeEvent: { locationX?: number } }) => {
-      if (hueWidth <= 0) return;
-      const x = clamp(evt.nativeEvent.locationX ?? hueWidth * 0.5, 0, hueWidth);
-      const nextH = clamp(x / hueWidth, 0, 0.9999) * 360;
-      setHsv((prev) => {
-        const next: HsvColor = { h: nextH, s: prev.s, v: prev.v };
-        setHexInput(hsvToHex(next.h, next.s, next.v));
-        return next;
-      });
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (evt) => {
-        applyHueFromEvent(evt);
-      },
-      onPanResponderMove: (evt) => {
-        applyHueFromEvent(evt);
-      },
-    });
-  }, [hueWidth]);
+  const applyHueFromEvent = (evt: { nativeEvent: { locationX?: number } }) => {
+    if (hueWidth <= 0) return;
+    const x = clamp(evt.nativeEvent.locationX ?? hueWidth * 0.5, 0, hueWidth);
+    const nextH = clamp(x / hueWidth, 0, 0.9999) * 360;
+    const next: HsvColor = { h: nextH, s: hsvRef.current.s, v: hsvRef.current.v };
+    hsvRef.current = next;
+    setHsv(next);
+    setHexInput(hsvToHex(next.h, next.s, next.v));
+  };
 
   const applyHexSelection = (hex: string) => {
     const normalized = normalizeHex(hex);
     if (!normalized) return;
     const nextHsv = hexToHsv(normalized);
+    hsvRef.current = nextHsv;
     setHsv(nextHsv);
     setHexInput(normalized);
   };
@@ -249,6 +228,7 @@ export function ColorPalettePickerModal({
     const normalized = normalizeHex(txt);
     if (normalized) {
       const nextHsv = hexToHsv(normalized);
+      hsvRef.current = nextHsv;
       setHsv(nextHsv);
     }
   };
@@ -278,17 +258,11 @@ export function ColorPalettePickerModal({
     Math.max(0, hueWidth - 22)
   );
 
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="fade"
-      onRequestClose={onClose}
+  const content = (
+    <KeyboardAvoidingView
+      style={styles.backdrop}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
-      <KeyboardAvoidingView
-        style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      >
         <View
           style={[
             styles.card,
@@ -386,7 +360,11 @@ export function ColorPalettePickerModal({
                 }
               }}
               style={[styles.svCanvas, { borderColor: theme.border }]}
-              {...svPanResponder.panHandlers}
+              onStartShouldSetResponder={() => true}
+              onMoveShouldSetResponder={() => true}
+              onResponderTerminationRequest={() => false}
+              onResponderGrant={applySvFromEvent}
+              onResponderMove={applySvFromEvent}
             >
               <Svg pointerEvents="none" width="100%" height="100%">
                 <Defs>
@@ -424,7 +402,11 @@ export function ColorPalettePickerModal({
                 if (w > 0) setHueWidth(w);
               }}
               style={[styles.hueBar, { borderColor: theme.border }]}
-              {...huePanResponder.panHandlers}
+              onStartShouldSetResponder={() => true}
+              onMoveShouldSetResponder={() => true}
+              onResponderTerminationRequest={() => false}
+              onResponderGrant={applyHueFromEvent}
+              onResponderMove={applyHueFromEvent}
             >
               <Svg pointerEvents="none" width="100%" height="100%">
                 <Defs>
@@ -552,11 +534,34 @@ export function ColorPalettePickerModal({
           </View>
         </View>
       </KeyboardAvoidingView>
+  );
+
+  if (inlineOverlay) {
+    if (!visible) return null;
+    return (
+      <View style={[StyleSheet.absoluteFill, styles.inlineOverlayRoot]}>
+        {content}
+      </View>
+    );
+  }
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
+      {content}
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
+  inlineOverlayRoot: {
+    zIndex: 50,
+    elevation: 20,
+  },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.54)',

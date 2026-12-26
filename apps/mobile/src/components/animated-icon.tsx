@@ -1,5 +1,5 @@
 import { Image } from 'expo-image';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { Easing, Keyframe } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -8,39 +8,46 @@ import { usePreferences } from '@/hooks/use-preferences';
 const INITIAL_SCALE_FACTOR = Dimensions.get('screen').height / 90;
 const DURATION = 600;
 
+const splashKeyframe = new Keyframe({
+  0: {
+    transform: [{ scale: INITIAL_SCALE_FACTOR }],
+    opacity: 1,
+  },
+  20: {
+    opacity: 1,
+  },
+  70: {
+    opacity: 0,
+    easing: Easing.elastic(0.7),
+  },
+  100: {
+    opacity: 0,
+    transform: [{ scale: 1 }],
+    easing: Easing.elastic(0.7),
+  },
+});
+
 export function AnimatedSplashOverlay() {
   const [visible, setVisible] = useState(true);
   const { theme } = usePreferences();
   const bgColor = theme?.background || '#FAF5EB';
 
-  if (!visible) return null;
+  useEffect(() => {
+    if (!visible) return;
+    const timer = setTimeout(() => {
+      setVisible(false);
+    }, DURATION + 400);
+    return () => clearTimeout(timer);
+  }, [visible]);
 
-  const splashKeyframe = new Keyframe({
-    0: {
-      transform: [{ scale: INITIAL_SCALE_FACTOR }],
-      opacity: 1,
-    },
-    20: {
-      opacity: 1,
-    },
-    70: {
-      opacity: 0,
-      easing: Easing.elastic(0.7),
-    },
-    100: {
-      opacity: 0,
-      transform: [{ scale: 1 }],
-      easing: Easing.elastic(0.7),
-    },
-  });
+  if (!visible) return null;
 
   return (
     <Animated.View
-      entering={splashKeyframe.duration(DURATION).withCallback((finished) => {
+      pointerEvents="none"
+      entering={splashKeyframe.duration(DURATION).withCallback(() => {
         'worklet';
-        if (finished) {
-          scheduleOnRN(setVisible, false);
-        }
+        scheduleOnRN(setVisible, false);
       })}
       style={[styles.backgroundSolidColor, { backgroundColor: bgColor }]}
     />

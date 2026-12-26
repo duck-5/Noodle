@@ -30,12 +30,17 @@ export default defineConfig(({ mode }) => {
             manifest.browser_specific_settings = {
               gecko: {
                 id: 'noodle@tau',
-                strict_min_version: '109.0',
+                strict_min_version: '113.0',
                 data_collection_permissions: {
                   required: ['none']
                 }
               }
             };
+            manifest.options_ui = {
+              page: manifest.options_page || 'options.html',
+              open_in_tab: true,
+            };
+            delete manifest.options_page;
             if (manifest.background && manifest.background.service_worker) {
                manifest.background.scripts = [manifest.background.service_worker];
                delete manifest.background.service_worker;

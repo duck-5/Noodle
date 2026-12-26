@@ -115,7 +115,9 @@ export function LocalFsSettingsSection({
       const res = await provider.selectRootDirectory(isFsa ? undefined : subfolderInput);
       if (!res.success) return false;
 
-      if (previousLabel && previousLabel !== res.displayPath) {
+      const folderChanged =
+        res.changed ?? Boolean(previousLabel && previousLabel !== res.displayPath);
+      if (folderChanged) {
         await resetLocalFsFolderOnBackground();
       }
       const nextCfg = await setLocalFsConfig({
@@ -329,7 +331,7 @@ export function LocalFsSettingsSection({
 
       <div className="toggle-row">
         <div>
-          <div style={{ display: 'flex-row' }}>
+          <div style={{ display: 'flex', alignItems: 'center' }}>
             <span className="toggle-label">{t('local_fs_enable_label')}</span>
             <span className="badge-beta" style={{ marginInlineStart: '0.5rem' }}>
               {lang === 'he' ? 'נסיוני' : 'EXPERIMENTAL'}

@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
 import { getOrCreateTaskList, syncAssignmentsToGoogleTasks, Assignment } from '@tautracker/moodle-client';
-import { getPreference, getDb } from './database';
+import { getPreference, getDb, removePreference } from './database';
 
 export const DEFAULT_GOOGLE_CLIENT_ID = '510394355212-opk74l9lv3e44sv3m1c1u96ocsdn1n0j.apps.googleusercontent.com';
 export const CHROME_EXTENSION_CLIENT_ID = '510394355212-0e3ums7pu5raagej4gg14nrkt9o06m78.apps.googleusercontent.com';
@@ -176,9 +176,10 @@ function base64Url(bytes: Uint8Array): string {
 function generateCodeVerifier(length = 64): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
   let result = '';
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
     const randomBytes = new Uint8Array(length);
-    crypto.getRandomValues(randomBytes);
+    cryptoObj.getRandomValues(randomBytes);
     for (let i = 0; i < length; i++) {
       result += chars[randomBytes[i] % chars.length];
     }
@@ -188,6 +189,37 @@ function generateCodeVerifier(length = 64): string {
     }
   }
   return result;
+}
+
+const GOOGLE_CLIENT_SECRET_KEY = 'google_tasks_client_secret';
+
+export async function getGoogleClientSecret(): Promise<string | null> {
+  const secureVal = await readSecureItem(GOOGLE_CLIENT_SECRET_KEY);
+  if (secureVal && secureVal.trim()) {
+    return secureVal.trim();
+  }
+  const legacyPref = getPreference(GOOGLE_CLIENT_SECRET_KEY);
+  if (legacyPref && legacyPref.trim()) {
+    const trimmed = legacyPref.trim();
+    await writeSecureItem(GOOGLE_CLIENT_SECRET_KEY, trimmed);
+    try {
+      removePreference(GOOGLE_CLIENT_SECRET_KEY);
+    } catch {
+      // Ignore cleanup error
+    }
+    return trimmed;
+  }
+  return null;
+}
+
+export async function setGoogleClientSecret(secret: string | null): Promise<void> {
+  const trimmed = secret ? secret.trim() : '';
+  await writeSecureItem(GOOGLE_CLIENT_SECRET_KEY, trimmed || null);
+  try {
+    removePreference(GOOGLE_CLIENT_SECRET_KEY);
+  } catch {
+    // Ignore cleanup error
+  }
 }
 
 export async function getGoogleAccessToken(): Promise<string | null> {
@@ -212,7 +244,7 @@ export async function refreshGoogleAccessToken(): Promise<string | null> {
     if (!refreshToken) return null;
 
     const clientId = getPreference('google_tasks_client_id') || DEFAULT_GOOGLE_CLIENT_ID;
-    const clientSecret = getPreference('google_tasks_client_secret') || '';
+    const clientSecret = (await getGoogleClientSecret()) || '';
 
     const bodyParams: Record<string, string> = {
       client_id: clientId,
@@ -238,6 +270,10 @@ export async function refreshGoogleAccessToken(): Promise<string | null> {
         await setGoogleRefreshToken(data.refresh_token);
       }
       return data.access_token;
+    }
+    if (data.error === 'invalid_grant') {
+      await setGoogleAccessToken(null);
+      await setGoogleRefreshToken(null);
     }
     console.warn('refreshGoogleAccessToken failed:', data);
     return null;
@@ -274,7 +310,7 @@ export async function authenticateGoogleOAuth(
 ): Promise<{ success: boolean; token?: string; error?: string }> {
   try {
     const clientId = customClientId?.trim() || getPreference('google_tasks_client_id') || DEFAULT_GOOGLE_CLIENT_ID;
-    const clientSecret = customClientSecret?.trim() || getPreference('google_tasks_client_secret') || '';
+    const clientSecret = customClientSecret?.trim() || (await getGoogleClientSecret()) || '';
     const redirectUrl = getEffectiveRedirectUri(clientId);
 
     const isExtensionClient = clientId === CHROME_EXTENSION_CLIENT_ID;
@@ -458,6 +494,7 @@ export async function performGoogleTasksSync(
           const refreshedToken = await refreshGoogleAccessToken();
           if (refreshedToken) {
             accessToken = refreshedToken;
+            syncErrors.length = 0;
             listId = await getOrCreateTaskList(accessToken, listName, (e: string) => {
               syncErrors.push(e);
             });

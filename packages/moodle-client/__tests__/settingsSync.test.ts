@@ -174,6 +174,63 @@ describe('Category 9: Cross-Device Settings Sync (Moodle Calendar)', () => {
       await expect(strategy.saveNoodleSettings('{}')).rejects.toThrow('Invalid token');
       expect(callOrder).toEqual(['get', 'create']);
     });
+
+    it('passes moodlewssettingfilter=false, decodes HTML entities cleanly, preserves <...> inside JSON, and throws on malformed JSON', async () => {
+      const seenUrls: string[] = [];
+      let descriptionPayload =
+        '{&quot;note&quot;:{&quot;value&quot;:&quot;x &#039;a&#039; &#039;b&#039; &lt;y&gt; &amp; <tag>&quot;,&quot;updatedAt&quot;:1,&quot;deviceId&quot;:&quot;d1&quot;}}';
+
+      const customFetch = jest.fn(async (url: RequestInfo | URL) => {
+        const urlStr = String(url);
+        seenUrls.push(urlStr);
+        return {
+          ok: true,
+          headers: new Headers(),
+          json: async () => ({
+            events: [
+              {
+                id: 55,
+                name: 'NOODLE_SYNC_DATA',
+                description: descriptionPayload,
+              },
+            ],
+          }),
+        } as unknown as Response;
+      });
+
+      const strategy = new RestMoodleStrategy({
+        baseUrl: 'https://moodle.tau.ac.il',
+        token: 'tok',
+        fetch: customFetch as any,
+      });
+
+      const loaded = await strategy.loadNoodleSettings();
+      expect(seenUrls[0]).toContain('moodlewssettingfilter=false');
+      expect(loaded.note.value).toBe("x 'a' 'b' <y> & <tag>");
+
+      // Wrapped in HTML paragraph without leading '{'
+      descriptionPayload = '<p>{"theme":{"value":"coffee","updatedAt":2,"deviceId":"d2"}}</p>';
+      const loadedWrapped = await strategy.loadNoodleSettings();
+      expect(loadedWrapped.theme.value).toBe('coffee');
+
+      // Malformed JSON must throw so SettingsSyncManager.sync() does not overwrite remote settings
+      descriptionPayload = '{broken json';
+      await expect(strategy.loadNoodleSettings()).rejects.toThrow();
+
+      const local: SharedSettings = {
+        theme: { value: 'dark', updatedAt: 1000, deviceId: 'device_chrome_1' },
+      };
+      const realManager = new SettingsSyncManager(
+        new MoodleClient('tok', 'https://moodle.tau.ac.il', {
+          strategies: [strategy],
+          devMode: false,
+        }),
+        'device_chrome_1'
+      );
+      await expect(realManager.sync(local)).rejects.toThrow();
+      expect(customFetch).toHaveBeenCalledTimes(4);
+      expect(seenUrls.some((u) => u.includes('core_calendar_create_calendar_events'))).toBe(false);
+    });
   });
   describe('TC-UI-06: Theme-by-Time Calculation (getEffectiveTheme)', () => {
     it('should return static themes directly', () => {

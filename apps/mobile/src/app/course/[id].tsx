@@ -50,6 +50,7 @@ import {
 } from '@tautracker/moodle-client';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
 import { MoodleFileRow } from '@/components/MoodleFileRow';
+import { RtlHorizontalScrollView } from '@/components/RtlHorizontalScrollView';
 import {
   AnnouncementIcon,
   CheckIcon,
@@ -2521,13 +2522,9 @@ export default function CourseDetailScreen() {
               { backgroundColor: theme.backgroundElement, borderColor: theme.border },
             ]}
           >
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[
-                styles.chipStripContent,
-                { flexDirection: rowDir },
-              ]}
+            <RtlHorizontalScrollView
+              isRtl={isRtl}
+              contentContainerStyle={styles.chipStripContent}
             >
               <Pressable
                 onPress={() => {
@@ -2624,7 +2621,7 @@ export default function CourseDetailScreen() {
                   </Pressable>
                 );
               })}
-            </ScrollView>
+            </RtlHorizontalScrollView>
 
             {/* Level 1 Subsection Strip (shown when active top section has children) */}
             {activeTopSectionId !== null && visibleSubSections.length > 0 ? (
@@ -2644,13 +2641,9 @@ export default function CourseDetailScreen() {
                 ) : (
                   <ChevronRightIcon size={14} color={theme.textSecondary} />
                 )}
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={[
-                    styles.chipStripContent,
-                    { flexDirection: rowDir },
-                  ]}
+                <RtlHorizontalScrollView
+                  isRtl={isRtl}
+                  contentContainerStyle={styles.chipStripContent}
                 >
                   <Pressable
                     onPress={() => setActiveSubSectionId(null)}
@@ -2704,7 +2697,7 @@ export default function CourseDetailScreen() {
                       </Pressable>
                     );
                   })}
-                </ScrollView>
+                </RtlHorizontalScrollView>
               </View>
             ) : null}
           </View>

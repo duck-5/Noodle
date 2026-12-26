@@ -1,9 +1,26 @@
 document.addEventListener('DOMContentLoaded', () => {
   const LANDING_URL = 'https://noodle.mantin.dev/';
 
+  function safeStorageGet(key, fallback = null) {
+    try {
+      const value = localStorage.getItem(key);
+      return value === null ? fallback : value;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function safeStorageSet(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Ignore storage errors in privacy-restricted browsers or sandboxed iframes
+    }
+  }
+
   // 1. Theme Switcher (Noodle & Coffee)
   const themeBtns = document.querySelectorAll('.theme-btn');
-  let savedTheme = localStorage.getItem('noodle-landing-theme') || 'light';
+  let savedTheme = safeStorageGet('noodle-landing-theme', 'light') || 'light';
   if (savedTheme !== 'coffee') {
     savedTheme = 'light';
   }
@@ -21,7 +38,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (theme === 'coffee') {
       document.body.classList.add('theme-coffee');
     }
-    localStorage.setItem('noodle-landing-theme', theme === 'coffee' ? 'coffee' : 'light');
+    safeStorageSet('noodle-landing-theme', theme === 'coffee' ? 'coffee' : 'light');
 
     themeBtns.forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-theme') === (theme === 'coffee' ? 'coffee' : 'light'));
@@ -288,13 +305,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const langToggleBtn = document.getElementById('lang-toggle');
   const mobileWhatsappBtn = document.getElementById('mobile-whatsapp-btn');
-  let currentLang = localStorage.getItem('noodle-landing-lang') === 'he' ? 'he' : 'en';
+  let currentLang = safeStorageGet('noodle-landing-lang') === 'he' ? 'he' : 'en';
 
   function applyLanguage(lang) {
     currentLang = lang === 'he' ? 'he' : 'en';
     document.documentElement.lang = currentLang;
     document.documentElement.dir = currentLang === 'he' ? 'rtl' : 'ltr';
-    localStorage.setItem('noodle-landing-lang', currentLang);
+    safeStorageSet('noodle-landing-lang', currentLang);
 
     document.querySelectorAll('[data-i18n]').forEach((el) => {
       const key = el.getAttribute('data-i18n');

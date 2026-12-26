@@ -44,6 +44,8 @@ const PRESERVED_UI_PREFS = new Set([
   'language',
   'theme_time_day_start',
   'theme_time_day_end',
+  'migrated_zoom_unique_v2',
+  'migrated_assignments_v2',
 ]);
 
 const WEB_PREF_PREFIX = 'noodle_pref_';
@@ -493,8 +495,9 @@ export function getDb(): SQLiteTypes.SQLiteDatabase {
 
   const SQLite = loadNativeSqlite();
   if (SQLite && typeof SQLite.openDatabaseSync === 'function') {
+    let nativeDb: SQLiteTypes.SQLiteDatabase | null = null;
     try {
-      const nativeDb = SQLite.openDatabaseSync('noodle.db');
+      nativeDb = SQLite.openDatabaseSync('noodle.db');
       initDb(nativeDb);
       const sanity = nativeDb.getAllSync<{ name: string }>('PRAGMA table_info(preferences);');
       if (!Array.isArray(sanity)) {
@@ -504,6 +507,15 @@ export function getDb(): SQLiteTypes.SQLiteDatabase {
       dbInstance = nativeDb;
       return dbInstance;
     } catch (e) {
+      try {
+        (nativeDb as { closeSync?: () => void } | null)?.closeSync?.();
+      } catch {}
+      const msg = String((e as { message?: string } | null)?.message || e || '');
+      if (/SQLITE_BUSY|database is locked/i.test(msg)) {
+        usingMemoryStore = false;
+        dbInstance = null;
+        throw e;
+      }
       if (typeof jest === 'undefined') {
         console.warn('[database] Native SQLite unavailable, falling back to in-memory store:', e);
       }
@@ -522,6 +534,7 @@ function isMemoryFallbackActive(): boolean {
 
 function initDb(db: SQLiteTypes.SQLiteDatabase) {
   db.execSync(`
+    PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
@@ -750,43 +763,43 @@ function initDb(db: SQLiteTypes.SQLiteDatabase) {
     const columns = db.getAllSync<{ name: string }>('PRAGMA table_info(assignments);');
     const hasUidColumn = Array.isArray(columns) && columns.some((col) => col.name === 'uid');
     if (Array.isArray(columns) && columns.length > 0 && !hasUidColumn) {
-      db.execSync(`
-        CREATE TABLE IF NOT EXISTS assignments_v2 (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          uid TEXT UNIQUE NOT NULL,
-          moodle_assign_id INTEGER NOT NULL,
-          activity_type TEXT DEFAULT 'assign',
-          cmid INTEGER,
-          course_moodle_id INTEGER NOT NULL,
-          source_course_id INTEGER,
-          course_name TEXT,
-          name TEXT NOT NULL,
-          status TEXT DEFAULT 'Assigned',
-          deadline TEXT,
-          cutoff_date TEXT,
-          opened TEXT,
-          link TEXT,
-          grade REAL,
-          grade_max REAL,
-          last_synced TEXT,
-          attachments TEXT,
-          submitted_files TEXT,
-          time_limit_seconds INTEGER,
-          attempts_allowed INTEGER,
-          has_finished_attempt INTEGER DEFAULT 0,
-          requires_manual_completion INTEGER DEFAULT 0,
-          is_manual_completion_done INTEGER DEFAULT 0,
-          completion_tracking INTEGER,
-          is_completed INTEGER DEFAULT 0,
-          section_id INTEGER,
-          section_name TEXT,
-          feedback TEXT,
-          is_bonus INTEGER DEFAULT 0,
-          is_late_submission_box INTEGER DEFAULT 0,
-          is_hidden INTEGER DEFAULT 0
-        );
-      `);
-      try {
+      const runMigration = () => {
+        db.execSync(`
+          CREATE TABLE IF NOT EXISTS assignments_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid TEXT UNIQUE NOT NULL,
+            moodle_assign_id INTEGER NOT NULL,
+            activity_type TEXT DEFAULT 'assign',
+            cmid INTEGER,
+            course_moodle_id INTEGER NOT NULL,
+            source_course_id INTEGER,
+            course_name TEXT,
+            name TEXT NOT NULL,
+            status TEXT DEFAULT 'Assigned',
+            deadline TEXT,
+            cutoff_date TEXT,
+            opened TEXT,
+            link TEXT,
+            grade REAL,
+            grade_max REAL,
+            last_synced TEXT,
+            attachments TEXT,
+            submitted_files TEXT,
+            time_limit_seconds INTEGER,
+            attempts_allowed INTEGER,
+            has_finished_attempt INTEGER DEFAULT 0,
+            requires_manual_completion INTEGER DEFAULT 0,
+            is_manual_completion_done INTEGER DEFAULT 0,
+            completion_tracking INTEGER,
+            is_completed INTEGER DEFAULT 0,
+            section_id INTEGER,
+            section_name TEXT,
+            feedback TEXT,
+            is_bonus INTEGER DEFAULT 0,
+            is_late_submission_box INTEGER DEFAULT 0,
+            is_hidden INTEGER DEFAULT 0
+          );
+        `);
         db.execSync(`
           INSERT OR IGNORE INTO assignments_v2 (
             uid, moodle_assign_id, activity_type, cmid, course_moodle_id, course_name, name, status, deadline, opened, link, grade, grade_max, last_synced, attachments, submitted_files
@@ -810,12 +823,15 @@ function initDb(db: SQLiteTypes.SQLiteDatabase) {
             submitted_files
           FROM assignments;
         `);
-      } catch (errCopy) {
-        console.warn('assignments_v2 copy warning:', errCopy);
+        db.execSync('DROP TABLE IF EXISTS assignments;');
+        db.execSync('ALTER TABLE assignments_v2 RENAME TO assignments;');
+        db.runSync("INSERT OR REPLACE INTO preferences (key, value) VALUES ('migrated_assignments_v2', '1')");
+      };
+      if (typeof db.withTransactionSync === 'function') {
+        db.withTransactionSync(runMigration);
+      } else {
+        runMigration();
       }
-      db.execSync('DROP TABLE IF EXISTS assignments;');
-      db.execSync('ALTER TABLE assignments_v2 RENAME TO assignments;');
-      db.runSync("INSERT OR REPLACE INTO preferences (key, value) VALUES ('migrated_assignments_v2', '1')");
     }
   } catch (e) {
     console.warn('assignments_v2 migration error:', e);
@@ -1216,6 +1232,8 @@ export function saveSyncResultToDatabase(
       }
     }
 
+    const deletedMeetingCourseIds = new Set<number>();
+
     if (isMemoryFallbackActive()) {
       if (isFinalSync) {
         for (const cid of syncedCourseIds) {
@@ -1226,8 +1244,9 @@ export function saveSyncResultToDatabase(
           if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
             memTables.files = memTables.files.filter((f) => f.course_moodle_id !== cid);
           }
-          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && (!hasMeetingError || meetingCourseIds.has(cid))) {
+          if (touchFullCatalog && Array.isArray(result.meetings) && ((!contentFailed && !hasMeetingError) || meetingCourseIds.has(cid))) {
             memTables.meetings = memTables.meetings.filter((m) => m.course_moodle_id !== cid);
+            deletedMeetingCourseIds.add(cid);
           }
           if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
             memTables.course_sections = memTables.course_sections.filter((s) => s.course_moodle_id !== cid);
@@ -1303,9 +1322,15 @@ export function saveSyncResultToDatabase(
             memTables.course_staff = memTables.course_staff.filter((s) => activeKeepIds.has(s.course_id));
           }
         }
-      } else if (touchFullCatalog && meetingCourseIds.size > 0) {
-        // Partial save: still replace meetings per course so Zoom meetings never duplicate
-        memTables.meetings = memTables.meetings.filter((m) => !meetingCourseIds.has(m.course_moodle_id));
+      }
+
+      if (touchFullCatalog && meetingCourseIds.size > 0) {
+        for (const cid of meetingCourseIds) {
+          if (!deletedMeetingCourseIds.has(cid)) {
+            memTables.meetings = memTables.meetings.filter((m) => m.course_moodle_id !== cid);
+            deletedMeetingCourseIds.add(cid);
+          }
+        }
       }
 
       for (const c of (touchFullCatalog ? result.courses : undefined) || []) {
@@ -1401,9 +1426,7 @@ export function saveSyncResultToDatabase(
       }
 
       for (const m of touchFullCatalog ? uniqueMeetings : []) {
-        if (isFinalSync && !syncedCourseIds.has(m.courseId) && hasMeetingError) {
-          memTables.meetings = memTables.meetings.filter((x) => x.course_moodle_id !== m.courseId);
-        }
+        if (!deletedMeetingCourseIds.has(m.courseId)) continue;
         memTables.meetings.push({
           id: nextMemId(),
           course_moodle_id: m.courseId,
@@ -1568,8 +1591,9 @@ export function saveSyncResultToDatabase(
           if (touchFullCatalog && Array.isArray(result.files) && !contentFailed) {
             db.runSync('DELETE FROM files WHERE course_moodle_id = ?', [cid]);
           }
-          if (touchFullCatalog && Array.isArray(result.meetings) && !contentFailed && (!hasMeetingError || meetingCourseIds.has(cid))) {
+          if (touchFullCatalog && Array.isArray(result.meetings) && ((!contentFailed && !hasMeetingError) || meetingCourseIds.has(cid))) {
             db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
+            deletedMeetingCourseIds.add(cid);
           }
           if (touchFullCatalog && Array.isArray(result.sections) && !contentFailed) {
             db.runSync('DELETE FROM course_sections WHERE course_moodle_id = ?', [cid]);
@@ -1647,16 +1671,13 @@ export function saveSyncResultToDatabase(
             db.runSync(`DELETE FROM course_staff WHERE course_id NOT IN (${placeholders})`, keepArr);
           }
         }
-      } else if (touchFullCatalog && meetingCourseIds.size > 0) {
-        // Partial save: replace meetings per course so Zoom meetings never duplicate
-        for (const cid of meetingCourseIds) {
-          db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
-        }
       }
-      if (isFinalSync && touchFullCatalog && hasMeetingError && meetingCourseIds.size > 0) {
+
+      if (touchFullCatalog && meetingCourseIds.size > 0) {
         for (const cid of meetingCourseIds) {
-          if (!syncedCourseIds.has(cid)) {
+          if (!deletedMeetingCourseIds.has(cid)) {
             db.runSync('DELETE FROM meetings WHERE course_moodle_id = ?', [cid]);
+            deletedMeetingCourseIds.add(cid);
           }
         }
       }
@@ -1758,6 +1779,7 @@ export function saveSyncResultToDatabase(
       }
 
       for (const m of touchFullCatalog ? uniqueMeetings : []) {
+        if (!deletedMeetingCourseIds.has(m.courseId)) continue;
         db.runSync(
           `INSERT OR REPLACE INTO meetings
           (course_moodle_id, course_name, title, meeting_url, section_id, section_name, last_synced, start_time, meeting_number, password)
@@ -2520,7 +2542,7 @@ export function clearUserTablesOnLogout(): void {
         DELETE FROM grade_summaries;
       `);
       db.runSync(
-        `DELETE FROM preferences WHERE key NOT IN ('theme', 'language', 'theme_time_day_start', 'theme_time_day_end')`
+        `DELETE FROM preferences WHERE key NOT IN ('theme', 'language', 'theme_time_day_start', 'theme_time_day_end', 'migrated_zoom_unique_v2', 'migrated_assignments_v2')`
       );
     });
   } catch (e) {

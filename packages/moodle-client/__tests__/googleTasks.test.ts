@@ -814,5 +814,97 @@ describe('Category 8: Google Tasks Two-Way Sync Integration', () => {
       expect(postBodies.some((b) => b.notes.includes('Noodle:uid:assign:15'))).toBe(true);
       expect(postBodies.some((b) => b.notes.includes('Noodle:uid:assign:16'))).toBe(true);
     });
+
+    it('excludes hidden Google Tasks when selecting active matchedTask and deletes extra duplicate matches', async () => {
+      const assignA: Assignment = {
+        id: 801,
+        cmid: 8010,
+        courseId: 101,
+        courseName: 'מבני נתונים',
+        name: 'מטלה 5',
+        status: 'Assigned',
+        deadline: '2026-11-20T23:59:00.000Z',
+        opened: null,
+        link: 'https://moodle.tau.ac.il/mod/assign/view.php?id=8010',
+        grade: null,
+        gradeMax: 100,
+        uid: 'assign:801',
+      };
+
+      const assignB: Assignment = {
+        id: 802,
+        cmid: 8020,
+        courseId: 101,
+        courseName: 'מבני נתונים',
+        name: 'מטלה 6',
+        status: 'Assigned',
+        deadline: '2026-11-22T23:59:00.000Z',
+        opened: null,
+        link: 'https://moodle.tau.ac.il/mod/assign/view.php?id=8020',
+        grade: null,
+        gradeMax: 100,
+        uid: 'assign:802',
+      };
+
+      const existingTasks = [
+        // assignA only has a hidden (cleared) task in Google Tasks -> must NOT treat as active match; must POST new task and DELETE hidden task in Step 3
+        {
+          id: 'hidden_ghost_801',
+          title: '[מבני נתונים] מטלה 5',
+          notes: 'Noodle:assignId:801\nNoodle:uid:assign:801',
+          status: 'completed',
+          hidden: true,
+        },
+        // assignB has one hidden task AND two visible duplicate tasks -> must pick visible primary and delete extra duplicate + hidden ghost
+        {
+          id: 'hidden_ghost_802',
+          title: '[מבני נתונים] מטלה 6',
+          notes: 'Noodle:assignId:802\nNoodle:uid:assign:802',
+          status: 'completed',
+          hidden: true,
+        },
+        {
+          id: 'active_primary_802',
+          title: '[מבני נתונים] מטלה 6',
+          notes: 'Noodle:assignId:802\nNoodle:uid:assign:802',
+          status: 'needsAction',
+          due: '2026-11-22T00:00:00.000Z',
+        },
+        {
+          id: 'active_dup_802',
+          title: '[מבני נתונים] מטלה 6',
+          notes: 'Noodle:assignId:802\nNoodle:uid:assign:802',
+          status: 'needsAction',
+          due: '2026-11-22T00:00:00.000Z',
+        },
+      ];
+
+      const deletedIds: string[] = [];
+      const createdBodies: any[] = [];
+      global.fetch = jest.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes('/tasks?')) {
+          return { ok: true, json: async () => ({ items: existingTasks }) };
+        }
+        if (init?.method === 'POST') {
+          createdBodies.push(JSON.parse(String(init.body)));
+          return { ok: true, json: async () => ({ id: 'created_801' }) };
+        }
+        if (init?.method === 'DELETE') {
+          deletedIds.push(url.split('/tasks/').pop() || '');
+          return { ok: true, status: 204 };
+        }
+        return { ok: true, json: async () => ({}) };
+      });
+
+      const res = await syncAssignmentsToGoogleTasks('VALID_TOKEN', 'tasklist_123', [assignA, assignB]);
+      expect(res.errors).toHaveLength(0);
+      expect(res.syncedCount).toBe(2);
+      expect(createdBodies).toHaveLength(1);
+      expect(createdBodies[0].notes).toContain('Noodle:uid:assign:801');
+      expect(deletedIds).toContain('active_dup_802');
+      expect(deletedIds).toContain('hidden_ghost_801');
+      expect(deletedIds).toContain('hidden_ghost_802');
+      expect(deletedIds).not.toContain('active_primary_802');
+    });
   });
 });

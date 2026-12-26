@@ -130,6 +130,36 @@ describe('sessionKeepAlive shared helpers & autologin/SSO hardening', () => {
       const res = await touchMoodleWebSession({ sesskey: 'k', fetchFn: fetchMock });
       expect(res).toEqual({ alive: false, reason: 'network_error' });
     });
+
+    it('times out stalled requests via AbortController and respects caller AbortSignal', async () => {
+      const stallingFetch = jest.fn<typeof fetch>((_url, init) => {
+        if (init?.signal?.aborted) {
+          return Promise.reject(new Error('Aborted'));
+        }
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new Error('Aborted'));
+          });
+        });
+      });
+
+      const timedOut = await touchMoodleWebSession({
+        sesskey: 'k',
+        fetchFn: stallingFetch,
+        timeoutMs: 25,
+      });
+      expect(timedOut).toEqual({ alive: false, reason: 'network_error' });
+
+      const callerController = new AbortController();
+      callerController.abort();
+      const aborted = await touchMoodleWebSession({
+        sesskey: 'k',
+        fetchFn: stallingFetch,
+        timeoutMs: 10_000,
+        signal: callerController.signal,
+      });
+      expect(aborted).toEqual({ alive: false, reason: 'network_error' });
+    });
   });
 
   describe('Circuit breaker & backoff state', () => {

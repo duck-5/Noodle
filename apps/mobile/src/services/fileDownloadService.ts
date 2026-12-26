@@ -218,6 +218,37 @@ function markFileCached(cleanName: string, cacheKey: string): void {
   diskProbeCache.set(cacheKey, true);
 }
 
+export async function clearFileDownloadCache(): Promise<void> {
+  cachedKeysSet.clear();
+  cachedNamesSet.clear();
+  diskProbeCache.clear();
+
+  if (Platform.OS === 'web') return;
+  const fs = getFileSystemModule();
+  if (fs) {
+    try {
+      const cacheDir = new fs.Directory(fs.Paths.cache, CACHE_SUBDIR);
+      if (cacheDir.exists && typeof cacheDir.delete === 'function') {
+        cacheDir.delete();
+        return;
+      }
+    } catch {
+      // Fall back to legacy deleteAsync below
+    }
+  }
+  const fsLegacy = getFileSystemLegacyModule();
+  if (fsLegacy && typeof fsLegacy.deleteAsync === 'function' && fsLegacy.cacheDirectory) {
+    try {
+      const base = fsLegacy.cacheDirectory.endsWith('/')
+        ? fsLegacy.cacheDirectory
+        : `${fsLegacy.cacheDirectory}/`;
+      await fsLegacy.deleteAsync(`${base}${CACHE_SUBDIR}`, { idempotent: true });
+    } catch {
+      // Ignore cache cleanup errors
+    }
+  }
+}
+
 export function isFileCachedLocally(fileName: string, fileUrl?: string): boolean {
   if (Platform.OS === 'web') return false;
   const cleanName = sanitizeFileName(fileName);
@@ -464,15 +495,14 @@ export async function downloadMoodleFile(
       return { success: false, error: 'Invalid file URL.' };
     }
 
-    const token = await resolveActiveToken();
-    if (!token) {
-      return { success: false, error: 'Moodle token not found. Please log in again.' };
-    }
-
-    const authenticatedUrl = buildNormalizedAuthenticatedFileUrl(file.file_url, token);
     const cleanName = sanitizeFileName(file.file_name);
 
     if (Platform.OS === 'web') {
+      const token = await resolveActiveToken();
+      if (!token) {
+        return { success: false, error: 'Moodle token not found. Please log in again.' };
+      }
+      const authenticatedUrl = buildNormalizedAuthenticatedFileUrl(file.file_url, token);
       if (action === 'download' && typeof document !== 'undefined') {
         const anchor = document.createElement('a');
         anchor.href = authenticatedUrl;
@@ -492,6 +522,11 @@ export async function downloadMoodleFile(
     const sharing = getSharingModule();
 
     if (!fs) {
+      const token = await resolveActiveToken();
+      if (!token) {
+        return { success: false, error: 'Moodle token not found. Please log in again.' };
+      }
+      const authenticatedUrl = buildNormalizedAuthenticatedFileUrl(file.file_url, token);
       await Linking.openURL(authenticatedUrl);
       onProgress?.(100);
       return { success: true, uri: authenticatedUrl, fileName: cleanName };
@@ -674,10 +709,15 @@ export async function downloadMoodleFile(
       };
     };
 
-    // If already cached locally with positive size, perform requested action immediately
+    // If already cached locally with positive size, perform requested action immediately (offline-safe)
     if (targetFile.exists && targetFile.size > 0) {
       markFileCached(cleanName, cacheKey);
       return await handleLocalUri(targetFile.uri);
+    }
+
+    const token = await resolveActiveToken();
+    if (!token) {
+      return { success: false, error: 'Moodle token not found. Please log in again.' };
     }
 
     const cleanupTmp = () => {

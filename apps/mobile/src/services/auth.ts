@@ -3,12 +3,15 @@ import type * as SecureStoreTypes from 'expo-secure-store';
 import {
   CookieJar,
   canAttemptAutoReauth,
+  classifySsoLoginErrorCategory,
   decodeHTMLEntities,
   isValidIsraeliId,
   mfetch,
   mfetchFollow,
   parseMoodleMobileTokenUrl,
   performLogin,
+  recordAutoReauthFailure,
+  recordAutoReauthSuccess,
   type MoodleCredentials,
 } from '@tautracker/moodle-client';
 import { clearUserTablesOnLogout } from './database';
@@ -20,6 +23,7 @@ import {
   clearMobileSessionKeepAliveState,
   getMobileSessionKeepAliveState,
   resetMobileCircuitBreaker,
+  saveMobileSessionKeepAliveState,
   tripMobileInvalidCredentialsBreaker,
 } from './sessionKeepAliveStore';
 
@@ -31,6 +35,19 @@ const TOKEN_KEY = 'moodle_wstoken';
 const PRIVATE_TOKEN_KEY = 'moodle_privatetoken';
 const SESSKEY_KEY = 'moodle_sesskey';
 const WEB_SECURE_PREFIX = 'noodle_secure_';
+
+let authSessionEpoch = 0;
+let inFlightTokenRenewal: Promise<string | null> | null = null;
+
+export function getAuthSessionEpoch(): number {
+  return authSessionEpoch;
+}
+
+export function bumpAuthSessionEpoch(): number {
+  authSessionEpoch += 1;
+  inFlightTokenRenewal = null;
+  return authSessionEpoch;
+}
 
 // ── Web & Jest safe secure storage wrapper ─────────────────────────────────
 
@@ -262,8 +279,27 @@ function isValidRealToken(token: string | null | undefined): token is string {
 }
 
 function isCredentialError(err: unknown): boolean {
+  if (err && typeof err === 'object' && (err as { isNidpCredentialError?: boolean }).isNidpCredentialError) {
+    return true;
+  }
   const msg = String((err as any)?.message || err || '');
-  return /invalid credentials|wrong username|wrong_username_or_password|שם משתמש/i.test(msg);
+  return /invalid credentials|wrong username|wrong_username_or_password|account_locked|password_expired|account_disabled|too_many_attempts|authentication_failed|invalid_credentials|שם משתמש/i.test(
+    msg
+  );
+}
+
+function assertTrustedNidpUrl(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('SSO_TOKEN_EXTRACTION_FAILED');
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'nidp.tau.ac.il') {
+    throw new Error(
+      `Refusing to POST credentials to untrusted SSO host: ${parsed.protocol}//${parsed.hostname}`
+    );
+  }
 }
 
 // ── TAU SSO Login ──────────────────────────────────────────────────────────
@@ -299,10 +335,11 @@ async function loginViaSamlAndManageToken(
   const html1 = await samlInitRes.response.text();
   const formMatch1 = html1.match(/<form[^>]+action=["']([^"']+)["']/i);
   if (formMatch1) {
-    const action = formMatch1[1];
+    const action = decodeHTMLEntities(formMatch1[1]);
     ssoUrl = action.startsWith('http')
       ? action
-      : new URL(action, 'https://nidp.tau.ac.il').href;
+      : new URL(action, samlInitRes.finalUrl || 'https://nidp.tau.ac.il').href;
+    assertTrustedNidpUrl(ssoUrl);
 
     const params = new URLSearchParams();
     const inputTags = [...html1.matchAll(/<input([^>]+)>/gi)];
@@ -320,6 +357,8 @@ async function loginViaSamlAndManageToken(
       body: params.toString(),
     });
   }
+
+  assertTrustedNidpUrl(ssoUrl);
 
   // Step 3: Initiate login sequence
   await mfetch(jar, ssoUrl, {
@@ -346,8 +385,12 @@ async function loginViaSamlAndManageToken(
 
   if (credText.replace(/\s/g, '').includes('"isError":true')) {
     let msg = 'Wrong username, ID number, or password';
+    let errorCode: string | undefined;
     try {
       const parsed = JSON.parse(credText);
+      if (typeof parsed.errorCode === 'string' && parsed.errorCode) {
+        errorCode = parsed.errorCode;
+      }
       if (parsed.errorCode === 'WRONG_USERNAME_OR_PASSWORD') {
         msg = 'Wrong username, ID number, or password';
       } else if (parsed.errorCode) {
@@ -356,7 +399,10 @@ async function loginViaSamlAndManageToken(
     } catch {
       // Keep default message
     }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { isNidpCredentialError?: boolean; errorCode?: string };
+    err.isNidpCredentialError = true;
+    if (errorCode) err.errorCode = errorCode;
+    throw err;
   }
 
   // Step 5: Fetch post-auth SAML assertion page
@@ -474,8 +520,10 @@ function extractNativeLaunchTokenBundle(
 async function loginTauSsoJsFallback(
   username: string,
   idNumber: string,
-  password: string
+  password: string,
+  options?: { allowManageTokenReset?: boolean }
 ): Promise<string> {
+  const allowManageTokenReset = options?.allowManageTokenReset !== false;
   // Primary JS path: Moodle Mobile launch.php flow via @tautracker/moodle-client
   try {
     const jar = new CookieJar();
@@ -489,7 +537,14 @@ async function loginTauSsoJsFallback(
     if (isCredentialError(err)) {
       throw err;
     }
+    if (!allowManageTokenReset) {
+      throw err;
+    }
     console.warn('[loginTauSso] performLogin did not yield a valid token, trying SAML fallback:', err);
+  }
+
+  if (!allowManageTokenReset) {
+    throw new Error('SSO_TOKEN_EXTRACTION_FAILED');
   }
 
   // Fallback path: SAML + managetoken.php reset (never returns fake web_session_*)
@@ -539,60 +594,115 @@ export async function loginTauSso(
   return fallbackToken;
 }
 
-export async function renewTokenSilently(): Promise<string | null> {
-  try {
-    const keepAliveState = getMobileSessionKeepAliveState();
-    const reauthCheck = canAttemptAutoReauth(keepAliveState);
-    const creds = await getStoredCredentials();
-    const hasCreds = Boolean(creds && creds.username && creds.idNumber && creds.password);
-    const allowCreds = hasCreds && reauthCheck.reason !== 'credentials_invalidated';
-
-    // Attempt native OkHttp + WebView CookieManager launch first (works with or without saved creds)
-    const nativeRes = await fetchMoodleMobileTokenViaLaunchNative(
-      allowCreds ? creds! : undefined
-    );
-    const nativeBundle = extractNativeLaunchTokenBundle(nativeRes);
-    if (nativeBundle) {
-      await saveToken(nativeBundle.token);
-      if (nativeBundle.privateToken) {
-        await savePrivateToken(nativeBundle.privateToken);
-      }
-      resetMobileCircuitBreaker();
-      return nativeBundle.token;
-    }
-
-    if (nativeRes?.errorCode === 'INVALID_CREDENTIALS') {
-      tripMobileInvalidCredentialsBreaker();
-      await clearCredentials();
-      return null;
-    }
-
-    if (!allowCreds) {
-      return null;
-    }
-
-    // Native launch unavailable or non-credential failure with saved credentials: JS SSO fallback
-    const fallbackToken = await loginTauSsoJsFallback(
-      creds!.username,
-      creds!.idNumber,
-      creds!.password
-    );
-    if (isValidRealToken(fallbackToken)) {
-      resetMobileCircuitBreaker();
-      return fallbackToken;
-    }
-    return null;
-  } catch (e) {
-    if (isCredentialError(e)) {
-      tripMobileInvalidCredentialsBreaker();
-      await clearCredentials().catch(() => {});
-    }
-    console.warn('[auth] Silent token renewal failed:', e);
-    return null;
+export function renewTokenSilently(): Promise<string | null> {
+  if (inFlightTokenRenewal) {
+    return inFlightTokenRenewal;
   }
+
+  const epochAtStart = authSessionEpoch;
+  let allowCreds = false;
+
+  let run!: Promise<string | null>;
+  run = (async () => {
+    try {
+      const keepAliveState = getMobileSessionKeepAliveState();
+      const reauthCheck = canAttemptAutoReauth(keepAliveState);
+      const creds = await getStoredCredentials();
+      if (authSessionEpoch !== epochAtStart) {
+        return null;
+      }
+
+      const hasCreds = Boolean(creds && creds.username && creds.idNumber && creds.password);
+      allowCreds = hasCreds && reauthCheck.allowed;
+
+      // Attempt native OkHttp + WebView CookieManager launch first (works with or without saved creds)
+      const nativeRes = await fetchMoodleMobileTokenViaLaunchNative(
+        allowCreds ? creds! : undefined
+      );
+      if (authSessionEpoch !== epochAtStart) {
+        return null;
+      }
+
+      const nativeBundle = extractNativeLaunchTokenBundle(nativeRes);
+      if (nativeBundle) {
+        await saveToken(nativeBundle.token);
+        if (nativeBundle.privateToken) {
+          await savePrivateToken(nativeBundle.privateToken);
+        }
+        saveMobileSessionKeepAliveState(
+          recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'moodle')
+        );
+        return nativeBundle.token;
+      }
+
+      if (nativeRes?.errorCode === 'INVALID_CREDENTIALS') {
+        tripMobileInvalidCredentialsBreaker();
+        await clearCredentials();
+        return null;
+      }
+
+      if (!allowCreds) {
+        return null;
+      }
+
+      if (!nativeRes?.unsupported) {
+        saveMobileSessionKeepAliveState(
+          recordAutoReauthFailure(
+            getMobileSessionKeepAliveState(),
+            classifySsoLoginErrorCategory(nativeRes?.errorCode)
+          )
+        );
+        return null;
+      }
+
+      // Native launch unsupported (e.g. Web / iOS / Jest): JS launch.php flow only (never managetoken.php reset)
+      const fallbackToken = await loginTauSsoJsFallback(
+        creds!.username,
+        creds!.idNumber,
+        creds!.password,
+        { allowManageTokenReset: false }
+      );
+      if (authSessionEpoch !== epochAtStart) {
+        return null;
+      }
+      if (isValidRealToken(fallbackToken)) {
+        saveMobileSessionKeepAliveState(
+          recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'moodle')
+        );
+        return fallbackToken;
+      }
+      return null;
+    } catch (e) {
+      if (authSessionEpoch !== epochAtStart) {
+        return null;
+      }
+      if (isCredentialError(e)) {
+        tripMobileInvalidCredentialsBreaker();
+        await clearCredentials().catch(() => {});
+      } else if (allowCreds) {
+        const msg = String((e as { message?: string } | null)?.message || e || '');
+        saveMobileSessionKeepAliveState(
+          recordAutoReauthFailure(
+            getMobileSessionKeepAliveState(),
+            classifySsoLoginErrorCategory(msg)
+          )
+        );
+      }
+      console.warn('[auth] Silent token renewal failed:', e);
+      return null;
+    } finally {
+      if (inFlightTokenRenewal === run) {
+        inFlightTokenRenewal = null;
+      }
+    }
+  })();
+
+  inFlightTokenRenewal = run;
+  return run;
 }
 
 export async function logoutAndTeardownSession(): Promise<void> {
+  bumpAuthSessionEpoch();
   const sesskey = await getStoredSesskey();
   const ts = Date.now();
   const moodleLogoutUrl = sesskey

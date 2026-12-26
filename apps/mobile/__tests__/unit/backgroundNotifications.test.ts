@@ -10,7 +10,23 @@ const nodePath = require('path') as { resolve: (...parts: string[]) => string };
 const mockPrefs = new Map<string, string>();
 const mockScheduledNotifications: { identifier?: string; content: any; trigger: any }[] = [];
 
-const mockCancelAll = jest.fn(async () => {});
+const mockCancelAll = jest.fn(async () => {
+  mockScheduledNotifications.length = 0;
+});
+const mockGetAllScheduled = jest.fn(async () =>
+  mockScheduledNotifications.map((n) => ({
+    identifier: n.identifier || 'notif-id',
+    content: n.content,
+    trigger: n.trigger,
+  }))
+);
+const mockCancelScheduled = jest.fn(async (id: string) => {
+  for (let i = mockScheduledNotifications.length - 1; i >= 0; i--) {
+    if (mockScheduledNotifications[i].identifier === id) {
+      mockScheduledNotifications.splice(i, 1);
+    }
+  }
+});
 const mockScheduleNotificationAsync = jest.fn(async (req: any) => {
   mockScheduledNotifications.push(req);
   return req?.identifier || 'notif-id';
@@ -75,6 +91,8 @@ jest.mock('expo-notifications', () => ({
   getPermissionsAsync: (...args: any[]) => (mockGetPermissionsAsync as any)(...args),
   requestPermissionsAsync: (...args: any[]) => (mockRequestPermissionsAsync as any)(...args),
   cancelAllScheduledNotificationsAsync: (...args: any[]) => (mockCancelAll as any)(...args),
+  getAllScheduledNotificationsAsync: (...args: any[]) => (mockGetAllScheduled as any)(...args),
+  cancelScheduledNotificationAsync: (...args: any[]) => (mockCancelScheduled as any)(...args),
   scheduleNotificationAsync: (...args: any[]) => (mockScheduleNotificationAsync as any)(...args),
 }));
 
@@ -395,5 +413,63 @@ describe('Mobile WorkManager background sync & configurable notifications (#72, 
       nextAssignments: [makeAssignment({ uid: 'assign:0' }), ...fourNew],
     });
     expect(dupCount).toBe(0);
+
+    // Once baseline is seeded (or last_synced_at exists), empty prevAssignments still notifies
+    mockScheduledNotifications.length = 0;
+    const postSeedCount = await notifyNewAssignments({
+      prevAssignments: [],
+      nextAssignments: [makeAssignment({ uid: 'assign:post-seed-empty', id: 99, name: 'Post Seed HW' })],
+    });
+    expect(postSeedCount).toBe(1);
+  });
+
+  it('cancels only deadline_* notifications, sorts reminders ascending by trigger time, and enforces platform caps (60 iOS / 100 Android)', async () => {
+    const { scheduleDeadlineNotifications } = require('@/services/notifications');
+
+    // Seed a non-deadline notification that must survive deadline rescheduling
+    mockScheduledNotifications.push({
+      identifier: 'custom_sync_alert',
+      content: { title: 'Sync Update' },
+      trigger: null,
+    });
+
+    // Generate 35 assignments (each has 4 reminders = 140 candidates) with unsorted deadlines
+    const manyAssignments = Array.from({ length: 35 }, (_, idx) =>
+      makeAssignment({
+        id: 1000 + idx,
+        uid: `assign:cap-${35 - idx}`,
+        name: `HW ${35 - idx}`,
+        deadline: new Date(Date.now() + (10 + (35 - idx)) * 24 * 60 * 60 * 1000).toISOString(),
+      })
+    );
+
+    mockPrefs.set('deadline_notification_mode', 'all');
+    await scheduleDeadlineNotifications(manyAssignments);
+
+    expect(mockCancelAll).not.toHaveBeenCalled();
+    expect(mockScheduledNotifications.some((n) => n.identifier === 'custom_sync_alert')).toBe(true);
+    const androidDeadlines = mockScheduledNotifications.filter((n) =>
+      String(n.identifier || '').startsWith('deadline_')
+    );
+    expect(androidDeadlines.length).toBe(100);
+    // Ascending trigger time order
+    for (let i = 1; i < androidDeadlines.length; i++) {
+      expect(new Date(androidDeadlines[i].trigger.date).getTime()).toBeGreaterThanOrEqual(
+        new Date(androidDeadlines[i - 1].trigger.date).getTime()
+      );
+    }
+
+    // Verify iOS cap of 60
+    const prevOs = RN.Platform.OS;
+    RN.Platform.OS = 'ios';
+    try {
+      await scheduleDeadlineNotifications(manyAssignments);
+      const iosDeadlines = mockScheduledNotifications.filter((n) =>
+        String(n.identifier || '').startsWith('deadline_')
+      );
+      expect(iosDeadlines.length).toBe(60);
+    } finally {
+      RN.Platform.OS = prevOs;
+    }
   });
 });

@@ -14,6 +14,7 @@ include_files = [
     'pnpm-workspace.yaml',
     'turbo.json',
     'README.md',
+    os.path.join('scripts', 'build-releases.py'),
 ]
 
 include_dirs = [
@@ -83,12 +84,12 @@ with zipfile.ZipFile(output_zip, 'w', zipfile.ZIP_DEFLATED) as zipf:
 - Python >= 3.10
 
 ## How to Build and Package the Extension
-1. Install dependencies from the repository root:
+1. Install dependencies for the extension and shared Moodle client from the repository root:
    ```bash
-   pnpm install
+   pnpm install --no-frozen-lockfile --filter extension...
    ```
 
-2. Run the automated release build:
+2. Run the automated release build (or build Firefox directly with `pnpm --filter extension run build:firefox`):
    ```bash
    python3 scripts/build-releases.py
    ```

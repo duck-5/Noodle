@@ -8,6 +8,7 @@ import {
   buildSyncSnapshot,
   computeWhatsNewDiff,
   getCourseFileSignature,
+  mergeNewCoursesIntoSnapshot,
   mergeSyncSnapshots,
 } from '../src/shared/whatsNew.js';
 import { resetAllExtensionMocks } from './__mocks__/webextensionPolyfill.js';
@@ -359,5 +360,128 @@ describe('whatsNew', () => {
     expect(remainingDiff).not.toBeNull();
     expect(remainingDiff!.newFiles).toHaveLength(0);
     expect(remainingDiff!.newGrades).toHaveLength(1);
+  });
+
+  it('skips course and category gradebook total items in extractPublishedGrades so totals are not double/triple-counted', () => {
+    const prev = createBaseSyncResult();
+    prev.gradeSummaries![101].items.push(
+      {
+        cmid: null,
+        itemName: 'קטגוריית תרגילים',
+        itemType: 'category',
+        itemModule: '',
+        gradeFormatted: '90',
+        gradeRaw: 90,
+        gradeMax: 100,
+      },
+      {
+        cmid: null,
+        itemName: 'ציון סופי בקורס',
+        itemType: 'course',
+        itemModule: '',
+        gradeFormatted: '90',
+        gradeRaw: 90,
+        gradeMax: 100,
+      }
+    );
+
+    const snapshot = buildSyncSnapshot(prev);
+    expect(snapshot.grades).toEqual({ 'assign:1': 90 });
+
+    const next = createBaseSyncResult();
+    next.assignments[1].grade = 100;
+    next.gradeSummaries![101].items.push(
+      {
+        cmid: null,
+        itemName: 'קטגוריית תרגילים',
+        itemType: 'category',
+        itemModule: '',
+        gradeFormatted: '95',
+        gradeRaw: 95,
+        gradeMax: 100,
+      },
+      {
+        cmid: null,
+        itemName: 'ציון סופי בקורס',
+        itemType: 'course',
+        itemModule: '',
+        gradeFormatted: '95',
+        gradeRaw: 95,
+        gradeMax: 100,
+      }
+    );
+
+    const diff = computeWhatsNewDiff(snapshot, next);
+    expect(diff).not.toBeNull();
+    expect(diff!.newGrades).toHaveLength(1);
+    expect(diff!.newGrades[0].key).toBe('assign:2');
+  });
+
+  it('mergeNewCoursesIntoSnapshot baselines newly added courses without swallowing existing course diffs and tracks subsequent changes', () => {
+    const prev = createBaseSyncResult();
+    const snap1 = buildSyncSnapshot(prev);
+
+    const syncWithNewCourse = createBaseSyncResult();
+    // Existing course 101 has a new file (must still be reported!)
+    syncWithNewCourse.files.push({
+      id: 302,
+      fileName: 'Lecture_02.pdf',
+      fileUrl: 'https://moodle.tau.ac.il/pluginfile.php/1/Lecture_02.pdf',
+      fileSize: 60000,
+      mimeType: 'application/pdf',
+      sectionName: 'הרצאות',
+      timeModified: 1700100000,
+      courseId: 101,
+      courseName: 'מבוא לאלגוריתמים',
+    });
+    // Newly added course 202 already has an initial file & recording
+    syncWithNewCourse.courses!.push({
+      id: 202,
+      courseId: '0368200001',
+      shortname: '0368200001-2026a',
+      fullname: 'מבני נתונים',
+      semester: 'SemesterA',
+      year: '2026',
+    });
+    syncWithNewCourse.files.push({
+      id: 901,
+      fileName: 'Syllabus.pdf',
+      fileUrl: 'https://moodle.tau.ac.il/pluginfile.php/9/Syllabus.pdf',
+      fileSize: 10000,
+      mimeType: 'application/pdf',
+      sectionName: 'כללי',
+      timeModified: 1700000000,
+      courseId: 202,
+      courseName: 'מבני נתונים',
+    });
+
+    const baselined = mergeNewCoursesIntoSnapshot(snap1, syncWithNewCourse);
+    expect(baselined).not.toBeNull();
+    expect(baselined!.courseIds).toEqual([101, 202]);
+
+    // Course 101's new file is still reported; course 202's initial Syllabus.pdf is baselined
+    const diff1 = computeWhatsNewDiff(baselined, syncWithNewCourse);
+    expect(diff1).not.toBeNull();
+    expect(diff1!.newFiles.map((f) => f.fileName)).toEqual(['Lecture_02.pdf']);
+
+    // Now course 202 gets a genuinely new file on the next sync — it IS tracked!
+    const nextSync = structuredClone(syncWithNewCourse);
+    nextSync.files.push({
+      id: 902,
+      fileName: 'HW1.pdf',
+      fileUrl: 'https://moodle.tau.ac.il/pluginfile.php/9/HW1.pdf',
+      fileSize: 20000,
+      mimeType: 'application/pdf',
+      sectionName: 'תרגילים',
+      timeModified: 1700200000,
+      courseId: 202,
+      courseName: 'מבני נתונים',
+    });
+    const diff2 = computeWhatsNewDiff(baselined, nextSync);
+    expect(diff2).not.toBeNull();
+    expect(diff2!.newFiles.map((f) => f.fileName)).toEqual(['Lecture_02.pdf', 'HW1.pdf']);
+
+    // Calling again with no new courses returns null
+    expect(mergeNewCoursesIntoSnapshot(baselined, nextSync)).toBeNull();
   });
 });

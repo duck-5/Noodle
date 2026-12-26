@@ -42,7 +42,7 @@ export interface FileSystemProvider {
    * - Chromium: calls window.showDirectoryPicker({ mode: 'readwrite' }) and persists handle in IndexedDB.
    * - Firefox: sets/updates the root subfolder name inside Downloads (e.g., "Noodle").
    */
-  selectRootDirectory(customSubfolder?: string): Promise<{ success: boolean; displayPath: string }>;
+  selectRootDirectory(customSubfolder?: string): Promise<{ success: boolean; displayPath: string; changed?: boolean }>;
 
   /**
    * Checks whether a previously synced file still exists on the local disk.

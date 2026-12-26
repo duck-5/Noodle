@@ -35,7 +35,9 @@ import {
 import { COURSE_COLOR_PALETTE } from '@/constants/theme';
 import { usePreferences } from '@/hooks/use-preferences';
 import {
+  bumpAuthSessionEpoch,
   clearCredentials,
+  getAuthSessionEpoch,
   getStoredSesskey,
   getStoredToken,
   loginTauSso,
@@ -66,6 +68,7 @@ import {
   saveTrackedCourses,
   setPreference,
 } from '@/services/database';
+import { clearFileDownloadCache } from '@/services/fileDownloadService';
 import {
   performGoogleTasksSync,
   setGoogleAccessToken,
@@ -422,6 +425,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const pendingFollowUpPromiseRef = useRef<Promise<SyncResult | null> | null>(null);
   const tourAutoStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionGenerationRef = useRef<number>(0);
+  const triggerSyncRef = useRef<
+    ((options?: { manual?: boolean; scope?: SyncScope }) => Promise<SyncResult | null>) | null
+  >(null);
   const lastKeepAliveRunRef = useRef<number>(0);
   const lastProgressEmitRef = useRef<{ ts: number; stage: string; percent: number }>({
     ts: 0,
@@ -727,7 +733,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         const queuedScope = pendingSyncScopeRef.current;
         if (queuedScope) {
           pendingSyncScopeRef.current = null;
-          return triggerSync({ manual: options?.manual, scope: queuedScope });
+          return triggerSyncRef.current
+            ? triggerSyncRef.current({ manual: options?.manual, scope: queuedScope })
+            : syncResultRef.current;
         }
         return syncResultRef.current;
       })();
@@ -823,9 +831,19 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return runPromise;
   }, [refreshPreferences, updateSettingsState, updateSyncResultState]);
 
+  useEffect(() => {
+    triggerSyncRef.current = triggerSync;
+  }, [triggerSync]);
+
   // Initial hydration on mount
   useEffect(() => {
     let cancelled = false;
+    const genAtStart = sessionGenerationRef.current;
+    const authEpochAtStart = typeof getAuthSessionEpoch === 'function' ? getAuthSessionEpoch() : 0;
+    const isBootstrapStale = () =>
+      cancelled ||
+      sessionGenerationRef.current !== genAtStart ||
+      (typeof getAuthSessionEpoch === 'function' ? getAuthSessionEpoch() : 0) !== authEpochAtStart;
 
     const bootstrap = async () => {
       try {
@@ -833,10 +851,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           migrateLegacyDiscoveredPanoptoFolders();
         }
         const localSettings = getLocalSettingsSnapshot();
-        if (!cancelled) updateSettingsState(localSettings);
+        if (!isBootstrapStale()) updateSettingsState(localSettings);
 
         const localSync = normalizeSyncResultShape(loadSyncResultFromDatabase());
-        if (!cancelled) {
+        if (!isBootstrapStale()) {
           updateSyncResultState(localSync);
           setSyncWarnings(extractSyncWarnings(localSync.errors));
           setLastSyncedAt(localSync.syncedAt || getPreference('last_synced_at') || null);
@@ -844,12 +862,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
 
         const cachedEnrolled = loadCachedEnrolledCourses();
-        if (!cancelled && cachedEnrolled.length > 0) {
+        if (!isBootstrapStale() && cachedEnrolled.length > 0) {
           updateEnrolledCoursesState(cachedEnrolled);
         }
 
         const token = await getStoredToken();
-        if (cancelled) return;
+        if (isBootstrapStale()) return;
 
         if (!token) {
           setIsAuthenticated(false);
@@ -874,7 +892,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
         // Background settings sync + course fetch + foreground sync
         const hasRemoteTracked = await performSettingsSync(token).catch(() => false);
-        if (cancelled) return;
+        if (isBootstrapStale()) return;
 
         const syncedSettings = getLocalSettingsSnapshot();
         updateSettingsState(syncedSettings);
@@ -905,7 +923,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (e) {
         console.error('[AppState] Bootstrap error:', e);
-        if (!cancelled) {
+        if (!isBootstrapStale()) {
           setIsInitialized(true);
         }
       }
@@ -1708,6 +1726,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const disconnectAccount = useCallback(async (): Promise<void> => {
     // Invalidate any in-flight sync so it discards stale results upon resolving
     sessionGenerationRef.current += 1;
+    if (typeof bumpAuthSessionEpoch === 'function') {
+      bumpAuthSessionEpoch();
+    }
     invalidateActiveSyncSession();
     activeSyncPromiseRef.current = null;
     activeSyncScopeRef.current = null;
@@ -1720,6 +1741,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     resetSettingsSyncThrottle();
     clearMobileSessionKeepAliveState();
     await unregisterBackgroundSyncTask().catch(() => {});
+    if (typeof clearFileDownloadCache === 'function') {
+      await clearFileDownloadCache().catch(() => {});
+    }
 
     let tablesCleared = false;
     try {
@@ -1756,6 +1780,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       'last_background_sync_at',
       'last_background_sync_status',
       'notified_new_assign_uids',
+      'assignments_notif_baseline_seeded',
     ];
     for (const key of userPrefsToClear) {
       try {
@@ -1815,9 +1840,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       (syncResult.files?.length || 0) > 0;
     if (!hasItems || !lastSyncedAt) return;
 
-    removePreference('tour_pending_auto_start');
-    setPreference('tour_completed', 'true');
-    setTourStepState(0);
+    const genAtEffect = sessionGenerationRef.current;
+    const timerId = setTimeout(() => {
+      if (sessionGenerationRef.current !== genAtEffect) return;
+      removePreference('tour_pending_auto_start');
+      setPreference('tour_completed', 'true');
+      setTourStepState(0);
+    }, 0);
+    return () => clearTimeout(timerId);
   }, [
     isInitialized,
     isAuthenticated,

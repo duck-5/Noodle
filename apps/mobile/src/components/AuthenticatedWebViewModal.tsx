@@ -289,6 +289,7 @@ export function AuthenticatedWebViewModal() {
   const webViewRef = useRef<any>(null);
   const isMountedRef = useRef(true);
   const activeRequestIdRef = useRef(0);
+  const currentUrlRef = useRef('');
   const keepAliveEnabledRef = useRef(settings.keepSessionsAlive);
   const nidpAttemptedRef = useRef(false);
   const extLoginClickCountRef = useRef(0);
@@ -312,6 +313,7 @@ export function AuthenticatedWebViewModal() {
     setLoadError(null);
     setCanGoBack(false);
     setCanGoForward(false);
+    currentUrlRef.current = request.url;
     setCurrentUrl(request.url);
     setPageTitle(request.title || extractDomainLabel(request.url));
     setActiveRequest(request);
@@ -369,6 +371,7 @@ export function AuthenticatedWebViewModal() {
 
   const handleClose = useCallback(() => {
     activeRequestIdRef.current += 1;
+    currentUrlRef.current = '';
     setActiveRequest(null);
     setPreparingSession(false);
     setLoading(false);
@@ -385,8 +388,15 @@ export function AuthenticatedWebViewModal() {
     async (event?: { nativeEvent?: { url?: string } }) => {
       setLoading(false);
       if (!activeRequest) return;
-      const rawUrl = event?.nativeEvent?.url || currentUrl || activeRequest.url;
+      const rawUrl =
+        event?.nativeEvent?.url ||
+        currentUrlRef.current ||
+        currentUrl ||
+        activeRequest.url;
       if (!rawUrl) return;
+      if (event?.nativeEvent?.url) {
+        currentUrlRef.current = event.nativeEvent.url;
+      }
 
       let parsed: URL;
       try {
@@ -414,10 +424,23 @@ export function AuthenticatedWebViewModal() {
       const reauthAllowed =
         canAttemptAutoReauth(state).reason !== 'credentials_invalidated';
       const isNidpHost = host === 'nidp.tau.ac.il';
+      const requestId = activeRequestIdRef.current;
       let creds: MoodleCredentials | null = null;
       if (isNidpHost && reauthAllowed && !nidpAttemptedRef.current) {
         creds = await getStoredCredentials().catch(() => null);
-        if (!isMountedRef.current || !activeRequest) return;
+        if (!isMountedRef.current || activeRequestIdRef.current !== requestId) return;
+        let liveParsed: URL;
+        try {
+          liveParsed = new URL(currentUrlRef.current);
+        } catch {
+          return;
+        }
+        if (
+          liveParsed.protocol !== 'https:' ||
+          liveParsed.hostname.toLowerCase() !== 'nidp.tau.ac.il'
+        ) {
+          return;
+        }
       }
 
       const js = buildInAppAuthHelperJs(isNidpHost ? creds : null, {
@@ -441,6 +464,7 @@ export function AuthenticatedWebViewModal() {
     }) => {
       const nextUrl = navState?.url || '';
       if (nextUrl) {
+        currentUrlRef.current = nextUrl;
         setCurrentUrl(nextUrl);
       }
       if (typeof navState?.loading === 'boolean') {
@@ -475,14 +499,31 @@ export function AuthenticatedWebViewModal() {
       if (!url) return true;
       const lower = url.toLowerCase();
 
-      if (lower.startsWith('moodlemobile://') || lower.startsWith('moodleapp://')) {
+      if (
+        lower.startsWith('moodlemobile://') ||
+        lower.startsWith('moodleapp://') ||
+        lower.startsWith('javascript:')
+      ) {
         return false;
       }
-      if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('about:')) {
+      if (
+        lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('about:') ||
+        lower.startsWith('blob:') ||
+        lower.startsWith('data:')
+      ) {
         return true;
       }
 
-      void Linking.openURL(url).catch(() => {});
+      if (
+        lower.startsWith('mailto:') ||
+        lower.startsWith('zoomus:') ||
+        lower.startsWith('zoommtg:') ||
+        lower.startsWith('panopto:')
+      ) {
+        void Linking.openURL(url).catch(() => {});
+      }
       return false;
     },
     []
@@ -523,7 +564,13 @@ export function AuthenticatedWebViewModal() {
       visible={Boolean(activeRequest)}
       animationType="slide"
       presentationStyle="pageSheet"
-      onRequestClose={handleClose}
+      onRequestClose={() => {
+        if (canGoBack && !preparingSession) {
+          webViewRef.current?.goBack?.();
+        } else {
+          handleClose();
+        }
+      }}
     >
       <SafeAreaView
         testID="inapp-webview-modal"
@@ -718,7 +765,12 @@ export function AuthenticatedWebViewModal() {
               domStorageEnabled={true}
               setSupportMultipleWindows={false}
               originWhitelist={['https://*', 'http://*', 'moodlemobile://*', 'moodleapp://*']}
-              onLoadStart={() => {
+              onLoadStart={(e: { nativeEvent?: { url?: string } }) => {
+                const nextUrl = e?.nativeEvent?.url;
+                if (nextUrl) {
+                  currentUrlRef.current = nextUrl;
+                  setCurrentUrl(nextUrl);
+                }
                 setLoading(true);
                 setLoadError(null);
               }}

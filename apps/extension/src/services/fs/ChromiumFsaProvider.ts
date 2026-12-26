@@ -95,7 +95,7 @@ export class ChromiumFsaProvider implements FileSystemProvider {
     }
   }
 
-  public async selectRootDirectory(): Promise<{ success: boolean; displayPath: string }> {
+  public async selectRootDirectory(): Promise<{ success: boolean; displayPath: string; changed?: boolean }> {
     const picker = (window as unknown as {
       showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
     }).showDirectoryPicker;
@@ -105,6 +105,7 @@ export class ChromiumFsaProvider implements FileSystemProvider {
     }
 
     try {
+      const prevHandle = await getStoredDirectoryHandle().catch(() => null);
       const handle = await picker({ mode: 'readwrite' });
       const perm = await queryHandlePermission(handle, 'readwrite');
       if (perm !== 'granted') {
@@ -113,9 +114,28 @@ export class ChromiumFsaProvider implements FileSystemProvider {
           return { success: false, displayPath: '' };
         }
       }
+      let changed: boolean | undefined;
+      if (prevHandle) {
+        const prevExt = prevHandle as FileSystemDirectoryHandle & {
+          isSameEntry?: (other: FileSystemHandle) => Promise<boolean>;
+        };
+        if (typeof prevExt.isSameEntry === 'function') {
+          try {
+            changed = !(await prevExt.isSameEntry(handle));
+          } catch {
+            changed = prevHandle.name !== handle.name;
+          }
+        } else {
+          changed = prevHandle.name !== handle.name;
+        }
+      }
       await saveDirectoryHandle(handle);
       await setLocalFsConfig({ rootLabel: handle.name });
-      return { success: true, displayPath: handle.name };
+      return {
+        success: true,
+        displayPath: handle.name,
+        ...(changed !== undefined ? { changed } : {}),
+      };
     } catch (err: unknown) {
       const e = err as { name?: string };
       if (e?.name === 'AbortError') {

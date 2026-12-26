@@ -435,6 +435,7 @@ async function _enqueueLocalFsSyncLocked(options: {
       existingQueue.length > 0 && prevStatus.totalQueued > 0
         ? Math.max(0, prevStatus.completedInCycle || 0)
         : 0;
+    await clearResumeAlarm();
     const status = await setLocalFsStatus({
       state: 'needs_permission',
       backendType: provider.backendType,
@@ -817,7 +818,7 @@ export async function processLocalFsQueue(reauthenticate?: ReauthCallback): Prom
         }
 
         const initialStatus = await getLocalFsStatus();
-        if (initialStatus.state === 'paused') {
+        if (initialStatus.state === 'paused' || initialStatus.state === 'needs_auth') {
           await clearResumeAlarm();
           return { action: 'exit' as const, isBulk: false };
         }
@@ -832,6 +833,7 @@ export async function processLocalFsQueue(reauthenticate?: ReauthCallback): Prom
         }
 
         if (!(await provider.isReady())) {
+          await clearResumeAlarm();
           await setLocalFsStatus({
             state: 'needs_permission',
             backendType: provider.backendType,
@@ -1121,6 +1123,7 @@ export async function processLocalFsQueue(reauthenticate?: ReauthCallback): Prom
             if (runEpoch !== mutationEpoch) return { action: 'exit', remainingCount: 0 };
 
             if (err instanceof LocalFsPermissionError) {
+              await clearResumeAlarm();
               await setLocalFsStatus({
                 state: 'needs_permission',
                 lastError: err.message,
@@ -1130,6 +1133,7 @@ export async function processLocalFsQueue(reauthenticate?: ReauthCallback): Prom
             }
 
             if (err instanceof AuthRedirectError || errMessage.startsWith('Session expired')) {
+              await clearResumeAlarm();
               await setLocalFsStatus({
                 state: 'needs_auth',
                 lastError: errMessage,

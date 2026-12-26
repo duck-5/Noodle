@@ -243,16 +243,14 @@ export function ManageCoursesModal({ visible, onClose }: ManageCoursesModalProps
       return;
     }
 
-    setDraftTrackedIds((prev) => {
-      const next = [...prev, courseId];
-      if (!draftColors[courseId]) {
-        const assignedColor =
-          COURSE_COLOR_PALETTE[prev.length % COURSE_COLOR_PALETTE.length] ||
-          theme.primary;
-        setDraftColors((colorsPrev) => ({ ...colorsPrev, [courseId]: assignedColor }));
-      }
-      return next;
-    });
+    const nextTracked = [...draftTrackedIds, courseId];
+    setDraftTrackedIds(nextTracked);
+    if (!draftColors[courseId]) {
+      const assignedColor =
+        COURSE_COLOR_PALETTE[draftTrackedIds.length % COURSE_COLOR_PALETTE.length] ||
+        theme.primary;
+      setDraftColors((colorsPrev) => ({ ...colorsPrev, [courseId]: assignedColor }));
+    }
 
     const wasOriginallyTracked = trackedCourseIds.includes(courseId);
     if (!wasOriginallyTracked && isLabCourseName(courseTitle, courseShortname)) {
@@ -391,7 +389,13 @@ export function ManageCoursesModal({ visible, onClose }: ManageCoursesModalProps
       visible={visible}
       transparent={isTablet}
       animationType="fade"
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        if (paletteTarget) {
+          setPaletteTarget(null);
+        } else {
+          onClose();
+        }
+      }}
     >
       <KeyboardAvoidingView
         style={styles.modalRoot}
@@ -1181,6 +1185,7 @@ export function ManageCoursesModal({ visible, onClose }: ManageCoursesModalProps
         visible={Boolean(paletteTarget)}
         initialColor={paletteTarget?.color || COURSE_COLOR_PALETTE[0]}
         courseName={paletteTarget?.courseName}
+        inlineOverlay
         onSelectColor={(hex) => {
           if (paletteTarget) {
             setDraftColors((prev) => ({

@@ -51,10 +51,14 @@ export interface NewAssignmentNotificationInput {
   completedAssignments?: (number | string)[];
   uncompletedAssignments?: (number | string)[];
   coursesCustomNames?: Record<number, string>;
+  isInitialSync?: boolean;
 }
 
 const NOTIFIED_ASSIGNMENTS_PREF = 'notified_new_assign_uids';
+const BASELINE_SEEDED_PREF = 'assignments_notif_baseline_seeded';
 const MAX_TRACKED_NOTIFIED_UIDS = 300;
+const MAX_DEADLINE_NOTIFS_IOS = 60;
+const MAX_DEADLINE_NOTIFS_ANDROID = 100;
 
 function resolveNotificationLanguage(): 'he' | 'en' {
   const pref = getPreference('language');
@@ -161,7 +165,26 @@ export async function scheduleDeadlineNotifications(assignments: Assignment[]): 
   const run = async () => {
     try {
       await ensureNotificationChannel();
-      await Notifications.cancelAllScheduledNotificationsAsync();
+      try {
+        if (
+          typeof Notifications.getAllScheduledNotificationsAsync === 'function' &&
+          typeof Notifications.cancelScheduledNotificationAsync === 'function'
+        ) {
+          const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+          const deadlineIds = (Array.isArray(scheduled) ? scheduled : [])
+            .map((item) => item?.identifier)
+            .filter((id): id is string => typeof id === 'string' && id.startsWith('deadline_'));
+          if (deadlineIds.length > 0) {
+            await Promise.allSettled(
+              deadlineIds.map((id) => Notifications!.cancelScheduledNotificationAsync(id))
+            );
+          }
+        } else if (typeof Notifications.cancelAllScheduledNotificationsAsync === 'function') {
+          await Notifications.cancelAllScheduledNotificationsAsync();
+        }
+      } catch {
+        // Ignore cancellation failures in partial mock/native environments
+      }
 
       const mode = resolveDeadlineMode();
       if (getPreference('notifications_enabled') === 'false' || mode === 'off') {
@@ -187,7 +210,10 @@ export async function scheduleDeadlineNotifications(assignments: Assignment[]): 
 
       const nowMs = Date.now();
       const triggerType = Notifications.SchedulableTriggerInputTypes?.DATE ?? ('date' as any);
-      const pending: Promise<unknown>[] = [];
+      const candidates: {
+        triggerMs: number;
+        request: Parameters<typeof Notifications.scheduleNotificationAsync>[0];
+      }[] = [];
 
       for (const assignment of assignments) {
         if (!assignment.deadline) continue;
@@ -206,8 +232,9 @@ export async function scheduleDeadlineNotifications(assignments: Assignment[]): 
           const triggerMs = deadlineMs - spec.hours * 60 * 60 * 1000;
           if (triggerMs <= nowMs + 5000) continue;
 
-          pending.push(
-            Notifications.scheduleNotificationAsync({
+          candidates.push({
+            triggerMs,
+            request: {
               identifier: `deadline_${spec.kind}_${uid}`,
               content: {
                 title: formatDeadlineTitle(spec.kind, spec.days, lang),
@@ -219,13 +246,19 @@ export async function scheduleDeadlineNotifications(assignments: Assignment[]): 
                 date: new Date(triggerMs),
                 ...(Platform.OS === 'android' ? { channelId: DEADLINE_CHANNEL_ID } : {}),
               } as any,
-            })
-          );
+            },
+          });
         }
       }
 
-      if (pending.length > 0) {
-        await Promise.allSettled(pending);
+      candidates.sort((a, b) => a.triggerMs - b.triggerMs);
+      const maxScheduled = Platform.OS === 'ios' ? MAX_DEADLINE_NOTIFS_IOS : MAX_DEADLINE_NOTIFS_ANDROID;
+      const toSchedule = candidates.slice(0, maxScheduled);
+
+      if (toSchedule.length > 0) {
+        await Promise.allSettled(
+          toSchedule.map((entry) => Notifications!.scheduleNotificationAsync(entry.request))
+        );
       }
     } catch (e) {
       console.error('Failed to schedule notifications:', e);
@@ -240,7 +273,23 @@ export async function notifyNewAssignments(input: NewAssignmentNotificationInput
   if (Platform.OS === 'web' || !Notifications) return 0;
   if (getPreference('notifications_enabled') === 'false') return 0;
   if (getPreference('notify_new_assignments') === 'false') return 0;
-  if (!Array.isArray(input.prevAssignments) || input.prevAssignments.length === 0) return 0;
+  if (!Array.isArray(input.prevAssignments)) return 0;
+
+  const hasBaselinePref =
+    getPreference(BASELINE_SEEDED_PREF) === 'true' ||
+    Boolean(getPreference('last_synced_at'));
+  const hasSeededBaseline =
+    input.isInitialSync === false ||
+    (input.isInitialSync !== true &&
+      (hasBaselinePref || input.prevAssignments.length > 0));
+
+  if (!hasSeededBaseline) {
+    setPreference(BASELINE_SEEDED_PREF, 'true');
+    return 0;
+  }
+  if (getPreference(BASELINE_SEEDED_PREF) !== 'true') {
+    setPreference(BASELINE_SEEDED_PREF, 'true');
+  }
 
   try {
     if (!(await hasOsPermission())) return 0;

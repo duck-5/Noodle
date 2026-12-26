@@ -261,5 +261,65 @@ describe('Phase 1: zipBuilder (Pure TypeScript PKZIP generator & wstoken Bulk Do
         [2, 2],
       ]);
     });
+
+    it('rewrites /webservice/pluginfile.php/ to /pluginfile.php/ and passes credentials: include for web_session_ or empty tokens', async () => {
+      expect(
+        buildAuthenticatedFileUrl(
+          'https://moodle.tau.ac.il/webservice/pluginfile.php/12345/mod_folder/content/0/slides.pdf?forcedownload=1',
+          'web_session_cookie_1'
+        )
+      ).toBe('https://moodle.tau.ac.il/pluginfile.php/12345/mod_folder/content/0/slides.pdf?forcedownload=1');
+
+      expect(
+        buildAuthenticatedFileUrl(
+          'https://moodle.tau.ac.il/webservice/pluginfile.php/12345/mod_folder/content/0/slides.pdf',
+          ''
+        )
+      ).toBe('https://moodle.tau.ac.il/pluginfile.php/12345/mod_folder/content/0/slides.pdf');
+
+      const folder: CourseFolder = {
+        id: 504,
+        instanceId: 13,
+        courseId: 100,
+        courseName: 'Test Course',
+        sectionId: 1,
+        sectionName: 'General',
+        name: 'Slides',
+        moodleUrl: 'https://moodle.tau.ac.il/mod/folder/view.php?id=504',
+        files: [
+          {
+            fileName: 'slides.pdf',
+            relativePath: '',
+            fileSize: 4,
+            fileUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/123/slides.pdf',
+            downloadUrl: 'https://moodle.tau.ac.il/webservice/pluginfile.php/123/slides.pdf',
+            timeModified: 1700000000,
+          },
+        ],
+        totalSize: 4,
+      };
+
+      const fileBytes = new TextEncoder().encode('PDF!');
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/pdf' }),
+        arrayBuffer: async () => fileBytes.buffer,
+      } as any);
+
+      await downloadFolderAsZip(folder, 'web_session_xyz');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'https://moodle.tau.ac.il/pluginfile.php/123/slides.pdf',
+        { credentials: 'include' }
+      );
+
+      // When custom options.fetch is provided, it receives the rewritten URL without forcing credentials: include
+      const customFetch = jest.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers({ 'content-type': 'application/pdf' }),
+        arrayBuffer: async () => fileBytes.buffer,
+      } as any);
+      await downloadFolderAsZip(folder, '', undefined, { fetch: customFetch });
+      expect(customFetch).toHaveBeenCalledWith('https://moodle.tau.ac.il/pluginfile.php/123/slides.pdf');
+    });
   });
 });

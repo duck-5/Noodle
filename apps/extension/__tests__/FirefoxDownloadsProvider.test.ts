@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import browser from 'webextension-polyfill';
 import {
+  doesDownloadMatchPath,
   findBestMatchingDownload,
   FirefoxDownloadsProvider,
   LocalFsDownloadAuthError,
@@ -22,11 +23,17 @@ import {
 
 describe('FirefoxDownloadsProvider', () => {
   let provider: FirefoxDownloadsProvider;
+  const originalFetch = globalThis.fetch;
 
   beforeEach(async () => {
     resetAllExtensionMocks('firefox');
     await setLocalFsConfig({ enabled: true, rootLabel: 'Noodle' });
     provider = new FirefoxDownloadsProvider();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    jest.restoreAllMocks();
   });
 
   describe('findBestMatchingDownload', () => {
@@ -244,7 +251,7 @@ describe('FirefoxDownloadsProvider', () => {
       expect(mockState.eraseCalls).toContain(201);
     });
 
-    it('detects small Moodle JSON API error response on non-JSON file and throws LocalFsDownloadAuthError', async () => {
+    it('detects small Moodle JSON API auth error response on non-JSON file and throws LocalFsDownloadAuthError, but throws normal Error for filenotfound', async () => {
       setMockDownloadHandler(async (opts) => {
         upsertMockDownloadItem({
           id: 202,
@@ -257,6 +264,13 @@ describe('FirefoxDownloadsProvider', () => {
         });
         return 202;
       });
+
+      globalThis.fetch = jest.fn(async () =>
+        new Response(JSON.stringify({ errorcode: 'invalidtoken', message: 'Invalid token' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      ) as unknown as typeof fetch;
 
       await expect(
         provider.writeFile(
@@ -271,6 +285,31 @@ describe('FirefoxDownloadsProvider', () => {
 
       expect(mockState.removeFileCalls).toContain(202);
       expect(mockState.eraseCalls).toContain(202);
+
+      // filenotfound JSON payload must NOT be misclassified as LocalFsDownloadAuthError
+      globalThis.fetch = jest.fn(async () =>
+        new Response(
+          JSON.stringify({ exception: 'moodle_exception', errorcode: 'filenotfound', message: 'File not found' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      ) as unknown as typeof fetch;
+
+      let caughtErr: unknown;
+      try {
+        await provider.writeFile(
+          {
+            moodleFileId: 'res:1:120:missing.pptx',
+            relativePath: 'Course/missing.pptx',
+            lastModified: 100,
+          },
+          { url: 'https://moodle.tau.ac.il/webservice/pluginfile.php/120/missing.pptx?token=valid' }
+        );
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(Error);
+      expect(caughtErr).not.toBeInstanceOf(LocalFsDownloadAuthError);
+      expect((caughtErr as Error).message).toContain('File not found');
     });
 
     it('allows genuine .json and .html target downloads without false auth errors', async () => {
@@ -396,6 +435,105 @@ describe('FirefoxDownloadsProvider', () => {
       } finally {
         browser.downloads.erase = origErase;
       }
+    });
+
+    it('budgets relativePath length based on rootSubfolder length for Windows MAX_PATH', async () => {
+      const longSub = 'VeryLongSubfolderName'.repeat(3); // 63 chars
+      await setLocalFsConfig({ enabled: true, rootLabel: longSub });
+      const longFile = `${'a'.repeat(180)}.pdf`;
+      const saved = await provider.writeFile(
+        {
+          moodleFileId: 'res:1:90:long',
+          relativePath: `CourseFolder/${longFile}`,
+          lastModified: 100,
+        },
+        { url: 'https://moodle.tau.ac.il/pluginfile.php/90/long.pdf' }
+      );
+      const budget = Math.max(80, 190 - longSub.length);
+      expect(saved.relativePath.length).toBeLessThanOrEqual(budget);
+      expect(saved.relativePath.endsWith('.pdf')).toBe(true);
+    });
+  });
+
+  describe('doesDownloadMatchPath & downloadId rotation safety', () => {
+    it('doesDownloadMatchPath verifies rootSubfolder + relativePath and rejects rotated/unrelated IDs across reconcile, presence, open, and reveal', async () => {
+      expect(
+        doesDownloadMatchPath(
+          { id: 1, filename: '/home/u/Downloads/Noodle/Algo/lec1.pdf' } as never,
+          'Noodle',
+          'Algo/lec1.pdf'
+        )
+      ).toBe(true);
+      expect(
+        doesDownloadMatchPath(
+          { id: 1, filename: '/home/u/Downloads/Other/receipt.pdf' } as never,
+          'Noodle',
+          'Algo/lec1.pdf'
+        )
+      ).toBe(false);
+
+      // ID 50 rotated to an unrelated download, while real file moved to ID 77
+      seedMockDownloads([
+        { id: 50, state: 'complete', exists: true, filename: '/home/u/Downloads/Other/receipt.pdf' },
+        { id: 77, state: 'complete', exists: true, filename: '/home/u/Downloads/Noodle/Algo/lec1.pdf' },
+        { id: 61, state: 'complete', exists: false, filename: '/home/u/Downloads/Other/unrelated_deleted.pdf' },
+      ]);
+
+      // checkFilePresence must NOT report 'missing' when ID 61 points to an unrelated file
+      expect(
+        await provider.checkFilePresence({
+          moodleFileId: 'res:1:61:notes.pdf',
+          relativePath: 'Algo/notes.pdf',
+          lastModified: 100,
+          downloadId: 61,
+        })
+      ).toBe('unverifiable');
+
+      // openLocalFile must NOT open ID 50 (wrong file); it must heal and open ID 77
+      const opened = await provider.openLocalFile({
+        moodleFileId: 'res:1:50:lec1.pdf',
+        relativePath: 'Algo/lec1.pdf',
+        lastModified: 100,
+        downloadId: 50,
+      });
+      expect(opened).toBe(true);
+      expect(mockState.openCalls).toEqual([77]);
+
+      // revealInFileManager must verify targetId directly and show healed ID 77 (NOT wrong ID 50)
+      await provider.revealInFileManager({
+        moodleFileId: 'res:1:50:lec1.pdf',
+        relativePath: 'Algo/lec1.pdf',
+        lastModified: 100,
+        downloadId: 50,
+      });
+      expect(mockState.showCalls).toEqual([77]);
+
+      // reconcileManifestDetailed repairs rotated ID 50 -> 77 and strips mismatched ID 61
+      await setLocalFsManifest({
+        courseFolderNames: { 1: 'Algo' },
+        files: {
+          f_rotated_mismatch: {
+            moodleFileId: 'f_rotated_mismatch',
+            relativePath: 'Algo/lec1.pdf',
+            lastModified: 10,
+            downloadId: 50,
+          },
+          f_deleted_mismatch: {
+            moodleFileId: 'f_deleted_mismatch',
+            relativePath: 'Algo/notes.pdf',
+            lastModified: 10,
+            downloadId: 61,
+          },
+        },
+      });
+
+      const report = await provider.reconcileManifestDetailed();
+      expect(report.repaired).toBe(1);
+      expect(report.cleared).toBe(1);
+      expect(report.confirmedMissingIds).toEqual([]);
+      const mf = await getLocalFsManifest();
+      expect(mf.files.f_rotated_mismatch.downloadId).toBe(77);
+      expect(mf.files.f_deleted_mismatch.downloadId).toBeUndefined();
     });
   });
 });

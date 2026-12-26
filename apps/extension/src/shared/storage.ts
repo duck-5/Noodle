@@ -1,5 +1,6 @@
 import browser from 'webextension-polyfill';
 import type { StoreVersionCheckResult } from './versionChecker.js';
+import { sendMessageToBackground } from './messaging.js';
 import {
   getEffectiveTheme as resolveSharedEffectiveTheme,
   createDefaultSessionKeepAliveState,
@@ -198,21 +199,23 @@ function scheduleSettingsSyncBroadcast() {
   }
   settingsSyncTimer = setTimeout(() => {
     settingsSyncTimer = null;
-    browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(async () => {
-      await new Promise((r) => setTimeout(r, 250));
-      browser.runtime.sendMessage({ type: 'SYNC_SETTINGS' }).catch(() => {});
-    });
+    void sendMessageToBackground({ type: 'SYNC_SETTINGS' }).catch(() => {});
   }, 600);
 }
 
-export async function setTrackedCourseIds(ids: number[], skipSync = false): Promise<void> {
-  await browser.storage.sync.set({ trackedCourseIds: ids });
-  if (!skipSync) {
-    const timestamps = await getSettingsTimestamps();
-    timestamps['trackedCourseIds'] = Date.now();
-    await setSettingsTimestamps(timestamps);
-    scheduleSettingsSyncBroadcast();
-  }
+export function setTrackedCourseIds(ids: number[], skipSync = false): Promise<void> {
+  const run = async () => {
+    await browser.storage.sync.set({ trackedCourseIds: ids });
+    if (!skipSync) {
+      const timestamps = await getSettingsTimestamps();
+      timestamps['trackedCourseIds'] = Date.now();
+      await setSettingsTimestamps(timestamps);
+      scheduleSettingsSyncBroadcast();
+    }
+  };
+  const next = settingsWriteChain.then(run, run);
+  settingsWriteChain = next;
+  return next;
 }
 
 export async function getCachedSyncResult(): Promise<SyncResult | null> {
@@ -310,7 +313,7 @@ export async function getSettings(): Promise<ExtensionSettings> {
     browser.storage.sync.get('settings').catch(() => ({})) as Promise<{ settings?: Partial<ExtensionSettings> }>,
     browser.storage.local.get('settings_local').catch(() => ({})) as Promise<{ settings_local?: Partial<ExtensionSettings> }>,
   ]);
-  const merged: ExtensionSettings = { ...DEFAULT_SETTINGS, ...localRes.settings_local, ...syncRes.settings };
+  const merged: ExtensionSettings = { ...DEFAULT_SETTINGS, ...syncRes.settings, ...localRes.settings_local };
   // keepSessionsAlive is strictly machine-local: never allow storage.sync to inject or override it.
   if (typeof localRes.settings_local?.keepSessionsAlive === 'boolean') {
     merged.keepSessionsAlive = localRes.settings_local.keepSessionsAlive;

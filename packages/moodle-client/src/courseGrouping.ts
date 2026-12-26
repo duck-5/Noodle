@@ -276,17 +276,25 @@ export function aggregateUnifiedCourseItems(
     });
   }
 
-  // Files: deduplicate by fileName + fileSize
+  // Files: deduplicate by fileName + fileSize ONLY across different merged sub-courses
   const rawFiles = (syncResult.files || []).filter((f) => memberCourseIds.has(f.courseId));
-  const seenFileKeys = new Set<string>();
+  const seenFileCourses = new Map<string, Set<number>>();
   const files: CourseFile[] = [];
   for (const f of rawFiles) {
+    const srcCourseId = f.sourceCourseId ?? f.courseId;
     const key = `${f.fileName}_${f.fileSize}`;
-    if (!seenFileKeys.has(key)) {
-      seenFileKeys.add(key);
+    const sources = seenFileCourses.get(key);
+    const hasDifferentSubCourse =
+      sources !== undefined && Array.from(sources).some((id) => id !== srcCourseId);
+    if (!hasDifferentSubCourse) {
+      if (!sources) {
+        seenFileCourses.set(key, new Set([srcCourseId]));
+      } else {
+        sources.add(srcCourseId);
+      }
       files.push({
         ...f,
-        sourceCourseId: f.courseId,
+        sourceCourseId: srcCourseId,
         courseId: unifiedCourse.id,
       });
     }
@@ -309,17 +317,25 @@ export function aggregateUnifiedCourseItems(
     }
   }
 
-  // Folders: deduplicate by folder name + files length
+  // Folders: deduplicate by folder name + files length ONLY across different merged sub-courses
   const rawFolders = (syncResult.folders || []).filter((fld) => memberCourseIds.has(fld.courseId));
-  const seenFolderKeys = new Set<string>();
+  const seenFolderCourses = new Map<string, Set<number>>();
   const folders: CourseFolder[] = [];
   for (const fld of rawFolders) {
+    const srcCourseId = fld.sourceCourseId ?? fld.courseId;
     const key = `${fld.name}_${fld.files.length}`;
-    if (!seenFolderKeys.has(key)) {
-      seenFolderKeys.add(key);
+    const sources = seenFolderCourses.get(key);
+    const hasDifferentSubCourse =
+      sources !== undefined && Array.from(sources).some((id) => id !== srcCourseId);
+    if (!hasDifferentSubCourse) {
+      if (!sources) {
+        seenFolderCourses.set(key, new Set([srcCourseId]));
+      } else {
+        sources.add(srcCourseId);
+      }
       folders.push({
         ...fld,
-        sourceCourseId: fld.courseId,
+        sourceCourseId: srcCourseId,
         courseId: unifiedCourse.id,
       });
     }

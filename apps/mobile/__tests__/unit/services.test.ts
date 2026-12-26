@@ -40,13 +40,27 @@ const nodePath = require('path') as { resolve: (...segments: string[]) => string
 const mockPrefs = new Map<string, string>();
 const mockTrackedCourses: { moodle_id: number; name: string; color: string; is_active: number }[] = [];
 let mockStoredToken: string | null = null;
-const mockScheduledNotifications: { content: { title: string; body: string; data?: any }; trigger: any }[] = [];
+const mockScheduledNotifications: { identifier?: string; content: { title: string; body: string; data?: any }; trigger: any }[] = [];
 const mockCancelAll = jest.fn(async () => {
   mockScheduledNotifications.length = 0;
 });
+const mockGetAllScheduled = jest.fn(async () =>
+  mockScheduledNotifications.map((n) => ({
+    identifier: n.identifier || 'notif-id',
+    content: n.content,
+    trigger: n.trigger,
+  }))
+);
+const mockCancelScheduled = jest.fn(async (id: string) => {
+  for (let i = mockScheduledNotifications.length - 1; i >= 0; i--) {
+    if (mockScheduledNotifications[i].identifier === id) {
+      mockScheduledNotifications.splice(i, 1);
+    }
+  }
+});
 const mockScheduleNotificationAsync = jest.fn(async (req: any) => {
   mockScheduledNotifications.push(req);
-  return 'notif-1';
+  return req?.identifier || 'notif-1';
 });
 
 jest.mock('@/services/database', () => ({
@@ -106,6 +120,8 @@ const topLevelAuthMock = jest.requireMock('@/services/auth');
 jest.mock('expo-notifications', () => ({
   setNotificationHandler: jest.fn(),
   cancelAllScheduledNotificationsAsync: (...args: any[]) => (mockCancelAll as any)(...args),
+  getAllScheduledNotificationsAsync: (...args: any[]) => (mockGetAllScheduled as any)(...args),
+  cancelScheduledNotificationAsync: (...args: any[]) => (mockCancelScheduled as any)(...args),
   scheduleNotificationAsync: (...args: any[]) => (mockScheduleNotificationAsync as any)(...args),
   getPermissionsAsync: jest.fn(async () => ({ status: 'granted' })),
   requestPermissionsAsync: jest.fn(async () => ({ status: 'granted' })),
@@ -384,6 +400,19 @@ describe('notifications (emoji-free, localized he/en, respects notifications_ena
   });
 
   it('cancels notifications and skips scheduling when notifications_enabled is false', async () => {
+    mockScheduledNotifications.length = 0;
+    mockScheduledNotifications.push({
+      identifier: 'deadline_24h_assign:2',
+      content: { title: 'Existing', body: 'Old' },
+      trigger: { date: new Date(Date.now() + 60_000) },
+    });
+    mockScheduledNotifications.push({
+      identifier: 'new_assign_99',
+      content: { title: 'New assignment', body: 'Keep me' },
+      trigger: null,
+    });
+    mockCancelScheduled.mockClear();
+    mockScheduleNotificationAsync.mockClear();
     mockPrefs.set('notifications_enabled', 'false');
     const deadlineFuture = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
 
@@ -404,7 +433,8 @@ describe('notifications (emoji-free, localized he/en, respects notifications_ena
       },
     ]);
 
-    expect(mockCancelAll).toHaveBeenCalledTimes(1);
+    expect(mockCancelScheduled).toHaveBeenCalledWith('deadline_24h_assign:2');
+    expect(mockScheduledNotifications.map((n) => n.identifier)).toEqual(['new_assign_99']);
     expect(mockScheduleNotificationAsync).not.toHaveBeenCalled();
   });
 });

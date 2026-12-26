@@ -41,6 +41,8 @@ export function PanoptoStaffEditor({
   const [newHostName, setNewHostName] = useState('');
   const [newRole, setNewRole] = useState<PanoptoRecordingType>('Lecture');
   const draftEntriesRef = useRef<CoursePanoptoStaffEntry[]>(draftEntries);
+  const courseIdRef = useRef<number>(courseId);
+  courseIdRef.current = courseId;
 
   useEffect(() => {
     draftEntriesRef.current = draftEntries;
@@ -48,8 +50,13 @@ export function PanoptoStaffEditor({
 
   const serializedEntries = JSON.stringify(entries);
   if (prevSyncedProps.courseId !== courseId || prevSyncedProps.serialized !== serializedEntries) {
+    if (prevSyncedProps.courseId !== courseId) {
+      setImporting(false);
+      setImportNotice(null);
+    }
     setPrevSyncedProps({ courseId, serialized: serializedEntries });
     setDraftEntries(entries);
+    draftEntriesRef.current = entries;
   }
 
   const commitEntries = (next: CoursePanoptoStaffEntry[]) => {
@@ -97,10 +104,14 @@ export function PanoptoStaffEditor({
   };
 
   const handleImportClick = async () => {
+    const requestCourseId = courseId;
     setImporting(true);
     setImportNotice(null);
     try {
-      let members = await onImportFromMoodle(courseId);
+      let members = await onImportFromMoodle(requestCourseId);
+      if (courseIdRef.current !== requestCourseId) {
+        return;
+      }
       if ((!members || members.length === 0) && moodleStaff && moodleStaff.length > 0) {
         members = moodleStaff;
       }
@@ -111,7 +122,9 @@ export function PanoptoStaffEditor({
       const { merged } = mergeStaffMembers(draftEntriesRef.current, members);
       commitEntries(merged);
     } finally {
-      setImporting(false);
+      if (courseIdRef.current === requestCourseId) {
+        setImporting(false);
+      }
     }
   };
 

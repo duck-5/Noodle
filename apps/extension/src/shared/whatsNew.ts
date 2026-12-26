@@ -196,6 +196,7 @@ function extractPublishedGrades(syncResult: SyncResult): ExtractedGradeEntry[] {
     const courseId = Number(summary?.courseId ?? courseIdStr);
     const courseName = courseNameById.get(courseId) || `Course ${courseId}`;
     for (const item of summary?.items || []) {
+      if (item.itemType === 'course' || item.itemType === 'category') continue;
       if (normalizeGradeValue(item.gradeRaw) === null) continue;
       if (item.cmid && assignmentCmidKeys.has(`${courseId}:${item.cmid}`)) {
         // Already tracked via syncResult.assignments (prevents double-counting the same grade)
@@ -326,6 +327,75 @@ export function mergeSyncSnapshots(
     files: Array.from(mergedFileSet),
     recordings: Array.from(mergedRecSet),
     deadlines: mergedDeadlines,
+  };
+}
+
+/**
+ * When `currentSyncResult` introduces course IDs absent from `prevSnapshot.courseIds`,
+ * baselines only those newly added courses' current items into `prevSnapshot` so future
+ * syncs track changes in them without emitting false positives on their initial items
+ * and without acknowledging pending diffs in existing courses.
+ * Returns `null` if `prevSnapshot` has no `courseIds` baseline or no new courses exist.
+ */
+export function mergeNewCoursesIntoSnapshot(
+  prevSnapshot: LastSeenSnapshot | null,
+  currentSyncResult: SyncResult | null | undefined
+): LastSeenSnapshot | null {
+  if (!prevSnapshot || !currentSyncResult) return null;
+  if (!Array.isArray(prevSnapshot.courseIds) || prevSnapshot.courseIds.length === 0) {
+    return null;
+  }
+
+  const knownSet = new Set<number>(prevSnapshot.courseIds);
+  const currentCourseIds = collectSyncCourseIds(currentSyncResult);
+  const newCourseIds = currentCourseIds.filter((cid) => !knownSet.has(cid));
+  if (newCourseIds.length === 0) {
+    return null;
+  }
+
+  const newCourseSet = new Set<number>(newCourseIds);
+  const filteredGradeSummaries: NonNullable<SyncResult['gradeSummaries']> = {};
+  for (const [courseIdStr, summary] of Object.entries(currentSyncResult.gradeSummaries || {})) {
+    const cid = Number(summary?.courseId ?? courseIdStr);
+    if (newCourseSet.has(cid)) {
+      filteredGradeSummaries[Number(courseIdStr)] = summary;
+    }
+  }
+
+  const newCoursesOnlySync: SyncResult = {
+    ...currentSyncResult,
+    courses: (currentSyncResult.courses || []).filter((c) => newCourseSet.has(c.id)),
+    assignments: (currentSyncResult.assignments || []).filter((a) => newCourseSet.has(a.courseId)),
+    files: (currentSyncResult.files || []).filter((f) => newCourseSet.has(f.courseId)),
+    recordings: (currentSyncResult.recordings || []).filter((r) => newCourseSet.has(r.courseId)),
+    gradeSummaries: filteredGradeSummaries,
+  };
+
+  const newCoursesSnap = buildSyncSnapshot(newCoursesOnlySync);
+
+  return {
+    capturedAt: prevSnapshot.capturedAt,
+    courseIds: Array.from(new Set<number>([...prevSnapshot.courseIds, ...newCourseIds])).sort((a, b) => a - b),
+    grades: {
+      ...newCoursesSnap.grades,
+      ...(prevSnapshot.grades || {}),
+    },
+    files: Array.from(
+      new Set<string>([
+        ...(prevSnapshot.files || []).map((sig) => normalizeCourseFileSignature(sig)),
+        ...newCoursesSnap.files,
+      ])
+    ),
+    recordings: Array.from(
+      new Set<string>([
+        ...(prevSnapshot.recordings || []).map((id) => normalizeRecordingId(id)).filter(Boolean),
+        ...newCoursesSnap.recordings,
+      ])
+    ),
+    deadlines: {
+      ...newCoursesSnap.deadlines,
+      ...(prevSnapshot.deadlines || {}),
+    },
   };
 }
 

@@ -101,16 +101,17 @@ export async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
     return targetUrl;
   }
 
-  const token = typeof getStoredToken === 'function' ? await getStoredToken().catch(() => null) : null;
-  if (!token) return targetUrl;
+  const [token, privateToken] = await Promise.all([
+    typeof getStoredToken === 'function' ? getStoredToken().catch(() => null) : Promise.resolve(null),
+    typeof getStoredPrivateToken === 'function'
+      ? getStoredPrivateToken().catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  if (!token || !privateToken) return targetUrl;
 
   const fetchAutoLogin = async (): Promise<string> => {
-    const [sesskey, privateToken] = await Promise.all([
-      typeof getStoredSesskey === 'function' ? getStoredSesskey().catch(() => null) : Promise.resolve(null),
-      typeof getStoredPrivateToken === 'function'
-        ? getStoredPrivateToken().catch(() => null)
-        : Promise.resolve(null),
-    ]);
+    const sesskey =
+      typeof getStoredSesskey === 'function' ? await getStoredSesskey().catch(() => null) : null;
     const client = new MoodleClient(token, undefined, {
       sesskey: sesskey || undefined,
       devMode: false,
@@ -118,7 +119,7 @@ export async function resolveAutoLoginUrl(targetUrl: string): Promise<string> {
     });
     const [siteInfo, autoLogin] = await Promise.all([
       client.getSiteInfo(),
-      client.getAutoLoginKey(privateToken || undefined),
+      client.getAutoLoginKey(privateToken),
     ]);
     if (siteInfo?.userid && autoLogin?.key && autoLogin?.autologinurl) {
       return `${autoLogin.autologinurl}?userid=${siteInfo.userid}&key=${encodeURIComponent(

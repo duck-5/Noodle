@@ -17,7 +17,7 @@ import {
   getTrackedCourses,
   saveTrackedCourses,
 } from './database';
-import { getStoredToken, getStoredSesskey, saveToken } from './auth';
+import { getAuthSessionEpoch, getStoredToken, getStoredSesskey, saveToken } from './auth';
 
 export type SemesterProgressMode = 'assignments' | 'recordings' | 'total' | 'all';
 export type CoursesViewMode = 'list' | 'cards';
@@ -783,16 +783,24 @@ const isJestEnv =
 let lastSettingsSyncTimestamp = 0;
 let lastHasRemoteTrackedResult = false;
 let inFlightSettingsSync: Promise<boolean> | null = null;
+let inFlightSettingsSyncEpoch = 0;
 let pendingFollowUpPush = false;
 let pendingDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDebouncePromise: Promise<boolean> | null = null;
 let pendingDebounceResolvers: ((val: boolean) => void)[] = [];
+let pendingDebounceToken: string | undefined = undefined;
+
+function readAuthSessionEpoch(): number {
+  return typeof getAuthSessionEpoch === 'function' ? getAuthSessionEpoch() : 0;
+}
 
 export function resetSettingsSyncThrottle(): void {
   lastSettingsSyncTimestamp = 0;
   lastHasRemoteTrackedResult = false;
   inFlightSettingsSync = null;
+  inFlightSettingsSyncEpoch = 0;
   pendingFollowUpPush = false;
+  pendingDebounceToken = undefined;
   if (pendingDebounceTimer !== null) {
     clearTimeout(pendingDebounceTimer);
     pendingDebounceTimer = null;
@@ -806,16 +814,20 @@ export function resetSettingsSyncThrottle(): void {
 }
 
 async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> {
-  if (inFlightSettingsSync) {
+  const currentEpoch = readAuthSessionEpoch();
+  if (inFlightSettingsSync && inFlightSettingsSyncEpoch === currentEpoch) {
     return inFlightSettingsSync;
   }
 
-  const run = (async () => {
+  let run!: Promise<boolean>;
+  run = (async () => {
     try {
       const token = providedToken || (await getStoredToken());
-      if (!token) return false;
+      if (!token || readAuthSessionEpoch() !== currentEpoch) return false;
 
       const sesskey = await getStoredSesskey();
+      if (readAuthSessionEpoch() !== currentEpoch) return false;
+
       const client = new MoodleClient(token, undefined, {
         sesskey: sesskey || undefined,
         devMode: false,
@@ -827,6 +839,7 @@ async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> 
       const localShared = packLocalSharedSettings(timestamps);
 
       const merged = await syncManager.sync(localShared);
+      if (readAuthSessionEpoch() !== currentEpoch) return false;
 
       const latestTimestamps = readTimestamps();
       const newTimestamps: Record<string, number> = { ...timestamps };
@@ -860,15 +873,21 @@ async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> 
       console.error('[Mobile Sync] Failed to sync settings:', e);
       return false;
     } finally {
-      inFlightSettingsSync = null;
-      if (pendingFollowUpPush) {
+      if (run && inFlightSettingsSync === run) {
+        inFlightSettingsSync = null;
+      }
+      const sameEpoch = readAuthSessionEpoch() === currentEpoch;
+      if (pendingFollowUpPush && sameEpoch) {
         pendingFollowUpPush = false;
         performSettingsSync(providedToken, { pushLocal: true }).catch(() => {});
+      } else if (!sameEpoch) {
+        pendingFollowUpPush = false;
       }
     }
   })();
 
   inFlightSettingsSync = run;
+  inFlightSettingsSyncEpoch = currentEpoch;
   return run;
 }
 
@@ -878,8 +897,9 @@ export async function performSettingsSync(
 ): Promise<boolean> {
   const force = Boolean(options?.force);
   const pushLocal = Boolean(options?.pushLocal);
+  const currentEpoch = readAuthSessionEpoch();
 
-  if (inFlightSettingsSync) {
+  if (inFlightSettingsSync && inFlightSettingsSyncEpoch === currentEpoch) {
     if (force || pushLocal) {
       pendingFollowUpPush = true;
     }
@@ -890,12 +910,18 @@ export async function performSettingsSync(
     return lastHasRemoteTrackedResult;
   }
 
+  if (providedToken !== undefined) {
+    pendingDebounceToken = providedToken;
+  }
+
   if (force || isJestEnv) {
     if (pendingDebounceTimer !== null) {
       clearTimeout(pendingDebounceTimer);
       pendingDebounceTimer = null;
     }
-    const result = await executeSettingsSyncNow(providedToken);
+    const effectiveToken = providedToken ?? pendingDebounceToken;
+    pendingDebounceToken = undefined;
+    const result = await executeSettingsSyncNow(effectiveToken);
     const resolvers = pendingDebounceResolvers;
     pendingDebounceResolvers = [];
     pendingDebouncePromise = null;
@@ -910,10 +936,6 @@ export async function performSettingsSync(
     pendingDebouncePromise = new Promise<boolean>((resolve) => {
       pendingDebounceResolvers.push(resolve);
     });
-  } else {
-    return new Promise<boolean>((resolve) => {
-      pendingDebounceResolvers.push(resolve);
-    });
   }
 
   if (pendingDebounceTimer !== null) {
@@ -925,7 +947,9 @@ export async function performSettingsSync(
     const resolvers = pendingDebounceResolvers;
     pendingDebounceResolvers = [];
     pendingDebouncePromise = null;
-    executeSettingsSyncNow(providedToken)
+    const latestToken = pendingDebounceToken;
+    pendingDebounceToken = undefined;
+    executeSettingsSyncNow(latestToken)
       .then((res) => {
         for (const r of resolvers) r(res);
       })

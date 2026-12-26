@@ -2,7 +2,9 @@ import { Platform } from 'react-native';
 import {
   CookieJar,
   canAttemptAutoReauth,
+  classifySsoLoginErrorCategory,
   ensurePanoptoAuthenticated,
+  recordAutoReauthFailure,
   recordAutoReauthSuccess,
   runSync,
   RunSyncOptions,
@@ -36,6 +38,7 @@ import {
 import { performGoogleTasksSync } from './googleTasks';
 import {
   clearCredentials,
+  getAuthSessionEpoch,
   getStoredCredentials,
   getStoredSesskey,
   getStoredToken,
@@ -328,6 +331,10 @@ export async function triggerForegroundSync(
   }
 }
 
+function readAuthSessionEpoch(): number {
+  return typeof getAuthSessionEpoch === 'function' ? getAuthSessionEpoch() : 0;
+}
+
 async function runForegroundSyncInternal(
   onProgressState?: (state: SyncProgressState) => void,
   onPartialResult?: (partial: Partial<SyncResult>) => void,
@@ -335,15 +342,21 @@ async function runForegroundSyncInternal(
   executionOptions?: ForegroundSyncExecutionOptions
 ): Promise<SyncResult> {
   const startSyncEpoch = activeForegroundSyncEpoch;
+  const startAuthEpoch = readAuthSessionEpoch();
+  const isSessionStale = () =>
+    activeForegroundSyncEpoch !== startSyncEpoch ||
+    readAuthSessionEpoch() !== startAuthEpoch;
   const assertSessionActive = () => {
-    if (activeForegroundSyncEpoch !== startSyncEpoch) {
+    if (isSessionStale()) {
       throw new Error('Sync cancelled due to account logout.');
     }
   };
 
   let token: string | null = executionOptions?.initialToken?.trim() || (await getMoodleToken());
+  assertSessionActive();
   if (!token) {
     const renewed = extractTokenValue(await renewTokenSilently());
+    assertSessionActive();
     if (renewed) {
       token = renewed;
     }
@@ -384,17 +397,24 @@ async function runForegroundSyncInternal(
   } catch (e) {
     console.warn('Non-fatal: Failed to pull settings before assignment sync', e);
   }
+  assertSessionActive();
 
   let trackedIds = await getTrackedCourseIdsFromDb();
+  assertSessionActive();
   let syncCourseIds = trackedIds.filter((id) => Number.isFinite(id) && id > 0 && id !== MOCK_COURSE_ID);
   let settings = getLocalSettingsSnapshot();
   const creds = await getStoredCredentials();
+  assertSessionActive();
   const cachedCourseStaff = getCourseStaffMap();
   const cachedAssignments =
     scope === 'assignments' && typeof getAssignments === 'function' ? getAssignments() : undefined;
   // Snapshot baseline BEFORE partial sync callbacks overwrite SQLite tables
   const prevAssignmentsSnapshot =
     scope === 'recordings' || typeof getAssignments !== 'function' ? [] : getAssignments();
+  const hadPriorSyncBaseline =
+    Boolean(getPreference('last_synced_at')) ||
+    getPreference('assignments_notif_baseline_seeded') === 'true' ||
+    prevAssignmentsSnapshot.length > 0;
 
   const handleRunSyncProgress = (msg: string, progress?: number | SyncProgressState) => {
     if (progress && typeof progress === 'object') {
@@ -435,9 +455,10 @@ async function runForegroundSyncInternal(
       lang: settings.language,
       useNativeCookies: true,
       onEnsurePanoptoAuth: async (forceRefresh?: boolean): Promise<boolean> => {
+        if (isSessionStale()) return false;
         const keepAliveState = getMobileSessionKeepAliveState();
         const reauthCheck = canAttemptAutoReauth(keepAliveState);
-        const allowCreds = reauthCheck.reason !== 'credentials_invalidated';
+        const allowCreds = reauthCheck.allowed;
         const activeCreds = allowCreds ? creds : null;
 
         if (isNoodleNativeAvailable()) {
@@ -448,6 +469,7 @@ async function runForegroundSyncInternal(
             forceRefresh: Boolean(forceRefresh),
             sampleCourseId: syncCourseIds[0],
           });
+          if (isSessionStale()) return false;
           if (nativeRes.errorCode === 'INVALID_CREDENTIALS') {
             tripMobileInvalidCredentialsBreaker();
             if (typeof clearCredentials === 'function') {
@@ -457,12 +479,21 @@ async function runForegroundSyncInternal(
           }
           if (nativeRes.authenticated) {
             await flushCookiesNative().catch(() => false);
+            if (isSessionStale()) return false;
             saveMobileSessionKeepAliveState(
               recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'panopto')
             );
             return true;
           }
           if (!nativeRes.unsupported) {
+            if (activeCreds) {
+              saveMobileSessionKeepAliveState(
+                recordAutoReauthFailure(
+                  getMobileSessionKeepAliveState(),
+                  classifySsoLoginErrorCategory(nativeRes.errorCode)
+                )
+              );
+            }
             return false;
           }
         }
@@ -479,12 +510,14 @@ async function runForegroundSyncInternal(
             sampleCourseId: syncCourseIds[0],
             onInvalidCredentials: () => {
               jsInvalidCreds = true;
+              if (isSessionStale()) return;
               tripMobileInvalidCredentialsBreaker();
               if (typeof clearCredentials === 'function') {
                 void clearCredentials().catch(() => {});
               }
             },
             onSesskeyExtracted: (sk) => {
+              if (isSessionStale()) return;
               if (typeof saveSesskey === 'function') {
                 void saveSesskey(sk).catch(() => {});
               }
@@ -492,13 +525,19 @@ async function runForegroundSyncInternal(
           }
         ).catch(() => false);
 
+        if (isSessionStale()) return false;
         if (jsInvalidCreds) {
           return false;
         }
         if (ok) {
           await flushCookiesNative().catch(() => false);
+          if (isSessionStale()) return false;
           saveMobileSessionKeepAliveState(
             recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'panopto')
+          );
+        } else if (activeCreds) {
+          saveMobileSessionKeepAliveState(
+            recordAutoReauthFailure(getMobileSessionKeepAliveState(), 'generic')
           );
         }
         return ok;
@@ -514,7 +553,7 @@ async function runForegroundSyncInternal(
       undefined,
       sesskey || undefined,
       (partial) => {
-        if (activeForegroundSyncEpoch !== startSyncEpoch) return;
+        if (isSessionStale()) return;
         saveSyncResultToDatabase(partial as SyncResult, {
           panoptoEnabled: settings.panoptoEnabled,
           activeCourseIds: trackedIds,
@@ -533,15 +572,20 @@ async function runForegroundSyncInternal(
   try {
     result = await executeRunSync(token);
   } catch (err: unknown) {
+    assertSessionActive();
     if (isTokenAuthError(err)) {
       const freshToken = extractTokenValue(await renewTokenSilently());
+      assertSessionActive();
       if (freshToken) {
         try {
           await performSettingsSync(freshToken, { force: true });
+          assertSessionActive();
           trackedIds = await getTrackedCourseIdsFromDb();
+          assertSessionActive();
           syncCourseIds = trackedIds.filter((id) => Number.isFinite(id) && id > 0 && id !== MOCK_COURSE_ID);
           settings = getLocalSettingsSnapshot();
         } catch (settingsErr) {
+          assertSessionActive();
           console.warn('Non-fatal: Failed to re-sync settings after token renewal', settingsErr);
         }
         result = await executeRunSync(freshToken);
@@ -580,21 +624,25 @@ async function runForegroundSyncInternal(
   const sideEffects: Promise<unknown>[] = [];
 
   if (scope !== 'recordings') {
+    // Run sequentially so deadline rescheduling and new-assignment alerts never interfere
     sideEffects.push(
-      notifyNewAssignments({
-        prevAssignments: prevAssignmentsSnapshot,
-        nextAssignments: result.assignments,
-        hiddenAssignments: latestSettings.hiddenAssignments,
-        completedAssignments: latestSettings.completedAssignments,
-        uncompletedAssignments: latestSettings.uncompletedAssignments,
-        coursesCustomNames: latestSettings.coursesCustomNames,
-      }).catch((err) => {
-        console.warn('Non-fatal: New assignment notifications failed:', err);
-        return 0;
-      }),
-      scheduleDeadlineNotifications(result.assignments).catch((err) => {
-        console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
-      })
+      (async () => {
+        await scheduleDeadlineNotifications(result.assignments).catch((err) => {
+          console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
+        });
+        await notifyNewAssignments({
+          prevAssignments: prevAssignmentsSnapshot,
+          nextAssignments: result.assignments,
+          hiddenAssignments: latestSettings.hiddenAssignments,
+          completedAssignments: latestSettings.completedAssignments,
+          uncompletedAssignments: latestSettings.uncompletedAssignments,
+          coursesCustomNames: latestSettings.coursesCustomNames,
+          isInitialSync: !hadPriorSyncBaseline,
+        }).catch((err) => {
+          console.warn('Non-fatal: New assignment notifications failed:', err);
+          return 0;
+        });
+      })()
     );
 
     if (latestSettings.googleTasksEnabled) {
@@ -644,17 +692,27 @@ if (
         2;
 
       try {
+        const bgAuthEpoch = readAuthSessionEpoch();
         setPreference(LAST_BG_SYNC_ATTEMPT_PREF, new Date().toISOString());
 
         const trackedIds = await getTrackedCourseIdsFromDb();
+        if (readAuthSessionEpoch() !== bgAuthEpoch) {
+          return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+        }
         if (trackedIds.length === 0) {
           setPreference(LAST_BG_SYNC_STATUS_PREF, 'no_courses');
           return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
         }
 
         let token = await getMoodleToken();
+        if (readAuthSessionEpoch() !== bgAuthEpoch) {
+          return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+        }
         if (!token) {
           token = extractTokenValue(await renewTokenSilently());
+          if (readAuthSessionEpoch() !== bgAuthEpoch) {
+            return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+          }
         }
         if (!token) {
           setPreference(LAST_BG_SYNC_STATUS_PREF, 'no_token');
@@ -664,6 +722,9 @@ if (
         // Avoid interleaving SQLite writes if a foreground sync is already active
         if (activeForegroundSyncPromise) {
           await activeForegroundSyncPromise.catch(() => {});
+          if (readAuthSessionEpoch() !== bgAuthEpoch) {
+            return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+          }
           setPreference(LAST_BG_SYNC_AT_PREF, new Date().toISOString());
           setPreference(LAST_BG_SYNC_STATUS_PREF, 'joined_active');
           return successVal;
@@ -673,6 +734,9 @@ if (
           awaitPostSyncSideEffects: true,
           initialToken: token,
         });
+        if (readAuthSessionEpoch() !== bgAuthEpoch) {
+          return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+        }
         setPreference(LAST_BG_SYNC_AT_PREF, new Date().toISOString());
         setPreference(LAST_BG_SYNC_STATUS_PREF, 'success');
         return successVal;

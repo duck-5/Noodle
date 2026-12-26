@@ -1,4 +1,5 @@
 import type { SsoLoginErrorCategory } from './uiHelpers.js';
+import { fetchWithTimeout } from './runtimeEnv.js';
 
 export type AuthTargetKind = 'moodle' | 'panopto' | 'other';
 
@@ -138,6 +139,8 @@ export interface MoodleWebSessionTouchResult {
   reason: 'touched' | 'dashboard_alive' | 'expired' | 'network_error';
 }
 
+const DEFAULT_KEEPALIVE_TIMEOUT_MS = 15_000;
+
 /**
  * Probes and refreshes a TAU Moodle PHP web session (`MoodleSession`) via lightweight AJAX
  * `core_session_touch` or `/my/` fallback without touching `managetoken.php` (`wstoken`).
@@ -146,6 +149,8 @@ export async function touchMoodleWebSession(options: {
   baseUrl?: string;
   sesskey?: string | null;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<MoodleWebSessionTouchResult> {
   const cleanBase = (options.baseUrl || DEFAULT_MOODLE_BASE_URL).trim().replace(/\/+$/, '');
   const fetchImpl = options.fetchFn || globalThis.fetch;
@@ -153,6 +158,7 @@ export async function touchMoodleWebSession(options: {
     return { alive: false, reason: 'network_error' };
   }
 
+  const timeoutMs = options.timeoutMs ?? DEFAULT_KEEPALIVE_TIMEOUT_MS;
   const sesskey = options.sesskey?.trim() || null;
 
   // 1. Lightweight AJAX touch (~200 bytes) when sesskey is known
@@ -161,16 +167,22 @@ export async function touchMoodleWebSession(options: {
       const touchUrl = `${cleanBase}/lib/ajax/service.php?sesskey=${encodeURIComponent(
         sesskey
       )}&info=core_session_touch`;
-      const res = await fetchImpl(touchUrl, {
-        method: 'POST',
-        credentials: 'include',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        touchUrl,
+        {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify([{ index: 0, methodname: 'core_session_touch', args: {} }]),
+          ...(options.signal ? { signal: options.signal } : {}),
         },
-        body: JSON.stringify([{ index: 0, methodname: 'core_session_touch', args: {} }]),
-      });
+        timeoutMs
+      );
       if (res.status >= 500) {
         return { alive: false, reason: 'network_error' };
       }
@@ -194,12 +206,18 @@ export async function touchMoodleWebSession(options: {
   // 2. Dashboard check to verify live MoodleSession & extract a fresh sesskey
   try {
     const myUrl = `${cleanBase}/my/?_t=${Date.now()}`;
-    const res = await fetchImpl(myUrl, {
-      method: 'GET',
-      credentials: 'include',
-      cache: 'no-store',
-      redirect: 'follow',
-    });
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      myUrl,
+      {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        redirect: 'follow',
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+      timeoutMs
+    );
     if (res.status >= 500) {
       return { alive: false, reason: 'network_error' };
     }

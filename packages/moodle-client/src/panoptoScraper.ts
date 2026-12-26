@@ -117,13 +117,11 @@ export function extractPanoptoFolderId(input: string): string | null {
     return folderParamMatch[1].toLowerCase();
   }
 
-  // If it's a Panopto List/EmbeddedList/folders URL or a non-URL string containing a UUID, extract it
+  // Only extract UUID from URLs/paths that explicitly reference a Panopto folder endpoint
   if (
     /Sessions\/List\.aspx/i.test(decoded) ||
     /EmbeddedList\.aspx/i.test(decoded) ||
-    /folders\//i.test(decoded) ||
-    isPanoptoUrl(decoded) ||
-    !/^https?:\/\//i.test(decoded)
+    /folders\//i.test(decoded)
   ) {
     const uuidMatch = decoded.match(UUID_REGEX);
     if (uuidMatch) {
@@ -202,16 +200,23 @@ export function extractPanoptoFromCourseHtml(
 
     // Check single-video delivery ID FIRST so Login.aspx?ReturnUrl=...Viewer.aspx?id=... is never misclassified as a folder
     const deliveryId = extractPanoptoDeliveryId(decodedHref);
-    if (deliveryId && !seenDeliveries.has(deliveryId)) {
-      seenDeliveries.add(deliveryId);
+    if (deliveryId) {
       const innerText = decodeHTMLEntities(match[2].replace(/<[^>]+>/g, ''))
         .replace(/\s+/g, ' ')
         .trim();
-      deliveries.push({
-        id: deliveryId,
-        title: innerText,
-        recordingUrl: buildPanoptoViewerUrl(deliveryId, baseUrl),
-      });
+      if (!seenDeliveries.has(deliveryId)) {
+        seenDeliveries.add(deliveryId);
+        deliveries.push({
+          id: deliveryId,
+          title: innerText,
+          recordingUrl: buildPanoptoViewerUrl(deliveryId, baseUrl),
+        });
+      } else if (innerText) {
+        const existing = deliveries.find((d) => d.id === deliveryId);
+        if (existing && !existing.title) {
+          existing.title = innerText;
+        }
+      }
       continue;
     }
 
@@ -1300,6 +1305,22 @@ export function parseParticipantsHtml(html: string): CourseStaffMember[] {
   return staff;
 }
 
+let moodleLangToggleMutexTail: Promise<void> = Promise.resolve();
+
+async function withMoodleLangToggleMutex<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = moodleLangToggleMutexTail;
+  let release!: () => void;
+  moodleLangToggleMutexTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 /**
  * Fetches Teachers and Teaching Assistants from Moodle's Participants page (`/user/index.php?id={courseId}`)
  * with Moodle 4.x `core_table_get_dynamic_table_content` AJAX fallback when the table is dynamically rendered.
@@ -1417,8 +1438,7 @@ export async function fetchCourseStaffFromParticipantsPage(
       creds?.idNumber &&
       creds?.password
     ) {
-      const rootMoodle = cleanMoodle.replace(/\/\d{4}$/, '');
-      const ok = await ensureMoodleWebSessionWithCreds(rootMoodle, creds, jar, requestOptions);
+      const ok = await ensureMoodleWebSessionWithCreds(cleanMoodle, creds, jar, requestOptions);
       if (ok) {
         ({ response: res, finalUrl: landedUrl } = await panoptoFetchFollow(
           participantsUrl,
@@ -1437,15 +1457,18 @@ export async function fetchCourseStaffFromParticipantsPage(
     // If Moodle is rendered in English and multilang-filtered Hebrew-only staff names disappeared,
     // temporarily query with &lang=he and restore &lang=en so the user's Moodle session stays in English.
     if (staff.length === 0 && /<html[^>]*\blang=["']en/i.test(html)) {
-      try {
-        const heRes = await panoptoFetch(`${participantsUrl}&lang=he`, { method: 'GET' }, jar, requestOptions);
-        if (heRes.ok) {
-          const heHtml = await heRes.text();
-          staff = await extractFromPage(heHtml);
+      staff = await withMoodleLangToggleMutex(async () => {
+        try {
+          const heRes = await panoptoFetch(`${participantsUrl}&lang=he`, { method: 'GET' }, jar, requestOptions);
+          if (heRes.ok) {
+            const heHtml = await heRes.text();
+            return await extractFromPage(heHtml);
+          }
+          return [];
+        } finally {
+          await panoptoFetch(`${cleanMoodle}/my/?lang=en`, { method: 'GET' }, jar, requestOptions).catch(() => { });
         }
-      } finally {
-        await panoptoFetch(`${cleanMoodle}/my/?lang=en`, { method: 'GET' }, jar, requestOptions).catch(() => { });
-      }
+      });
     }
 
     return staff;
@@ -1616,8 +1639,8 @@ export function filterAndDeduplicateRecordings(
       ...(extractedId && !rec.id ? { id: extractedId } : {}),
       title: rec.title.trim(),
       publishedDate: normalizedDate,
-      type: rec.type || classified.type,
-      classificationSource: rec.classificationSource || classified.source,
+      type: classified.type,
+      classificationSource: classified.source,
     };
 
     const existing = byKey.get(key);
@@ -1827,7 +1850,7 @@ async function panoptoFetchHop(
       const adapterCookie = requestOptions?.cookieAdapter
         ? await requestOptions.cookieAdapter.getCookieHeader(url)
         : undefined;
-      const cookieStr = mergeCookieHeaders(adapterCookie, jar?.header());
+      const cookieStr = mergeCookieHeaders(adapterCookie, jar?.getCookieHeader(url));
       if (cookieStr) headers['Cookie'] = cookieStr;
     }
   }
@@ -1840,7 +1863,7 @@ async function panoptoFetchHop(
   );
   if (!isBrowser) {
     const setCookie = extractSetCookieHeader(res.headers);
-    if (jar) jar.ingest(setCookie);
+    if (jar) jar.ingestSetCookie(url, setCookie);
     if (requestOptions?.cookieAdapter?.ingestSetCookie) {
       await requestOptions.cookieAdapter.ingestSetCookie(url, setCookie);
     }
@@ -1959,6 +1982,7 @@ function parseAutoSubmitSsoForm(
     const inputRegex = /<input\b[^>]*>/gi;
     const params = new URLSearchParams();
     let hasSsoField = false;
+    let isCredentialForm = /type=["']password["']/i.test(formBody);
     let inputMatch: RegExpExecArray | null;
 
     while ((inputMatch = inputRegex.exec(formBody)) !== null) {
@@ -1969,8 +1993,11 @@ function parseAutoSubmitSsoForm(
         const fieldName = decodeHTMLEntities(nameMatch[1]);
         const fieldVal = valMatch ? decodeHTMLEntities(valMatch[1]) : '';
         params.append(fieldName, fieldVal);
+        if (/^(?:Ecom_User_ID|Ecom_User_Pid|Ecom_Password|logintoken|username|password)$/i.test(fieldName)) {
+          isCredentialForm = true;
+        }
         if (
-          /^(SAMLResponse|SAMLRequest|RelayState|wresult|wa|wctx|lti_message_type|oauth_consumer_key|token|auth)$/i.test(
+          /^(SAMLResponse|SAMLRequest|RelayState|wresult|wa|wctx|lti_message_type|oauth_consumer_key)$/i.test(
             fieldName
           )
         ) {
@@ -1979,34 +2006,72 @@ function parseAutoSubmitSsoForm(
       }
     }
 
-    if (
-      hasSsoField ||
-      /panopto|SSO\.php|saml|nidp\.tau\.ac\.il/i.test(rawAction)
-    ) {
-      let actionUrl = rawAction;
-      try {
-        actionUrl = rawAction.startsWith('http')
-          ? rawAction
-          : new URL(rawAction, baseActionUrl).href;
-      } catch {
-        // Keep rawAction if URL resolution fails
-      }
-      if ([...params.keys()].length > 0) {
-        return { actionUrl, params };
-      }
+    if (isCredentialForm) {
+      continue;
+    }
+
+    let actionUrl = rawAction;
+    try {
+      actionUrl = rawAction.startsWith('http')
+        ? rawAction
+        : new URL(rawAction, baseActionUrl).href;
+    } catch {
+      // Keep rawAction if URL resolution fails
+    }
+
+    const isGenericPanoptoPage = /\/Pages\/(?:Auth\/)?(?:Login|Home|Error)\.aspx/i.test(actionUrl);
+    if (isGenericPanoptoPage && !hasSsoField) {
+      continue;
+    }
+
+    const isExplicitSsoPhp = /\/blocks\/panopto\/SSO\.php\b|\bSSO\.php\b/i.test(actionUrl);
+    if ((hasSsoField || isExplicitSsoPhp) && [...params.keys()].length > 0) {
+      return { actionUrl, params };
     }
   }
 
   return null;
 }
 
-const inFlightMoodleWebSessionLogins = new Map<string, Promise<boolean>>();
+interface MoodleWebSessionFlightResult {
+  ok: boolean;
+  invalidCredentials: boolean;
+  sesskey?: string;
+  cookies: Record<string, string>;
+  jarSnapshot?: CookieJar;
+}
+
+function computeCredentialFingerprint(creds: MoodleCredentials): string {
+  const input = `${creds.username}\0${creds.idNumber}\0${creds.password}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function isTrustedNidpSsoUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'nidp.tau.ac.il';
+  } catch {
+    return false;
+  }
+}
+
+const inFlightMoodleWebSessionLogins = new Map<string, Promise<MoodleWebSessionFlightResult>>();
 
 /**
  * Performs a silent TAU NIDP SAML login to establish active web session cookies on
  * `nidp.tau.ac.il` and `moodle.tau.ac.il` using the user's stored Moodle credentials
  * (without resetting the user's mobile `wstoken`).
- * Deduplicates concurrent calls for the same Moodle base URL & username via a shared single-flight promise.
+ * Deduplicates concurrent calls for the same Moodle base URL & credential fingerprint via a shared single-flight promise,
+ * propagating cookies, extracted sesskey, and invalid-credential notifications to every joined caller.
  */
 export async function ensureMoodleWebSessionWithCreds(
   cleanMoodle: string,
@@ -2017,195 +2082,265 @@ export async function ensureMoodleWebSessionWithCreds(
   if (!creds?.username || !creds?.idNumber || !creds?.password) return false;
 
   const normalizedMoodle = cleanMoodle.replace(/\/+$/, '');
-  const flightKey = `${normalizedMoodle}::${creds.username}`;
-  const existing = inFlightMoodleWebSessionLogins.get(flightKey);
-  if (existing) {
-    return existing;
-  }
+  const flightKey = `${normalizedMoodle}::${creds.username}::${computeCredentialFingerprint(creds)}`;
 
-  const loginPromise = (async (): Promise<boolean> => {
-    try {
-      const { response: initialRes, finalUrl: initialUrl } = await panoptoFetchFollow(
-        `${normalizedMoodle}/login/index.php`,
-        { method: 'GET' },
-        jar,
-        requestOptions
-      );
-      let urlAfterLogin = initialUrl || `${normalizedMoodle}/login/index.php`;
-      let html1 = await initialRes.text();
+  let loginPromise = inFlightMoodleWebSessionLogins.get(flightKey);
+  const isLeader = !loginPromise;
 
-      // If we landed on the Moodle dashboard with a sesskey, Moodle web session is already active
-      const initialSesskeyMatch = html1.match(/"sesskey"\s*:\s*"([^"]+)"/);
-      if (urlAfterLogin.includes('moodle.tau.ac.il') && !urlAfterLogin.includes('/login/') && initialSesskeyMatch?.[1]) {
-        requestOptions?.onSesskeyExtracted?.(initialSesskeyMatch[1]);
-        console.log('[Panopto][SSO] Existing Moodle web session is already active.');
-        return true;
-      }
-
-      let ssoUrl = urlAfterLogin;
-      if (urlAfterLogin.includes('/auth/saml2/login.php')) {
-        const { response: samlRes, finalUrl: samlFinalUrl } = await panoptoFetchFollow(
-          urlAfterLogin,
+  if (!loginPromise) {
+    const flightJar = jar ? jar.clone() : new CookieJar();
+    const runFlight = async (): Promise<MoodleWebSessionFlightResult> => {
+      try {
+        const { response: initialRes, finalUrl: initialUrl } = await panoptoFetchFollow(
+          `${normalizedMoodle}/login/index.php`,
           { method: 'GET' },
-          jar,
+          flightJar,
           requestOptions
         );
-        ssoUrl = samlFinalUrl || urlAfterLogin;
-        html1 = await samlRes.text();
-      } else if (!ssoUrl.includes('nidp.tau.ac.il')) {
-        // Look for /auth/saml2/login.php link in login/index.php HTML
-        const samlLinkMatch = html1.match(/href=["'](https?:\/\/[^"']*\/auth\/saml2\/login\.php[^"']*)["']/i);
-        if (samlLinkMatch) {
-          const samlLoginUrl = decodeHTMLEntities(samlLinkMatch[1]);
+        let urlAfterLogin = initialUrl || `${normalizedMoodle}/login/index.php`;
+        let html1 = await initialRes.text();
+
+        // If we landed on the Moodle dashboard with a sesskey, Moodle web session is already active
+        const initialSesskeyMatch = html1.match(/"sesskey"\s*:\s*"([^"]+)"/);
+        const initialHasLoginForm = /id=["']login["']|name=["']logintoken["']|Ecom_User_ID/i.test(html1);
+        if (
+          urlAfterLogin.includes('moodle.tau.ac.il') &&
+          !urlAfterLogin.includes('/login/') &&
+          !urlAfterLogin.includes('/auth/saml2/') &&
+          !initialHasLoginForm &&
+          initialSesskeyMatch?.[1]
+        ) {
+          console.log('[Panopto][SSO] Existing Moodle web session is already active.');
+          return {
+            ok: true,
+            invalidCredentials: false,
+            sesskey: initialSesskeyMatch[1],
+            cookies: flightJar.toRecord(),
+            jarSnapshot: flightJar,
+          };
+        }
+
+        let ssoUrl = urlAfterLogin;
+        if (urlAfterLogin.includes('/auth/saml2/login.php')) {
           const { response: samlRes, finalUrl: samlFinalUrl } = await panoptoFetchFollow(
-            samlLoginUrl,
+            urlAfterLogin,
             { method: 'GET' },
-            jar,
+            flightJar,
             requestOptions
           );
-          ssoUrl = samlFinalUrl || samlLoginUrl;
+          ssoUrl = samlFinalUrl || urlAfterLogin;
           html1 = await samlRes.text();
-        }
-      }
-
-      if (!ssoUrl.includes('nidp.tau.ac.il')) {
-        return false;
-      }
-
-      console.log('[Panopto][SSO] Performing silent TAU NIDP login with stored credentials...');
-
-      // Parse initial auto-submitting form that sets up the NIDP SAML session
-      const formActionMatch1 = html1.match(/<form[^>]+action=["']([^"']+)["']/i);
-      if (formActionMatch1) {
-        const action = decodeHTMLEntities(formActionMatch1[1]);
-        ssoUrl = action.startsWith('http') ? action : new URL(action, 'https://nidp.tau.ac.il').href;
-
-        const params = new URLSearchParams();
-        const inputs = [...html1.matchAll(/<input\b([^>]+)>/gi)];
-        for (const m of inputs) {
-          const attrs = m[1];
-          const nMatch = attrs.match(/\bname=["']([^"']+)["']/i);
-          const vMatch = attrs.match(/\bvalue=["']([^"']*)["']/i);
-          if (nMatch && vMatch) {
-            params.append(decodeHTMLEntities(nMatch[1]), decodeHTMLEntities(vMatch[1]));
+        } else if (!ssoUrl.includes('nidp.tau.ac.il')) {
+          // Look for /auth/saml2/login.php link in login/index.php HTML
+          const samlLinkMatch = html1.match(/href=["'](https?:\/\/[^"']*\/auth\/saml2\/login\.php[^"']*)["']/i);
+          if (samlLinkMatch) {
+            const samlLoginUrl = decodeHTMLEntities(samlLinkMatch[1]);
+            const { response: samlRes, finalUrl: samlFinalUrl } = await panoptoFetchFollow(
+              samlLoginUrl,
+              { method: 'GET' },
+              flightJar,
+              requestOptions
+            );
+            ssoUrl = samlFinalUrl || samlLoginUrl;
+            html1 = await samlRes.text();
           }
         }
 
-        await panoptoFetch(
+        if (!isTrustedNidpSsoUrl(ssoUrl)) {
+          return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
+        }
+
+        console.log('[Panopto][SSO] Performing silent TAU NIDP login with stored credentials...');
+
+        // Parse initial auto-submitting form that sets up the NIDP SAML session
+        const formActionMatch1 = html1.match(/<form[^>]+action=["']([^"']+)["']/i);
+        if (formActionMatch1) {
+          const action = decodeHTMLEntities(formActionMatch1[1]);
+          ssoUrl = action.startsWith('http') ? action : new URL(action, ssoUrl).href;
+
+          const params = new URLSearchParams();
+          const inputs = [...html1.matchAll(/<input\b([^>]+)>/gi)];
+          for (const m of inputs) {
+            const attrs = m[1];
+            const nMatch = attrs.match(/\bname=["']([^"']+)["']/i);
+            const vMatch = attrs.match(/\bvalue=["']([^"']*)["']/i);
+            if (nMatch && vMatch) {
+              params.append(decodeHTMLEntities(nMatch[1]), decodeHTMLEntities(vMatch[1]));
+            }
+          }
+
+          const { finalUrl: afterInitUrl } = await panoptoFetchFollow(
+            ssoUrl,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: params.toString(),
+            },
+            flightJar,
+            requestOptions
+          );
+          if (afterInitUrl) ssoUrl = afterInitUrl;
+        }
+
+        if (!isTrustedNidpSsoUrl(ssoUrl)) {
+          return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
+        }
+
+        // Initiate NIDP login sequence
+        const { finalUrl: afterInitSeqUrl } = await panoptoFetchFollow(
           ssoUrl,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params.toString(),
+            body: 'option=credential&initiateLoginSequence=true&isAjax=true',
           },
-          jar,
+          flightJar,
           requestOptions
         );
-      }
+        if (afterInitSeqUrl) ssoUrl = afterInitSeqUrl;
 
-      // Initiate NIDP login sequence
-      await panoptoFetch(
-        ssoUrl,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: 'option=credential&initiateLoginSequence=true&isAjax=true',
-        },
-        jar,
-        requestOptions
-      );
-
-      // Submit credentials
-      const credBody = `option=credential&isAjax=true&Ecom_User_ID=${encodeURIComponent(creds.username)}&Ecom_User_Pid=${encodeURIComponent(creds.idNumber)}&Ecom_Password=${encodeURIComponent(creds.password)}`;
-      const credRes = await panoptoFetch(
-        ssoUrl,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: credBody,
-        },
-        jar,
-        requestOptions
-      );
-      const credText = await credRes.text();
-      if (credText.replace(/\s/g, '').includes('"isError":true')) {
-        console.warn('[Panopto][SSO] TAU NIDP rejected stored credentials.');
-        try {
-          requestOptions?.onInvalidCredentials?.();
-        } catch {
-          // Never mask invalid credential signal if callback throws
+        if (!isTrustedNidpSsoUrl(ssoUrl)) {
+          return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
         }
-        return false;
-      }
 
-      // Fetch SAMLResponse assertion
-      const finalSsoRes = await panoptoFetch(ssoUrl, { method: 'GET' }, jar, requestOptions);
-      const html2 = await finalSsoRes.text();
-
-      let samlResponse = '';
-      let relayState = '';
-      const finalInputs = [...html2.matchAll(/<input([^>]+)>/gi)];
-      for (const m of finalInputs) {
-        const nMatch = m[1].match(/name=["']([^"']+)["']/i);
-        const vMatch = m[1].match(/value=["']([^"']*)["']/i);
-        if (nMatch && vMatch) {
-          if (nMatch[1] === 'SAMLResponse') samlResponse = decodeHTMLEntities(vMatch[1]);
-          if (nMatch[1] === 'RelayState') relayState = decodeHTMLEntities(vMatch[1]);
+        // Submit credentials
+        const credBody = `option=credential&isAjax=true&Ecom_User_ID=${encodeURIComponent(creds.username)}&Ecom_User_Pid=${encodeURIComponent(creds.idNumber)}&Ecom_Password=${encodeURIComponent(creds.password)}`;
+        const { response: credRes, finalUrl: afterCredUrl } = await panoptoFetchFollow(
+          ssoUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: credBody,
+          },
+          flightJar,
+          requestOptions
+        );
+        if (afterCredUrl) ssoUrl = afterCredUrl;
+        const credText = await credRes.text();
+        if (credText.replace(/\s/g, '').includes('"isError":true')) {
+          console.warn('[Panopto][SSO] TAU NIDP rejected stored credentials.');
+          return { ok: false, invalidCredentials: true, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
         }
+
+        // Fetch SAMLResponse assertion
+        const { response: finalSsoRes, finalUrl: afterSamlGetUrl } = await panoptoFetchFollow(
+          ssoUrl,
+          { method: 'GET' },
+          flightJar,
+          requestOptions
+        );
+        if (afterSamlGetUrl) ssoUrl = afterSamlGetUrl;
+        const html2 = await finalSsoRes.text();
+
+        let samlResponse = '';
+        let relayState = '';
+        const finalInputs = [...html2.matchAll(/<input\b([^>]+)>/gi)];
+        for (const m of finalInputs) {
+          const nMatch = m[1].match(/\bname=["']([^"']+)["']/i);
+          const vMatch = m[1].match(/\bvalue=["']([^"']*)["']/i);
+          if (nMatch && vMatch) {
+            const fName = decodeHTMLEntities(nMatch[1]);
+            if (fName === 'SAMLResponse') samlResponse = decodeHTMLEntities(vMatch[1]);
+            if (fName === 'RelayState') relayState = decodeHTMLEntities(vMatch[1]);
+          }
+        }
+
+        const actionMatch = html2.match(/<form[^>]+action=["']([^"']+)["']/i);
+        if (!actionMatch || !samlResponse) {
+          return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
+        }
+
+        const rawActionUrl = decodeHTMLEntities(actionMatch[1]);
+        const actionUrl = rawActionUrl.startsWith('http')
+          ? rawActionUrl
+          : new URL(rawActionUrl, ssoUrl).href;
+        const bodyParams = new URLSearchParams();
+        bodyParams.append('SAMLResponse', samlResponse);
+        if (relayState) bodyParams.append('RelayState', relayState);
+
+        const { response: moodleRes, finalUrl: moodleFinalUrl } = await panoptoFetchFollow(
+          actionUrl,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: bodyParams.toString(),
+          },
+          flightJar,
+          requestOptions
+        );
+
+        const finalMoodleHtml = await moodleRes.text().catch(() => '');
+        const resolvedFinalUrl = (moodleFinalUrl || moodleRes.url || actionUrl).toLowerCase();
+        const hasLoginForm =
+          /id=["']login["']|name=["']logintoken["']|Ecom_User_ID/i.test(finalMoodleHtml);
+        const finalSesskeyMatch =
+          finalMoodleHtml.match(/"sesskey"\s*:\s*"([^"]+)"/) ||
+          finalMoodleHtml.match(/\bname=["']sesskey["'][^>]+value=["']([^"']+)["']/i);
+        const extractedSesskey = finalSesskeyMatch?.[1]?.trim();
+
+        if (
+          !moodleRes.ok ||
+          resolvedFinalUrl.includes('nidp.tau.ac.il') ||
+          resolvedFinalUrl.includes('/login/') ||
+          resolvedFinalUrl.includes('/auth/saml2/') ||
+          hasLoginForm ||
+          !extractedSesskey
+        ) {
+          return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
+        }
+
+        console.log(`[Panopto][SSO] TAU NIDP + Moodle SAML session established (status=${moodleRes.status}).`);
+        return {
+          ok: true,
+          invalidCredentials: false,
+          sesskey: extractedSesskey,
+          cookies: flightJar.toRecord(),
+          jarSnapshot: flightJar,
+        };
+      } catch (err) {
+        console.warn('[Panopto][SSO] Silent TAU SSO login failed:', err);
+        return { ok: false, invalidCredentials: false, cookies: flightJar.toRecord(), jarSnapshot: flightJar };
       }
+    };
 
-      const actionMatch = html2.match(/<form[^>]+action=["']([^"']+)["']/i);
-      if (!actionMatch || !samlResponse) {
-        return false;
-      }
+    loginPromise = runFlight();
+    inFlightMoodleWebSessionLogins.set(flightKey, loginPromise);
+  }
 
-      const actionUrl = decodeHTMLEntities(actionMatch[1]);
-      const bodyParams = new URLSearchParams();
-      bodyParams.append('SAMLResponse', samlResponse);
-      if (relayState) bodyParams.append('RelayState', relayState);
-
-      const { response: moodleRes, finalUrl: moodleFinalUrl } = await panoptoFetchFollow(
-        actionUrl,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: bodyParams.toString(),
-        },
-        jar,
-        requestOptions
-      );
-
-      const finalMoodleHtml = await moodleRes.text().catch(() => '');
-      const resolvedFinalUrl = (moodleFinalUrl || moodleRes.url || actionUrl).toLowerCase();
-      if (
-        !moodleRes.ok ||
-        resolvedFinalUrl.includes('nidp.tau.ac.il') ||
-        resolvedFinalUrl.includes('/login/index.php')
-      ) {
-        return false;
-      }
-
-      const finalSesskeyMatch = finalMoodleHtml.match(/"sesskey"\s*:\s*"([^"]+)"/);
-      if (finalSesskeyMatch?.[1]) {
-        requestOptions?.onSesskeyExtracted?.(finalSesskeyMatch[1]);
-      }
-
-      console.log(`[Panopto][SSO] TAU NIDP + Moodle SAML session established (status=${moodleRes.status}).`);
-      return true;
-    } catch (err) {
-      console.warn('[Panopto][SSO] Silent TAU SSO login failed:', err);
-      return false;
-    }
-  })();
-
-  inFlightMoodleWebSessionLogins.set(flightKey, loginPromise);
+  let result: MoodleWebSessionFlightResult;
   try {
-    return await loginPromise;
+    result = await loginPromise;
   } finally {
-    if (inFlightMoodleWebSessionLogins.get(flightKey) === loginPromise) {
+    if (isLeader && inFlightMoodleWebSessionLogins.get(flightKey) === loginPromise) {
       inFlightMoodleWebSessionLogins.delete(flightKey);
     }
   }
+
+  if (jar && result.jarSnapshot) {
+    jar.mergeFrom(result.jarSnapshot);
+  } else if (jar && result.cookies) {
+    for (const [k, v] of Object.entries(result.cookies)) {
+      if (!jar.has(k)) jar.set(k, v);
+    }
+  }
+
+  if (result.invalidCredentials) {
+    try {
+      requestOptions?.onInvalidCredentials?.();
+    } catch {
+      // Never mask invalid credential signal if callback throws
+    }
+  }
+
+  if (result.sesskey) {
+    try {
+      requestOptions?.onSesskeyExtracted?.(result.sesskey);
+    } catch {
+      // Non-fatal callback error
+    }
+  }
+
+  return result.ok;
 }
 
 /**
@@ -2223,13 +2358,21 @@ export async function ensurePanoptoAuthenticated(
   const cleanPanopto = baseUrl.replace(/\/+$/, '');
   const cleanMoodle = moodleBaseUrl.replace(/\/+$/, '');
   let didRunCredsLogin = false;
+  let credentialsInvalidated = false;
 
   const ensureWebSessionOnce = async (): Promise<boolean> => {
-    if (didRunCredsLogin || !creds?.username || !creds?.idNumber || !creds?.password) {
+    if (didRunCredsLogin || credentialsInvalidated || !creds?.username || !creds?.idNumber || !creds?.password) {
       return false;
     }
     didRunCredsLogin = true;
-    return await ensureMoodleWebSessionWithCreds(cleanMoodle, creds, jar, requestOptions);
+    const wrappedOptions: PanoptoRequestOptions = {
+      ...requestOptions,
+      onInvalidCredentials: () => {
+        credentialsInvalidated = true;
+        requestOptions?.onInvalidCredentials?.();
+      },
+    };
+    return await ensureMoodleWebSessionWithCreds(cleanMoodle, creds, jar, wrappedOptions);
   };
 
   const followSsoChain = async (startUrl: string): Promise<boolean> => {
@@ -2246,20 +2389,25 @@ export async function ensurePanoptoAuthenticated(
 
       // If redirected to Moodle login or TAU NIDP login, authenticate with stored credentials and retry startUrl
       if (
-        (currentUrl.includes('nidp.tau.ac.il') ||
-          currentUrl.includes('/login/index.php') ||
-          currentUrl.includes('/auth/saml2/login.php') ||
-          /id=["']login["']|name=["']logintoken["']/i.test(html)) &&
-        (await ensureWebSessionOnce())
+        currentUrl.includes('nidp.tau.ac.il') ||
+        currentUrl.includes('/login/index.php') ||
+        currentUrl.includes('/auth/saml2/login.php') ||
+        /id=["']login["']|name=["']logintoken["']/i.test(html)
       ) {
-        ({ response: currentRes, finalUrl: currentUrl } = await panoptoFetchFollow(
-          startUrl,
-          { method: 'GET' },
-          jar,
-          requestOptions
-        ));
-        if (!currentUrl) currentUrl = startUrl;
-        html = await currentRes.text();
+        const loggedIn = await ensureWebSessionOnce();
+        if (credentialsInvalidated) {
+          return false;
+        }
+        if (loggedIn) {
+          ({ response: currentRes, finalUrl: currentUrl } = await panoptoFetchFollow(
+            startUrl,
+            { method: 'GET' },
+            jar,
+            requestOptions
+          ));
+          if (!currentUrl) currentUrl = startUrl;
+          html = await currentRes.text();
+        }
       }
 
       for (let hop = 0; hop < 6; hop++) {
@@ -2285,7 +2433,30 @@ export async function ensurePanoptoAuthenticated(
       if (currentAspxAuth && currentAspxAuth !== initialAspxAuth) {
         return true;
       }
-      return currentRes.ok && isPanoptoUrl(currentUrl) && !/\/Auth\/Login\.aspx/i.test(currentUrl);
+      if (!currentRes.ok || !isPanoptoUrl(currentUrl)) {
+        return false;
+      }
+      if (/\/(?:Auth\/Login|Pages\/Error)\.aspx/i.test(currentUrl)) {
+        return false;
+      }
+
+      const isExplicitGuest =
+        /["']?isAuthenticated["']?\s*:\s*false/i.test(html) ||
+        /userId["']?\s*[:=]\s*["']00000000-0000-0000-0000-000000000000["']/i.test(html) ||
+        /id=["']login["']|name=["']logintoken["']/i.test(html);
+      if (isExplicitGuest) {
+        return false;
+      }
+
+      if (!jar) {
+        const hasPositiveAuthMarker =
+          /["']?isAuthenticated["']?\s*:\s*true/i.test(html) ||
+          /userId["']?\s*[:=]\s*["'](?!00000000-0000-0000-0000-000000000000)[0-9a-f-]{36}["']/i.test(html) ||
+          /\/Auth\/Logout\.aspx/i.test(html);
+        return hasPositiveAuthMarker;
+      }
+
+      return true;
     } catch {
       return false;
     }
@@ -2386,6 +2557,9 @@ export async function ensurePanoptoAuthenticated(
   // 2. Ensure Moodle web session is active and try Moodle's Panopto block SSO endpoint
   if (creds?.username && creds?.idNumber && creds?.password) {
     await ensureWebSessionOnce();
+    if (credentialsInvalidated) {
+      return false;
+    }
   }
 
   const ssoQuery = requestOptions?.sampleCourseId ? `?course_id=${requestOptions.sampleCourseId}` : '';
@@ -2394,6 +2568,9 @@ export async function ensurePanoptoAuthenticated(
   if (viaMoodleSso) {
     console.log('[Panopto][SSO] Authenticated Panopto via Moodle blocks/panopto/SSO.php');
     return true;
+  }
+  if (credentialsInvalidated) {
+    return false;
   }
 
   // 3. Fallback: Panopto Auth/Login.aspx external Moodle provider bounce (?instance=Moodle<year>&AllowBounce=true)
@@ -2481,23 +2658,37 @@ export async function resolvePanoptoViaLti(
     }
 
     const ltiParams = new URLSearchParams();
+    const paramFolderIds: string[] = [];
+    const endpointFolderIds: string[] = [];
+    const responseFolderIds: string[] = [];
+
     if (Array.isArray(launchData.parameters)) {
       for (const p of launchData.parameters) {
         if (p && p.name !== undefined) {
           const paramName = String(p.name);
           const paramVal = String(p.value ?? '');
           ltiParams.append(paramName, paramVal);
-          const paramFolder = extractPanoptoFolderId(paramVal);
-          if (paramFolder && !folderIds.includes(paramFolder)) {
-            folderIds.push(paramFolder);
+          if (
+            /^(?:oauth_nonce|oauth_consumer_key|tool_consumer_instance_guid)$/i.test(paramName)
+          ) {
+            continue;
+          }
+          const isExplicitFolderParam = /folder/i.test(paramName);
+          const hasExplicitFolderValue =
+            /(?:folderID\s*=|Sessions\/List\.aspx|EmbeddedList\.aspx|folders\/)/i.test(paramVal);
+          if (isExplicitFolderParam || hasExplicitFolderValue) {
+            const paramFolder = extractPanoptoFolderId(paramVal);
+            if (paramFolder && !paramFolderIds.includes(paramFolder)) {
+              paramFolderIds.push(paramFolder);
+            }
           }
         }
       }
     }
 
     const endpointFolder = extractPanoptoFolderId(endpoint);
-    if (endpointFolder && !folderIds.includes(endpointFolder)) {
-      folderIds.push(endpointFolder);
+    if (endpointFolder && !endpointFolderIds.includes(endpointFolder)) {
+      endpointFolderIds.push(endpointFolder);
     }
 
     // Use credentials: 'omit' in browser context so Panopto's LTI.aspx endpoint does not
@@ -2540,8 +2731,8 @@ export async function resolvePanoptoViaLti(
     for (const candidateUrl of [ltiFinalUrl, ltiRes.url]) {
       if (candidateUrl) {
         const redirectedFolder = extractPanoptoFolderId(candidateUrl);
-        if (redirectedFolder && !folderIds.includes(redirectedFolder)) {
-          folderIds.push(redirectedFolder);
+        if (redirectedFolder && !responseFolderIds.includes(redirectedFolder)) {
+          responseFolderIds.push(redirectedFolder);
         }
       }
     }
@@ -2549,6 +2740,12 @@ export async function resolvePanoptoViaLti(
     const ltiHtml = await ltiRes.text();
     const extracted = extractPanoptoFromCourseHtml(ltiHtml, panoptoBaseUrl);
     for (const fid of extracted.folderIds) {
+      if (!responseFolderIds.includes(fid)) {
+        responseFolderIds.push(fid);
+      }
+    }
+
+    for (const fid of [...responseFolderIds, ...endpointFolderIds, ...paramFolderIds]) {
       if (!folderIds.includes(fid)) {
         folderIds.push(fid);
       }
@@ -2681,7 +2878,11 @@ export async function discoverPanoptoFromMoodleBlocks(
           const cfgName = String(cfg?.name || '').toLowerCase();
           const cfgVal = String(cfg?.value || '');
           if (!cfgVal) continue;
-          if (bName.includes('panopto') || isPanoptoModuleName(title) || cfgName.includes('panopto') || cfgName.includes('folder') || cfgName.includes('course')) {
+          if (/^(?:oauth_|tool_consumer_instance_guid)/i.test(cfgName)) {
+            continue;
+          }
+          const hasExplicitFolderVal = /(?:folderID\s*=|Sessions\/List\.aspx|EmbeddedList\.aspx|folders\/)/i.test(cfgVal);
+          if (cfgName.includes('folder') || hasExplicitFolderVal) {
             const fid = extractPanoptoFolderId(cfgVal);
             if (fid && !seenFolders.has(fid)) {
               seenFolders.add(fid);
@@ -2706,7 +2907,17 @@ export async function discoverPanoptoFromMoodleBlocks(
       try {
         const blockJar = blockFetchContext?.jar ?? null;
         if (blockJar && blockFetchContext?.moodleCookies) {
-          blockJar.ingestCookieHeader(blockFetchContext.moodleCookies);
+          for (const part of blockFetchContext.moodleCookies.split(';')) {
+            const trimmed = part.trim();
+            const eq = trimmed.indexOf('=');
+            if (eq > 0) {
+              const name = trimmed.slice(0, eq).trim();
+              const value = trimmed.slice(eq + 1).trim();
+              if (name && !blockJar.has(name)) {
+                blockJar.set(name, value);
+              }
+            }
+          }
         }
         const formParams = new URLSearchParams({
           courseid: String(courseId),
@@ -3286,7 +3497,15 @@ export async function discoverCourseFolderFromBrowse(
   const matchesCourseFolder = (folderName: string): boolean => {
     if (!folderName) return false;
     const expectedYearMatch = String(courseInfo.year || '').match(/\b(20\d{2})\b/);
-    const folderYearMatch = folderName.match(/-\s*(20\d{2})\s*-|\b(20\d{2})\b/);
+    let folderNameForYear = folderName;
+    if (full10Digits) {
+      folderNameForYear = folderNameForYear.split(full10Digits).join(' ');
+    }
+    if (dashedCourseCode) {
+      folderNameForYear = folderNameForYear.split(dashedCourseCode).join(' ');
+    }
+    folderNameForYear = folderNameForYear.replace(/\b\d{4}-\d{4}(?:-\d{2})?\b/g, ' ');
+    const folderYearMatch = folderNameForYear.match(/-\s*(20\d{2})\s*-|\b(20\d{2})\b/);
     const folderYear = folderYearMatch ? (folderYearMatch[1] || folderYearMatch[2]) : '';
     if (expectedYearMatch && folderYear && folderYear !== expectedYearMatch[1]) {
       return false;

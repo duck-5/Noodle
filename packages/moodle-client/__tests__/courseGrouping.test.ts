@@ -234,4 +234,95 @@ describe('Mode A & Mode B Course Grouping', () => {
     expect(aggregated.announcements).toHaveLength(1);
     expect(aggregated.gradeSummary?.courseTotalFormatted).toBe('94.00');
   });
+
+  it('preserves distinct files and folders with matching names/sizes inside the same sub-course while deduplicating across different sub-courses', () => {
+    const { academicCourses } = groupEnrolledCourses(mockCourses);
+    const biostat = academicCourses.find((c) => c.courseCode === '01022312')!;
+
+    const sameCourseDupSync: SyncResult = {
+      assignments: [],
+      files: [
+        {
+          id: 1,
+          fileName: 'slides.pdf',
+          fileSize: 5000,
+          fileUrl: 'https://moodle.tau.ac.il/f1',
+          mimeType: 'application/pdf',
+          sectionName: 'Week 1',
+          timeModified: 100,
+          courseId: 101,
+          courseName: 'Course',
+        },
+        {
+          id: 2,
+          fileName: 'slides.pdf',
+          fileSize: 5000,
+          fileUrl: 'https://moodle.tau.ac.il/f2',
+          mimeType: 'application/pdf',
+          sectionName: 'Week 2',
+          timeModified: 200,
+          courseId: 101, // SAME sub-course
+          courseName: 'Course',
+        },
+        {
+          id: 3,
+          fileName: 'slides.pdf',
+          fileSize: 5000,
+          fileUrl: 'https://moodle.tau.ac.il/f3',
+          mimeType: 'application/pdf',
+          sectionName: 'Week 1',
+          timeModified: 100,
+          courseId: 102, // DIFFERENT merged sub-course -> collapsed
+          courseName: 'Recitation',
+        },
+      ],
+      folders: [
+        {
+          id: 10,
+          instanceId: 10,
+          courseId: 101,
+          courseName: 'Course',
+          sectionId: 1,
+          sectionName: 'Week 1',
+          name: 'Resources',
+          moodleUrl: 'https://moodle.tau.ac.il/mod/folder/view.php?id=10',
+          totalSize: 100,
+          files: [{ fileName: 'a.pdf', relativePath: '', fileSize: 100, fileUrl: 'u1', downloadUrl: 'u1', timeModified: 1 }],
+        },
+        {
+          id: 11,
+          instanceId: 11,
+          courseId: 101, // SAME sub-course
+          courseName: 'Course',
+          sectionId: 2,
+          sectionName: 'Week 2',
+          name: 'Resources',
+          moodleUrl: 'https://moodle.tau.ac.il/mod/folder/view.php?id=11',
+          totalSize: 100,
+          files: [{ fileName: 'b.pdf', relativePath: '', fileSize: 100, fileUrl: 'u2', downloadUrl: 'u2', timeModified: 2 }],
+        },
+        {
+          id: 12,
+          instanceId: 12,
+          courseId: 102, // DIFFERENT sub-course -> collapsed
+          courseName: 'Recitation',
+          sectionId: 3,
+          sectionName: 'Week 1',
+          name: 'Resources',
+          moodleUrl: 'https://moodle.tau.ac.il/mod/folder/view.php?id=12',
+          totalSize: 100,
+          files: [{ fileName: 'c.pdf', relativePath: '', fileSize: 100, fileUrl: 'u3', downloadUrl: 'u3', timeModified: 3 }],
+        },
+      ],
+      meetings: [],
+      errors: [],
+      syncedAt: new Date().toISOString(),
+    };
+
+    const aggregated = aggregateUnifiedCourseItems(biostat, sameCourseDupSync);
+    expect(aggregated.files).toHaveLength(2);
+    expect(aggregated.files.map((f) => f.id)).toEqual([1, 2]);
+    expect(aggregated.folders).toHaveLength(2);
+    expect(aggregated.folders.map((fld) => fld.id)).toEqual([10, 11]);
+  });
 });

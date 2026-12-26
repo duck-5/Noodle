@@ -41,7 +41,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
 
   private decodeHtmlEntities(text: string): string {
     const entities: { [key: string]: string } = {
-      '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#x27;': "'"
+      '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#039;': "'", '&#x27;': "'"
     };
     return text.replace(/&[#\w]+;/g, (m) => entities[m] || m);
   }
@@ -67,18 +67,27 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   }
 
   public isOperationSupported(_operationName: string): boolean {
-    if (this.context.enableScraping === false) {
+    if (this.context.enableScraping !== true) {
       return true;
     }
     return !RestMoodleStrategy.isCoolingDown();
   }
 
   private getRestEndpoint(): string {
-    const base = this.context.baseUrl.replace(/\/$/, '');
+    const base = this.context.baseUrl.replace(/\/+$/, '');
     if (base.endsWith('/webservice/rest/server.php')) {
       return base;
     }
     return `${base}/webservice/rest/server.php`;
+  }
+
+  private getArchiveOverride(year?: number): string | undefined {
+    const normalizedBase = this.context.baseUrl.replace(/\/+$/, '');
+    if (!year || year === new Date().getFullYear()) {
+      return undefined;
+    }
+    const candidate = `${new URL(normalizedBase).origin}/${year}`;
+    return candidate === normalizedBase ? undefined : candidate;
   }
 
   public async apiCall(
@@ -88,7 +97,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     baseUrlOverride?: string,
     tokenOverride?: string
   ): Promise<any> {
-    if (RestMoodleStrategy.isCoolingDown() && this.context.enableScraping !== false) {
+    if (RestMoodleStrategy.isCoolingDown() && this.context.enableScraping === true) {
       const remainingMins = Math.ceil(RestMoodleStrategy.getCooldownRemainingMs() / 60000);
       throw new UnsupportedStrategyError(
         'REST',
@@ -185,7 +194,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
           message.includes('Access to the function')
         ));
 
-      if (isAccessOrServiceError && this.context.enableScraping !== false) {
+      if (isAccessOrServiceError && this.context.enableScraping === true) {
         RestMoodleStrategy.markUnavailable(60 * 60 * 1000);
       }
 
@@ -237,6 +246,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     }
 
     if (Array.isArray(rootCourses)) {
+      const normalizedBaseUrl = this.context.baseUrl.replace(/\/+$/, '');
       rootCourses.forEach(c => {
         let year = String(currentYear);
         if (c.idnumber) {
@@ -248,8 +258,10 @@ export class RestMoodleStrategy implements IMoodleStrategy {
           if (match) year = match[1];
         }
         c.year = year;
-        c.instanceUrl = `${new URL(this.context.baseUrl).origin}/${year === String(currentYear) ? '' : year}`;
-        this.courseYearMap.set(c.id, parseInt(year, 10));
+        // Root-fetched courses always live on this.context.baseUrl unless an explicit instanceUrl was already provided.
+        c.instanceUrl = c.instanceUrl
+          ? String(c.instanceUrl).replace(/\/+$/, '')
+          : normalizedBaseUrl;
       });
       allCourses.push(...rootCourses);
     }
@@ -266,25 +278,6 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     }
     const res = await this.apiCall('mod_assign_get_assignments', params);
 
-    const currentYear = new Date().getFullYear();
-    if (res && Array.isArray(res.courses)) {
-      res.courses.forEach((c: any) => {
-        let year = String(currentYear);
-        if (c.shortname) {
-          const match = c.shortname.match(/^(\d{4}-?\d{4})-(\d{2})-(\d{4})-(\d)$/);
-          if (match) year = match[3];
-        }
-        if (year === String(currentYear) && c.fullname) {
-          const match = c.fullname.match(/\b(20\d{2})\b/);
-          if (match) year = match[1];
-        }
-        this.courseYearMap.set(c.id, parseInt(year, 10));
-        if (Array.isArray(c.assignments)) {
-          c.assignments.forEach((a: any) => this.assignYearMap.set(a.id, parseInt(year, 10)));
-        }
-      });
-    }
-
     if (res && res.courses) {
       res.courses = Array.from(new Map(res.courses.map((c: any) => [c.id, c])).values());
     }
@@ -293,18 +286,12 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   }
 
   public async getSubmissionStatus(assignId: number, cmid?: number): Promise<RawSubmissionStatus> {
-    const currentYear = new Date().getFullYear();
-    const year = this.assignYearMap.get(assignId);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(this.assignYearMap.get(assignId));
     return this.apiCall('mod_assign_get_submission_status', { assignid: assignId }, 'POST', baseUrlOverride);
   }
 
   public async getGradeItems(courseId: number, userId: number): Promise<RawGradeReportResponse> {
-    const currentYear = new Date().getFullYear();
-    const year = this.courseYearMap.get(courseId);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(this.courseYearMap.get(courseId));
     return this.apiCall('gradereport_user_get_grade_items', {
       courseid: courseId,
       userid: userId
@@ -314,9 +301,8 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   public async getQuizzes(courseIds: number[]): Promise<RawMoodleQuiz[]> {
     if (!courseIds || courseIds.length === 0) return [];
     const currentYear = new Date().getFullYear();
-    const urlHost = new URL(this.context.baseUrl).origin;
 
-    // Partition courseIds by their Moodle instance year (root vs archive year)
+    // Partition courseIds by their Moodle instance year (root vs actual archive year)
     const buckets = new Map<number | undefined, number[]>();
     for (const id of courseIds) {
       const yr = this.courseYearMap.get(id);
@@ -331,15 +317,17 @@ export class RestMoodleStrategy implements IMoodleStrategy {
       ids.forEach((id, idx) => {
         params[`courseids[${idx}]`] = id;
       });
-      const baseUrlOverride = archiveYear ? `${urlHost}/${archiveYear}` : undefined;
+      const baseUrlOverride = this.getArchiveOverride(archiveYear);
       try {
         const res = await this.apiCall('mod_quiz_get_quizzes_by_courses', params, 'POST', baseUrlOverride);
         if (res && Array.isArray(res.quizzes)) {
           for (const q of res.quizzes) {
-            const effectiveYear = archiveYear || this.courseYearMap.get(q.course) || currentYear;
-            this.quizYearMap.set(q.id, effectiveYear);
-            if (q.coursemodule) {
-              this.cmidYearMap.set(q.coursemodule, effectiveYear);
+            const effectiveYear = archiveYear || this.courseYearMap.get(q.course);
+            if (effectiveYear) {
+              this.quizYearMap.set(q.id, effectiveYear);
+              if (q.coursemodule) {
+                this.cmidYearMap.set(q.coursemodule, effectiveYear);
+              }
             }
             allQuizzes.push(q);
           }
@@ -363,10 +351,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   }
 
   public async getQuizAttempts(quizId: number): Promise<RawMoodleQuizAttempt[]> {
-    const currentYear = new Date().getFullYear();
-    const year = this.quizYearMap.get(quizId);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(this.quizYearMap.get(quizId));
     try {
       const res = await this.apiCall('mod_quiz_get_user_attempts', {
         quizid: quizId,
@@ -393,10 +378,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   }
 
   public async updateActivityCompletionManually(cmid: number, completed: boolean): Promise<boolean> {
-    const currentYear = new Date().getFullYear();
-    const year = this.cmidYearMap.get(cmid);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(this.cmidYearMap.get(cmid));
     try {
       const res = await this.apiCall('core_completion_update_activity_completion_status_manually', {
         cmid,
@@ -410,10 +392,8 @@ export class RestMoodleStrategy implements IMoodleStrategy {
   }
 
   public async getCourseContents(courseId: number): Promise<RawCourseSection[]> {
-    const currentYear = new Date().getFullYear();
     const year = this.courseYearMap.get(courseId);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(year);
     const sections = await this.apiCall('core_course_get_contents', { courseid: courseId }, 'POST', baseUrlOverride);
     if (year && Array.isArray(sections)) {
       for (const sec of sections) {
@@ -534,6 +514,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
       'options[userevents]': 1,
       'options[timeend]': 4102444800 + 86400,
       'options[timestart]': 4102444800 - 86400,
+      moodlewssettingfilter: 'false',
     });
 
     if (!response || !response.events) return null;
@@ -542,28 +523,23 @@ export class RestMoodleStrategy implements IMoodleStrategy {
 
     allEvents.sort((a: any, b: any) => b.id - a.id);
     const syncEvent = allEvents[0];
-    let cleanJson = syncEvent.description.replace(/(<([^>]+)>)/gi, '').trim();
-    if (cleanJson.includes('&quot;') || cleanJson.includes('&amp;') || cleanJson.includes('&#39;')) {
-      cleanJson = cleanJson
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&amp;/g, '&');
+    let cleanJson = String(syncEvent.description ?? '').trim();
+    if (!cleanJson.startsWith('{')) {
+      cleanJson = cleanJson.replace(/(<([^>]+)>)/gi, '').trim();
     }
+    cleanJson = this.decodeHtmlEntities(cleanJson).trim();
     try {
       return JSON.parse(cleanJson);
     } catch (parseErr) {
       console.warn('[RestMoodleStrategy] Malformed JSON in NOODLE_SYNC_DATA calendar event:', parseErr);
-      return null;
+      throw parseErr;
     }
   }
 
   public async getCourseStaff(courseId: number): Promise<CourseStaffMember[]> {
     const currentYear = new Date().getFullYear();
     const year = this.courseYearMap.get(courseId);
-    const urlHost = new URL(this.context.baseUrl).origin;
-    const baseUrlOverride = year && year !== currentYear ? `${urlHost}/${year}` : undefined;
+    const baseUrlOverride = this.getArchiveOverride(year);
     const tokenOverride = year && year !== currentYear ? this.archiveTokens.get(year) : undefined;
 
     const users = await this.apiCall(

@@ -11,11 +11,13 @@ from pathlib import Path
 def run_command(args, cwd):
     """Runs a subprocess portably across Linux, macOS, and Windows."""
     resolved = list(args)
-    if resolved and resolved[0] == "pnpm":
-        pnpm_path = shutil.which("pnpm")
-        if pnpm_path:
-            resolved[0] = pnpm_path
-    subprocess.run(resolved, cwd=cwd, check=True, shell=(os.name == "nt"))
+    use_shell = False
+    if resolved:
+        cmd_path = shutil.which(resolved[0]) or resolved[0]
+        resolved[0] = cmd_path
+        if os.name == "nt":
+            use_shell = Path(cmd_path).suffix.lower() in {".cmd", ".bat"}
+    subprocess.run(resolved, cwd=cwd, check=True, shell=use_shell)
 
 
 def create_zip_from_dir(source_dir, output_zip, strip_manifest_key=False):

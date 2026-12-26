@@ -39,14 +39,37 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function getClientIp(req) {
-  const cfIp = req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp.trim()) {
-    return cfIp.trim().slice(0, 64);
+function resolveTrustProxy(value) {
+  const raw = value ?? process.env.TRUST_PROXY ?? false;
+  if (raw === 'cloudflare' || raw === 'nginx') return raw;
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'cloudflare' || normalized === 'nginx') return normalized;
   }
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim().slice(0, 64);
+  return false;
+}
+
+function getClientIp(req, trustProxy = false) {
+  if (trustProxy === 'cloudflare') {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return cfIp.trim().slice(0, 64);
+    }
+  } else if (trustProxy === 'nginx') {
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return realIp.trim().slice(0, 64);
+    }
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const hops = xff
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (hops.length > 0) {
+        return hops[hops.length - 1].slice(0, 64);
+      }
+    }
   }
   return req.socket?.remoteAddress || 'unknown';
 }
@@ -106,6 +129,15 @@ export function createFeedbackServer(options = {}) {
     options.duplicateWindowMs ?? Number(process.env.FEEDBACK_DUPLICATE_WINDOW_MS ?? 5 * 60 * 1000);
   const maxStorageBytes =
     options.maxStorageBytes ?? Number(process.env.FEEDBACK_MAX_STORAGE_BYTES ?? 20 * 1024 * 1024);
+  const trustProxy = resolveTrustProxy(options.trustProxy);
+  const maxTrackedIps = Math.max(
+    1,
+    options.maxTrackedIps ?? Number(process.env.FEEDBACK_MAX_TRACKED_IPS ?? 5000)
+  );
+  const listRateLimitMax =
+    options.listRateLimitMax ?? Number(process.env.FEEDBACK_LIST_RATE_LIMIT_MAX ?? 60);
+  const listRateLimitWindowMs =
+    options.listRateLimitWindowMs ?? Number(process.env.FEEDBACK_LIST_RATE_LIMIT_WINDOW_MS ?? 60_000);
   const maxPendingWrites = options.maxPendingWrites ?? 20;
   const allowedOrigins = new Set(
     options.allowedOrigins ??
@@ -120,17 +152,46 @@ export function createFeedbackServer(options = {}) {
   const authFailureTimestamps = new Map();
   const recentPayloadHashes = new Map();
   let globalRequestTimestamps = [];
+  let listRequestTimestamps = [];
   let lastAcceptedGlobalAt = 0;
   let pendingWrites = 0;
   let writeChain = Promise.resolve();
 
   function pruneOldMapEntries(map, cutoff) {
-    if (map.size <= 5000) return;
+    if (map.size <= maxTrackedIps) return;
     for (const [key, list] of map.entries()) {
       if (list.every((ts) => ts <= cutoff)) {
         map.delete(key);
       }
     }
+    while (map.size > maxTrackedIps) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  function setIpMapEntry(map, key, list, cutoff) {
+    map.delete(key);
+    if (list.length > 0) {
+      map.set(key, list);
+      pruneOldMapEntries(map, cutoff);
+    }
+  }
+
+  function checkListRateLimit(now = Date.now()) {
+    if (listRateLimitMax <= 0 || listRateLimitWindowMs <= 0) {
+      return { limited: false, retryAfterSec: 0 };
+    }
+    const cutoff = now - listRateLimitWindowMs;
+    listRequestTimestamps = listRequestTimestamps.filter((ts) => ts > cutoff);
+    if (listRequestTimestamps.length >= listRateLimitMax) {
+      const oldestTs = listRequestTimestamps[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldestTs + listRateLimitWindowMs - now) / 1000));
+      return { limited: true, retryAfterSec };
+    }
+    listRequestTimestamps.push(now);
+    return { limited: false, retryAfterSec: 0 };
   }
 
   function checkIpAndBurstLimits(ip, now = Date.now()) {
@@ -148,7 +209,7 @@ export function createFeedbackServer(options = {}) {
     const lastForIp = recent.length > 0 ? recent[recent.length - 1] : 0;
 
     if (ipCooldownMs > 0 && lastForIp && now - lastForIp < ipCooldownMs) {
-      ipTimestamps.set(ip, recent);
+      setIpMapEntry(ipTimestamps, ip, recent, cutoff);
       return {
         limited: true,
         retryAfterSec: Math.max(1, Math.ceil((ipCooldownMs - (now - lastForIp)) / 1000)),
@@ -156,13 +217,12 @@ export function createFeedbackServer(options = {}) {
     }
 
     if (recent.length >= rateLimitMax) {
-      ipTimestamps.set(ip, recent);
+      setIpMapEntry(ipTimestamps, ip, recent, cutoff);
       return { limited: true, retryAfterSec: 60 };
     }
 
     recent.push(now);
-    ipTimestamps.set(ip, recent);
-    pruneOldMapEntries(ipTimestamps, cutoff);
+    setIpMapEntry(ipTimestamps, ip, recent, cutoff);
     return { limited: false, retryAfterSec: 0 };
   }
 
@@ -193,7 +253,7 @@ export function createFeedbackServer(options = {}) {
   function isAdminAuthRateLimited(ip, now = Date.now()) {
     const cutoff = now - 5 * 60 * 1000;
     const recent = (authFailureTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
-    authFailureTimestamps.set(ip, recent);
+    setIpMapEntry(authFailureTimestamps, ip, recent, cutoff);
     return recent.length >= 10;
   }
 
@@ -201,8 +261,7 @@ export function createFeedbackServer(options = {}) {
     const cutoff = now - 5 * 60 * 1000;
     const recent = (authFailureTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
     recent.push(now);
-    authFailureTimestamps.set(ip, recent);
-    pruneOldMapEntries(authFailureTimestamps, cutoff);
+    setIpMapEntry(authFailureTimestamps, ip, recent, cutoff);
   }
 
   async function appendFeedbackEntry(entry) {
@@ -246,7 +305,16 @@ export function createFeedbackServer(options = {}) {
       if (!adminToken) {
         return sendJson(res, 404, { error: 'Not found' });
       }
-      const ip = getClientIp(req);
+      const listLimit = checkListRateLimit();
+      if (listLimit.limited) {
+        return sendJson(
+          res,
+          429,
+          { error: 'Too many requests' },
+          { 'Retry-After': String(listLimit.retryAfterSec) }
+        );
+      }
+      const ip = getClientIp(req, trustProxy);
       if (isAdminAuthRateLimited(ip)) {
         return sendJson(res, 429, { error: 'Too many failed attempts' }, { 'Retry-After': '300' });
       }
@@ -266,11 +334,19 @@ export function createFeedbackServer(options = {}) {
           if (err?.code === 'ENOENT') return '';
           throw err;
         });
-        const entries = raw
-          .split('\n')
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .map((line) => JSON.parse(line));
+        const entries = [];
+        for (const rawLine of raw.split('\n')) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            entries.push(JSON.parse(line));
+          } catch (parseErr) {
+            console.warn(
+              '[feedback-server] Skipping malformed feedback line:',
+              parseErr?.message || parseErr
+            );
+          }
+        }
         return sendJson(res, 200, { count: entries.length, entries });
       } catch (err) {
         console.error('[feedback-server] Failed reading entries:', err);
@@ -290,7 +366,7 @@ export function createFeedbackServer(options = {}) {
         return sendJson(res, 415, { error: 'Expected application/json' });
       }
 
-      const ip = getClientIp(req);
+      const ip = getClientIp(req, trustProxy);
       const limitCheck = checkIpAndBurstLimits(ip);
       if (limitCheck.limited) {
         return sendJson(

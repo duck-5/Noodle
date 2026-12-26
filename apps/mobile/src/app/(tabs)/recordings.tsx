@@ -234,7 +234,12 @@ export default function RecordingsScreen() {
     const hasTrackedFilter = trackedCourseIds.length > 0;
 
     const multiPortalGroups = groupedCourses.academicCourses
-      .filter((u) => u.subCourses.length > 1 && (!hasTrackedFilter || trackedSet.has(u.id)))
+      .filter(
+        (u) =>
+          u.subCourses.length > 1 &&
+          (!hasTrackedFilter ||
+            u.subCourses.some((s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)))
+      )
       .map((u) => ({
         ...u,
         subCourses: hasTrackedFilter

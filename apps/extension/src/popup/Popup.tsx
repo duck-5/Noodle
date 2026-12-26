@@ -101,6 +101,8 @@ export default function Popup() {
   const [signingInMoodle, setSigningInMoodle] = useState<boolean>(false);
   const [localFsConfig, setLocalFsConfig] = useState<LocalFsConfig>(DEFAULT_LOCAL_FS_CONFIG);
   const [localFsStatus, setLocalFsStatus] = useState<LocalFsStatus>(DEFAULT_LOCAL_FS_STATUS);
+  const [trackedIdsState, setTrackedIdsState] = useState<number[]>([]);
+  const [enrolledCacheState, setEnrolledCacheState] = useState<any[]>([]);
 
   async function loadData() {
     try {
@@ -172,6 +174,21 @@ export default function Popup() {
     sendMessageToBackground({ type: 'SYNC_SETTINGS' }).catch(() => { });
   };
 
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      getTrackedCourseIds().catch(() => []),
+      browser.storage.local.get('enrolledCoursesCache').catch(() => ({ enrolledCoursesCache: [] })),
+    ]).then(([tIds, ecRes]) => {
+      if (!active) return;
+      setTrackedIdsState(Array.isArray(tIds) ? tIds : []);
+      setEnrolledCacheState(Array.isArray((ecRes as any)?.enrolledCoursesCache) ? (ecRes as any).enrolledCoursesCache : []);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   if (loading && !syncResult) {
     return (
       <div className="popup-loading">
@@ -198,24 +215,6 @@ export default function Popup() {
       </div>
     );
   }
-
-  const [trackedIdsState, setTrackedIdsState] = useState<number[]>([]);
-  const [enrolledCacheState, setEnrolledCacheState] = useState<any[]>([]);
-
-  useEffect(() => {
-    let active = true;
-    Promise.all([
-      getTrackedCourseIds().catch(() => []),
-      browser.storage.local.get('enrolledCoursesCache').catch(() => ({ enrolledCoursesCache: [] })),
-    ]).then(([tIds, ecRes]) => {
-      if (!active) return;
-      setTrackedIdsState(Array.isArray(tIds) ? tIds : []);
-      setEnrolledCacheState(Array.isArray((ecRes as any)?.enrolledCoursesCache) ? (ecRes as any).enrolledCoursesCache : []);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const trackedSet = new Set<number>(trackedIdsState);
   const groupedCoursesPopup = enrolledCacheState.length > 0 ? groupEnrolledCourses(enrolledCacheState) : null;

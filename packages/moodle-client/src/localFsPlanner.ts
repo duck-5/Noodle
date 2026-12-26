@@ -373,58 +373,26 @@ export function buildLocalFsTreePlan(
     sectionById.set(sec.id, sec);
   }
 
-  const planned: PlannedLocalFile[] = [];
+  interface PendingLocalItem {
+    moodleFileId: string;
+    courseId: number;
+    sourceCourseId: number;
+    courseFolderName: string;
+    segments: string[];
+    rawFileName: string;
+    fileUrl: string;
+    fileSize: number;
+    timeModified: number;
+    kind: PlannedLocalFile['kind'];
+  }
+
+  const pendingItems: PendingLocalItem[] = [];
   const seenFileIds = new Set<string>();
-  const usedPathsLower = new Set<string>();
 
-  const registerItem = (
-    moodleFileId: string,
-    courseId: number,
-    sourceCourseId: number,
-    courseFolderName: string,
-    segments: string[],
-    rawFileName: string,
-    fileUrl: string,
-    fileSize: number,
-    timeModified: number,
-    kind: PlannedLocalFile['kind']
-  ) => {
-    if (!fileUrl || seenFileIds.has(moodleFileId)) return;
-    seenFileIds.add(moodleFileId);
-
-    const safeFileName = sanitizePathSegment(rawFileName || 'file');
-    let relPath = sanitizeRelativePath([courseFolderName, ...segments, safeFileName].join('/'));
-
-    // Preserve prior non-colliding path if already tracked in manifest
-    const prev = existingManifest[moodleFileId];
-    if (prev?.relativePath) {
-      const cleanPrev = sanitizeRelativePath(prev.relativePath);
-      if (cleanPrev && !usedPathsLower.has(cleanPrev.toLowerCase())) {
-        relPath = cleanPrev;
-      }
-    }
-
-    let candidate = relPath;
-    let counter = 2;
-    while (usedPathsLower.has(candidate.toLowerCase())) {
-      candidate = appendCollisionSuffix(relPath, counter++);
-    }
-    usedPathsLower.add(candidate.toLowerCase());
-
-    const finalFileName = candidate.slice(candidate.lastIndexOf('/') + 1);
-    planned.push({
-      moodleFileId,
-      courseId,
-      sourceCourseId,
-      courseFolderName,
-      relativePath: candidate,
-      fileName: finalFileName,
-      fileUrl,
-      canonicalUrlPath: getCanonicalFileUrlPath(fileUrl),
-      fileSize: Math.max(0, Number(fileSize) || 0),
-      timeModified: Math.max(0, Number(timeModified) || 0),
-      kind,
-    });
+  const queueItem = (item: PendingLocalItem) => {
+    if (!item.fileUrl || seenFileIds.has(item.moodleFileId)) return;
+    seenFileIds.add(item.moodleFileId);
+    pendingItems.push(item);
   };
 
   // 1. Standalone resource files (exclude folderId files to avoid CR-09 duplication)
@@ -438,18 +406,18 @@ export function buildLocalFsTreePlan(
     const srcCourseId = f.sourceCourseId ?? f.courseId;
     const sectionSegs = resolveSectionPathSegments(f.sectionId, f.sectionName, sectionById);
     const moodleFileId = `res:${srcCourseId}:${f.id ?? 0}:${f.fileName}`;
-    registerItem(
+    queueItem({
       moodleFileId,
-      f.courseId,
-      srcCourseId,
-      courseFolder,
-      sectionSegs,
-      f.fileName,
-      f.fileUrl,
-      f.fileSize,
-      f.timeModified,
-      'resource'
-    );
+      courseId: f.courseId,
+      sourceCourseId: srcCourseId,
+      courseFolderName: courseFolder,
+      segments: sectionSegs,
+      rawFileName: f.fileName,
+      fileUrl: f.fileUrl,
+      fileSize: f.fileSize,
+      timeModified: f.timeModified,
+      kind: 'resource',
+    });
   }
 
   // 2. Moodle folder modules (mod_folder) with internal relativePath hierarchy
@@ -471,18 +439,18 @@ export function buildLocalFsTreePlan(
         .filter((s) => s !== '' && s !== '.' && s !== '..')
         .map((s) => sanitizePathSegment(s));
       const moodleFileId = `fld:${srcCourseId}:${fld.id}:${ff.relativePath || ''}:${ff.fileName}`;
-      registerItem(
+      queueItem({
         moodleFileId,
-        fld.courseId,
-        srcCourseId,
-        courseFolder,
-        [...sectionSegs, folderSeg, ...innerRelSegs],
-        ff.fileName,
-        ff.fileUrl,
-        ff.fileSize,
-        ff.timeModified,
-        'folder'
-      );
+        courseId: fld.courseId,
+        sourceCourseId: srcCourseId,
+        courseFolderName: courseFolder,
+        segments: [...sectionSegs, folderSeg, ...innerRelSegs],
+        rawFileName: ff.fileName,
+        fileUrl: ff.fileUrl,
+        fileSize: ff.fileSize,
+        timeModified: ff.timeModified,
+        kind: 'folder',
+      });
     }
   }
 
@@ -500,39 +468,152 @@ export function buildLocalFsTreePlan(
       for (const att of a.attachments || []) {
         if (!att.url) continue;
         const moodleFileId = `asg_att:${srcCourseId}:${a.id}:${att.name}`;
-        registerItem(
+        queueItem({
           moodleFileId,
-          a.courseId,
-          srcCourseId,
-          courseFolder,
-          [...sectionSegs, assignSeg],
-          att.name,
-          att.url,
-          att.fileSize || 0,
-          att.timeModified || 0,
-          'assignment_attachment'
-        );
+          courseId: a.courseId,
+          sourceCourseId: srcCourseId,
+          courseFolderName: courseFolder,
+          segments: [...sectionSegs, assignSeg],
+          rawFileName: att.name,
+          fileUrl: att.url,
+          fileSize: att.fileSize || 0,
+          timeModified: att.timeModified || 0,
+          kind: 'assignment_attachment',
+        });
       }
 
       if (includeSubmissions && a.submittedFiles) {
         for (const sub of a.submittedFiles) {
           if (!sub.url) continue;
           const moodleFileId = `asg_sub:${srcCourseId}:${a.id}:${sub.name}`;
-          registerItem(
+          queueItem({
             moodleFileId,
-            a.courseId,
-            srcCourseId,
-            courseFolder,
-            [...sectionSegs, assignSeg, 'Submitted'],
-            sub.name,
-            sub.url,
-            sub.fileSize || 0,
-            sub.timeModified || 0,
-            'assignment_submission'
-          );
+            courseId: a.courseId,
+            sourceCourseId: srcCourseId,
+            courseFolderName: courseFolder,
+            segments: [...sectionSegs, assignSeg, 'Submitted'],
+            rawFileName: sub.name,
+            fileUrl: sub.url,
+            fileSize: sub.fileSize || 0,
+            timeModified: sub.timeModified || 0,
+            kind: 'assignment_submission',
+          });
         }
       }
     }
+  }
+
+  // Pre-seed reservedPathOwner and usedDirsLower from existingManifest for files still present
+  // in the current sync so newly discovered files cannot hijack and overwrite existing synced files.
+  const reservedPathOwner = new Map<string, string>();
+  const usedPathsLower = new Set<string>();
+  const usedDirsLower = new Set<string>();
+
+  for (const item of pendingItems) {
+    const prev = existingManifest[item.moodleFileId];
+    if (!prev?.relativePath) continue;
+    const cleanPrev = sanitizeRelativePath(prev.relativePath);
+    if (!cleanPrev) continue;
+    const lowerPrev = cleanPrev.toLowerCase();
+    const segs = lowerPrev.split('/');
+    let ancestorConflictsWithFile = false;
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (reservedPathOwner.has(segs.slice(0, i + 1).join('/'))) {
+        ancestorConflictsWithFile = true;
+        break;
+      }
+    }
+    if (ancestorConflictsWithFile || reservedPathOwner.has(lowerPrev) || usedDirsLower.has(lowerPrev)) {
+      continue;
+    }
+    reservedPathOwner.set(lowerPrev, item.moodleFileId);
+    for (let i = 0; i < segs.length - 1; i++) {
+      usedDirsLower.add(segs.slice(0, i + 1).join('/'));
+    }
+  }
+
+  const isFilePathTaken = (lowerPath: string, ownerId: string): boolean => {
+    if (usedPathsLower.has(lowerPath)) return true;
+    const owner = reservedPathOwner.get(lowerPath);
+    return owner !== undefined && owner !== ownerId;
+  };
+
+  const hasAnyPathConflict = (candidatePath: string, ownerId: string): boolean => {
+    const lower = candidatePath.toLowerCase();
+    if (isFilePathTaken(lower, ownerId) || usedDirsLower.has(lower)) {
+      return true;
+    }
+    const segs = lower.split('/');
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (isFilePathTaken(segs.slice(0, i + 1).join('/'), ownerId)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const resolveNonCollidingPath = (initialPath: string, ownerId: string): string => {
+    const segs = initialPath.split('/');
+    for (let i = 0; i < segs.length - 1; i++) {
+      let prefixLower = segs.slice(0, i + 1).join('/').toLowerCase();
+      if (isFilePathTaken(prefixLower, ownerId)) {
+        const baseSeg = segs[i];
+        let dirCounter = 2;
+        while (isFilePathTaken(prefixLower, ownerId)) {
+          segs[i] = sanitizePathSegment(`${baseSeg} (${dirCounter++})`);
+          prefixLower = segs.slice(0, i + 1).join('/').toLowerCase();
+        }
+      }
+    }
+
+    const dirSafePath = segs.join('/');
+    let candidate = dirSafePath;
+    let counter = 2;
+    while (
+      isFilePathTaken(candidate.toLowerCase(), ownerId) ||
+      usedDirsLower.has(candidate.toLowerCase())
+    ) {
+      candidate = appendCollisionSuffix(dirSafePath, counter++);
+    }
+    return candidate;
+  };
+
+  const planned: PlannedLocalFile[] = [];
+  for (const item of pendingItems) {
+    const safeFileName = sanitizePathSegment(item.rawFileName || 'file');
+    let relPath = sanitizeRelativePath([item.courseFolderName, ...item.segments, safeFileName].join('/'));
+
+    const prev = existingManifest[item.moodleFileId];
+    if (prev?.relativePath) {
+      const cleanPrev = sanitizeRelativePath(prev.relativePath);
+      if (cleanPrev && !hasAnyPathConflict(cleanPrev, item.moodleFileId)) {
+        relPath = cleanPrev;
+      }
+    }
+
+    const candidate = resolveNonCollidingPath(relPath, item.moodleFileId);
+    const candidateLower = candidate.toLowerCase();
+    usedPathsLower.add(candidateLower);
+    reservedPathOwner.set(candidateLower, item.moodleFileId);
+    const finalSegs = candidateLower.split('/');
+    for (let i = 0; i < finalSegs.length - 1; i++) {
+      usedDirsLower.add(finalSegs.slice(0, i + 1).join('/'));
+    }
+
+    const finalFileName = candidate.slice(candidate.lastIndexOf('/') + 1);
+    planned.push({
+      moodleFileId: item.moodleFileId,
+      courseId: item.courseId,
+      sourceCourseId: item.sourceCourseId,
+      courseFolderName: item.courseFolderName,
+      relativePath: candidate,
+      fileName: finalFileName,
+      fileUrl: item.fileUrl,
+      canonicalUrlPath: getCanonicalFileUrlPath(item.fileUrl),
+      fileSize: Math.max(0, Number(item.fileSize) || 0),
+      timeModified: Math.max(0, Number(item.timeModified) || 0),
+      kind: item.kind,
+    });
   }
 
   return {
