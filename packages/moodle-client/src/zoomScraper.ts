@@ -256,15 +256,55 @@ export class CookieJar implements CookieAdapter {
     });
   }
 
+  private static compareSpecificity(a: CookieEntry, b: CookieEntry): number {
+    const aHasDomain = a.domain ? 1 : 0;
+    const bHasDomain = b.domain ? 1 : 0;
+    if (aHasDomain !== bHasDomain) return aHasDomain - bHasDomain;
+    if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+    return a.domain.length - b.domain.length;
+  }
+
+  private static splitCombinedSetCookieHeader(raw: string): string[] {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return [];
+    // Multi-line Set-Cookie headers come from getSetCookie().join('\n') where each line is already one cookie.
+    if (lines.length > 1) return lines;
+
+    // Single-line header: may combine multiple cookies with ', '; split only outside double quotes before `name=`.
+    const line = lines[0];
+    const parts: string[] = [];
+    let start = 0;
+    let inQuotes = false;
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === ',' && !inQuotes) {
+        const rest = line.slice(i + 1);
+        if (/^\s*[a-zA-Z0-9_\-!#$%&'*+.^`|~]+=/.test(rest)) {
+          parts.push(line.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+    }
+    const tail = line.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  }
+
   get(name: string): string | undefined {
     this.purgeExpired();
-    const hostless = this.entries.get(CookieJar.makeKey('', '/', name));
-    if (hostless) return hostless.value;
-    let found: string | undefined;
+    const matches: CookieEntry[] = [];
     for (const entry of this.entries.values()) {
-      if (entry.name === name) found = entry.value;
+      if (entry.name === name) matches.push(entry);
     }
-    return found;
+    if (matches.length === 0) return undefined;
+    matches.sort(CookieJar.compareSpecificity);
+    return matches[matches.length - 1].value;
   }
 
   has(name: string): boolean {
@@ -277,8 +317,9 @@ export class CookieJar implements CookieAdapter {
 
   toRecord(): Record<string, string> {
     this.purgeExpired();
+    const sorted = Array.from(this.entries.values()).sort(CookieJar.compareSpecificity);
     const out: Record<string, string> = {};
-    for (const entry of this.entries.values()) {
+    for (const entry of sorted) {
       out[entry.name] = entry.value;
     }
     return out;
@@ -310,13 +351,7 @@ export class CookieJar implements CookieAdapter {
     }
 
     // Order hostless first, then by domain specificity and path length so more specific cookies win
-    matched.sort((a, b) => {
-      const aHasDomain = a.domain ? 1 : 0;
-      const bHasDomain = b.domain ? 1 : 0;
-      if (aHasDomain !== bHasDomain) return aHasDomain - bHasDomain;
-      if (a.path.length !== b.path.length) return a.path.length - b.path.length;
-      return a.domain.length - b.domain.length;
-    });
+    matched.sort(CookieJar.compareSpecificity);
 
     const dedup = new Map<string, string>();
     for (const entry of matched) {
@@ -343,8 +378,7 @@ export class CookieJar implements CookieAdapter {
     }
 
     const now = Date.now();
-    const normalized = raw.replace(/\r?\n/g, ', ');
-    const parts = normalized.split(/,\s*(?=[a-zA-Z0-9_\-!#$%&'*+.^`|~]+=)/);
+    const parts = CookieJar.splitCombinedSetCookieHeader(raw);
 
     for (const part of parts) {
       const segments = part.split(';');
@@ -647,6 +681,8 @@ export async function performLogin(
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: initParams.toString(),
     });
+    const postInitToken = tryExtractTokenFromUrl(afterInitForm);
+    if (postInitToken) return postInitToken;
     if (afterInitForm) ssoUrl = afterInitForm;
   }
 
@@ -1210,69 +1246,49 @@ async function withZoomLtiMutex<T>(fn: () => Promise<T>): Promise<T> {
  */
 function extractBalancedMeetingArrays(scriptContent: string): any[][] {
   const arrays: any[][] = [];
-  const stack: number[] = [];
-  let inString: '"' | "'" | '`' | null = null;
-  let escaped = false;
-  let inLineComment = false;
-  let inBlockComment = false;
+  const startRegex = /\[\s*\{/g;
+  let match: RegExpExecArray | null;
 
-  for (let i = 0; i < scriptContent.length; i++) {
-    const ch = scriptContent[i];
-    const next = i + 1 < scriptContent.length ? scriptContent[i + 1] : '';
+  // Scan candidate `[{` offsets directly so arbitrary preceding JS (e.g. /"/g) cannot break string state
+  while ((match = startRegex.exec(scriptContent)) !== null) {
+    const start = match.index;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
 
-    if (inLineComment) {
-      if (ch === '\n' || ch === '\r') inLineComment = false;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        i++;
+    for (let i = start; i < scriptContent.length; i++) {
+      const ch = scriptContent[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
       }
-      continue;
-    }
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === inString) {
-        inString = null;
-      }
-      continue;
-    }
 
-    if (ch === '/' && next === '/') {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      inString = ch;
-      continue;
-    }
-
-    if (ch === '[') {
-      stack.push(i);
-    } else if (ch === ']' && stack.length > 0) {
-      const start = stack.pop()!;
-      const candidate = scriptContent.slice(start, i + 1);
-      if (
-        /^\[\s*\{/.test(candidate) &&
-        /"(?:topic|meetingNumber|meetingId|joinUrl)"/.test(candidate)
-      ) {
-        try {
-          const parsed = JSON.parse(candidate);
-          if (Array.isArray(parsed)) {
-            arrays.push(parsed);
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '[') {
+        depth++;
+      } else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          const candidate = scriptContent.slice(start, i + 1);
+          if (/"(?:topic|meetingNumber|meetingId|joinUrl)"/.test(candidate)) {
+            try {
+              const parsed = JSON.parse(candidate);
+              if (Array.isArray(parsed)) {
+                arrays.push(parsed);
+                startRegex.lastIndex = i + 1;
+              }
+            } catch {
+              // Ignore non-JSON JS array fragments
+            }
           }
-        } catch {
-          // Ignore non-JSON JS array fragments
+          break;
         }
       }
     }

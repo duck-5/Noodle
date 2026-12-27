@@ -3174,6 +3174,132 @@ describe('Panopto Lecture & Recitation Tracking', () => {
       expect(extracted.deliveries).toHaveLength(1);
       expect(extracted.deliveries[0].title).toBe('הרצאה 2 - אלגוריתמים');
     });
+
+    it('ensureMoodleWebSessionWithCreds returns ok:true on samlRes or afterInitUrl Moodle redirects with sesskey', async () => {
+      const samlAutoFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/login/index.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://moodle.tau.ac.il/login/index.php',
+            headers: new Headers(),
+            text: async () => '<a href="https://moodle.tau.ac.il/auth/saml2/login.php">SSO</a>',
+          } as unknown as Response;
+        }
+        if (u.includes('/auth/saml2/login.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://moodle.tau.ac.il/my/',
+            headers: new Headers({ 'set-cookie': 'MoodleSession=samlAutoSess; Path=/' }),
+            text: async () => '<html><script>M.cfg={"sesskey":"SK_SAML_AUTO"};</script></html>',
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      });
+
+      const jarSaml = new CookieJar();
+      const samlKeys: string[] = [];
+      const okSaml = await ensureMoodleWebSessionWithCreds(
+        'https://moodle.tau.ac.il',
+        { username: 'u_saml', idNumber: '123', password: 'p' },
+        jarSaml,
+        { fetch: samlAutoFetch as any, onSesskeyExtracted: (s) => samlKeys.push(s) }
+      );
+      expect(okSaml).toBe(true);
+      expect(samlKeys).toEqual(['SK_SAML_AUTO']);
+      expect(jarSaml.get('MoodleSession')).toBe('samlAutoSess');
+
+      const initAutoFetch = jest.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/login/index.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=1',
+            headers: new Headers(),
+            text: async () => '<form action="https://nidp.tau.ac.il/nidp/saml2/sso?sid=init"><input name="x" value="1"></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('sid=init')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://moodle.tau.ac.il/my/',
+            headers: new Headers({ 'set-cookie': 'MoodleSession=initAutoSess; Path=/' }),
+            text: async () => '<html><script>M.cfg={"sesskey":"SK_INIT_AUTO"};</script></html>',
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      });
+
+      const jarInit = new CookieJar();
+      const initKeys: string[] = [];
+      const okInit = await ensureMoodleWebSessionWithCreds(
+        'https://moodle.tau.ac.il',
+        { username: 'u_init', idNumber: '123', password: 'p' },
+        jarInit,
+        { fetch: initAutoFetch as any, onSesskeyExtracted: (s) => initKeys.push(s) }
+      );
+      expect(okInit).toBe(true);
+      expect(initKeys).toEqual(['SK_INIT_AUTO']);
+      expect(jarInit.get('MoodleSession')).toBe('initAutoSess');
+    });
+
+    it('followSsoChain requires positive auth markers when non-null jar has no .ASPXAUTH or useNativeCookies is true', async () => {
+      const makeChainFetch = (homeBody: string) =>
+        jest.fn(async (input: RequestInfo | URL) => {
+          const u = String(input);
+          if (u.includes('/Api/v1/users/me')) return new Response('', { status: 401 });
+          if (u.includes('/Pages/Home.aspx')) return new Response('<html>isAuthenticated: false</html>', { status: 200 });
+          if (u.includes('/Data.svc/GetSessions')) return new Response('{"d":{"Results":[]}}', { status: 200 });
+          if (u.includes('/blocks/panopto/SSO.php')) {
+            return {
+              ok: true,
+              status: 200,
+              url: 'https://tau.cloud.panopto.eu/Panopto/Pages/Home.aspx',
+              headers: new Headers(),
+              text: async () => homeBody,
+            } as unknown as Response;
+          }
+          return new Response('', { status: 404 });
+        });
+
+      // Non-null empty jar + generic 200 HTML without .ASPXAUTH or positive auth markers -> false
+      expect(
+        await ensurePanoptoAuthenticated(
+          'https://tau.cloud.panopto.eu',
+          'https://moodle.tau.ac.il',
+          new CookieJar(),
+          undefined,
+          { fetch: makeChainFetch('<html><body>Generic Panopto Shell</body></html>') as any }
+        )
+      ).toBe(false);
+
+      // Non-null empty jar + positive auth marker -> true
+      expect(
+        await ensurePanoptoAuthenticated(
+          'https://tau.cloud.panopto.eu',
+          'https://moodle.tau.ac.il',
+          new CookieJar(),
+          undefined,
+          { fetch: makeChainFetch('<html><script>isAuthenticated: true</script></html>') as any }
+        )
+      ).toBe(true);
+
+      // useNativeCookies: true ignores jar .ASPXAUTH -> requires positive auth markers
+      const jarWithStaleCookie = CookieJar.fromCookies('.ASPXAUTH=stale_cookie');
+      expect(
+        await ensurePanoptoAuthenticated(
+          'https://tau.cloud.panopto.eu',
+          'https://moodle.tau.ac.il',
+          jarWithStaleCookie,
+          undefined,
+          { fetch: makeChainFetch('<html><body>Generic Panopto Shell</body></html>') as any, useNativeCookies: true }
+        )
+      ).toBe(false);
+    });
   });
 });
 

@@ -51,25 +51,40 @@ export function doesDownloadMatchPath(
   rootSubfolder: string,
   relativePath: string
 ): boolean {
-  const cleanRel = normalizeFsPath(sanitizeRelativePath(relativePath)).replace(/^\/+|\/+$/g, '');
-  if (!cleanRel) return false;
-
-  const itemPath = normalizeFsPath(item.filename || '');
+  const itemPath = normalizeFsPath(item.filename || '').normalize('NFC');
   if (!itemPath) return false;
-
-  const cleanRoot = normalizeFsPath(rootSubfolder).replace(/^\/+|\/+$/g, '');
-  const fullExact = cleanRoot ? `${cleanRoot}/${cleanRel}` : cleanRel;
-  const fullExactLower = fullExact.toLowerCase();
-  const fullSuffix = `/${fullExact}`;
-  const fullSuffixLower = fullSuffix.toLowerCase();
   const itemPathLower = itemPath.toLowerCase();
 
-  return (
-    itemPath === fullExact ||
-    itemPath.endsWith(fullSuffix) ||
-    itemPathLower === fullExactLower ||
-    itemPathLower.endsWith(fullSuffixLower)
-  );
+  const cleanRoot = normalizeFsPath(rootSubfolder).replace(/^\/+|\/+$/g, '').normalize('NFC');
+  const boundedBudget = Math.max(80, 190 - cleanRoot.length);
+
+  const candidates = new Set<string>();
+  for (const rel of [
+    sanitizeRelativePath(relativePath),
+    sanitizeRelativePath(relativePath, boundedBudget),
+  ]) {
+    const cleanRel = normalizeFsPath(rel).replace(/^\/+|\/+$/g, '').normalize('NFC');
+    if (cleanRel) candidates.add(cleanRel);
+  }
+  if (candidates.size === 0) return false;
+
+  for (const cleanRel of candidates) {
+    const fullExact = cleanRoot ? `${cleanRoot}/${cleanRel}` : cleanRel;
+    const fullExactLower = fullExact.toLowerCase();
+    const fullSuffix = `/${fullExact}`;
+    const fullSuffixLower = fullSuffix.toLowerCase();
+
+    if (
+      itemPath === fullExact ||
+      itemPath.endsWith(fullSuffix) ||
+      itemPathLower === fullExactLower ||
+      itemPathLower.endsWith(fullSuffixLower)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function findBestMatchingDownload(
@@ -95,6 +110,44 @@ export function findBestMatchingDownload(
 
 export class FirefoxDownloadsProvider implements FileSystemProvider {
   public readonly backendType = 'downloads' as const;
+  private verifiedDownloadIds = new Map<string, number>();
+
+  public async warmVerifiedIds(manifest: { files?: Record<string, SyncedFileRecord> }): Promise<void> {
+    if (typeof browser.downloads?.search !== 'function' || !manifest?.files) {
+      return;
+    }
+    try {
+      const [rootSubfolder, allDownloads] = await Promise.all([
+        this.getRootSubfolder(),
+        browser.downloads.search({}),
+      ]);
+      const byId = new Map<number, browser.Downloads.DownloadItem>();
+      for (const item of allDownloads) {
+        if (typeof item.id === 'number') {
+          byId.set(item.id, item);
+        }
+      }
+      for (const [moodleFileId, rec] of Object.entries(manifest.files)) {
+        if (typeof rec?.downloadId !== 'number') {
+          this.verifiedDownloadIds.delete(moodleFileId);
+          continue;
+        }
+        const item = byId.get(rec.downloadId);
+        if (
+          item &&
+          item.state === 'complete' &&
+          item.exists === true &&
+          doesDownloadMatchPath(item, rootSubfolder, rec.relativePath)
+        ) {
+          this.verifiedDownloadIds.set(moodleFileId, rec.downloadId);
+        } else {
+          this.verifiedDownloadIds.delete(moodleFileId);
+        }
+      }
+    } catch {
+      // Ignore transient search errors during warm-up
+    }
+  }
 
   public async getRootSubfolder(): Promise<string> {
     const cfg = await getLocalFsConfig();
@@ -159,6 +212,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           currentItem.exists === true &&
           doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
         ) {
+          this.verifiedDownloadIds.set(moodleFileId, rec.downloadId!);
           continue;
         }
 
@@ -169,6 +223,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
             downloadId: match.id,
             origin: rec.origin === 'scan' ? 'download' : (rec.origin || 'download'),
           };
+          this.verifiedDownloadIds.set(moodleFileId, match.id);
           repaired++;
           continue;
         }
@@ -179,11 +234,13 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           currentItem.exists === false &&
           doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
         ) {
+          this.verifiedDownloadIds.delete(moodleFileId);
           confirmedMissingIds.push(moodleFileId);
           continue;
         }
 
         // Download ID was purged from Firefox history (or never completed) -> strip dead badge ID
+        this.verifiedDownloadIds.delete(moodleFileId);
         if (typeof rec.downloadId === 'number') {
           const updated = { ...rec };
           delete updated.downloadId;
@@ -220,6 +277,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         return null;
       }
       if (record.moodleFileId) {
+        this.verifiedDownloadIds.set(record.moodleFileId, match.id);
         const manifest = await getLocalFsManifest();
         const existing = manifest.files[record.moodleFileId];
         if (existing) {
@@ -592,6 +650,10 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
             ? actualSize
             : record.size;
 
+      if (record.moodleFileId) {
+        this.verifiedDownloadIds.set(record.moodleFileId, targetDownloadId);
+      }
+
       return {
         ...record,
         size: persistedSize,
@@ -613,9 +675,9 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
     probeUrl: string,
     cleanRel: string
   ): Promise<{ isAuthError: boolean; message: string; httpStatus?: number }> {
-    const fallbackMsg = `Session expired (application/json received instead of ${cleanRel})`;
+    const fallbackMsg = `Unexpected JSON response probe failed for ${cleanRel}`;
     if (!probeUrl || !/^https?:/i.test(probeUrl) || typeof fetch !== 'function') {
-      return { isAuthError: true, message: fallbackMsg, httpStatus: 401 };
+      return { isAuthError: false, message: fallbackMsg };
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
@@ -631,7 +693,35 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           httpStatus: res.status,
         };
       }
+      if (res.status >= 500) {
+        return {
+          isAuthError: false,
+          message: `HTTP ${res.status} probe error for ${cleanRel}`,
+          httpStatus: res.status,
+        };
+      }
+      const contentType = (res.headers?.get?.('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json') && !contentType.includes('text/json')) {
+        return {
+          isAuthError: false,
+          message: `Unexpected non-JSON response (${contentType || 'unknown'}) received instead of ${cleanRel}`,
+        };
+      }
+      const rawLen = res.headers?.get?.('content-length');
+      const contentLength = rawLen !== null && rawLen !== undefined && rawLen !== '' ? Number(rawLen) : NaN;
+      if (Number.isFinite(contentLength) && contentLength > 32768) {
+        return {
+          isAuthError: false,
+          message: `Unexpected oversized JSON response (${contentLength} bytes) received instead of ${cleanRel}`,
+        };
+      }
       const text = await res.text();
+      if (text.length > 32768) {
+        return {
+          isAuthError: false,
+          message: `Unexpected oversized JSON response received instead of ${cleanRel}`,
+        };
+      }
       const json = JSON.parse(text) as Record<string, unknown>;
       if (json && (json.exception || json.errorcode || json.error)) {
         const code = String(json.errorcode || json.error || '').toLowerCase();
@@ -655,7 +745,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         message: `Unexpected JSON response received instead of ${cleanRel}`,
       };
     } catch {
-      return { isAuthError: true, message: fallbackMsg, httpStatus: 401 };
+      return { isAuthError: false, message: fallbackMsg };
     } finally {
       clearTimeout(timer);
     }
@@ -680,7 +770,13 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         item.exists === true &&
         doesDownloadMatchPath(item, rootSubfolder, record.relativePath)
       ) {
+        if (record.moodleFileId) {
+          this.verifiedDownloadIds.set(record.moodleFileId, record.downloadId);
+        }
         return record.downloadId;
+      }
+      if (record.moodleFileId) {
+        this.verifiedDownloadIds.delete(record.moodleFileId);
       }
       return null;
     } catch {
@@ -694,12 +790,31 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
       return false;
     }
 
+    // Invoke downloads.open synchronously BEFORE any await when pre-verified so Firefox
+    // preserves the user-input activation flag (isHandlingUserInput).
+    if (
+      typeof record.downloadId === 'number' &&
+      record.moodleFileId &&
+      this.verifiedDownloadIds.get(record.moodleFileId) === record.downloadId
+    ) {
+      try {
+        await downloadsApi.open(record.downloadId);
+        return true;
+      } catch (err) {
+        this.verifiedDownloadIds.delete(record.moodleFileId);
+        console.warn('[LocalFS][Firefox] downloads.open failed for pre-verified ID, re-verifying:', err);
+      }
+    }
+
     const verifiedId = await this.getVerifiedDownloadId(record);
     if (verifiedId !== null) {
       try {
         await downloadsApi.open(verifiedId);
         return true;
       } catch (err) {
+        if (record.moodleFileId) {
+          this.verifiedDownloadIds.delete(record.moodleFileId);
+        }
         console.warn('[LocalFS][Firefox] downloads.open failed for verified ID, searching by filename:', err);
       }
     }
@@ -711,6 +826,9 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         await downloadsApi.open(healedId);
         return true;
       } catch (retryErr) {
+        if (record.moodleFileId) {
+          this.verifiedDownloadIds.delete(record.moodleFileId);
+        }
         console.warn('[LocalFS][Firefox] downloads.open retry with healed ID failed:', retryErr);
       }
     }
@@ -750,6 +868,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         }
         if (match.fileSize === 0) continue;
 
+        this.verifiedDownloadIds.set(candidate.moodleFileId, match.id);
         adopted[candidate.moodleFileId] = {
           moodleFileId: candidate.moodleFileId,
           relativePath: sanitizeRelativePath(candidate.relativePath),

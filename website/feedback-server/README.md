@@ -25,6 +25,8 @@ Lightweight, zero-dependency Node.js microservice that receives `POST /api/feedb
     environment:
       PORT: 3080
       DATA_DIR: /data
+      # Trust proxy headers ("nginx" or "cloudflare") so rate limits and auth lockouts track real client IPs
+      TRUST_PROXY: nginx
       # Optional: set a secret token to read responses over HTTP via /api/feedback/list
       # FEEDBACK_ADMIN_TOKEN: "change-me"
     volumes:
@@ -50,6 +52,9 @@ Lightweight, zero-dependency Node.js microservice that receives `POST /api/feedb
 
     location = /api/feedback/list {
         proxy_pass http://noodle-feedback:3080/api/feedback/list;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
         proxy_set_header Authorization $http_authorization;
     }
 ```

@@ -627,9 +627,11 @@ async function runForegroundSyncInternal(
     // Run sequentially so deadline rescheduling and new-assignment alerts never interfere
     sideEffects.push(
       (async () => {
+        if (isSessionStale()) return;
         await scheduleDeadlineNotifications(result.assignments).catch((err) => {
           console.warn('Non-fatal: Deadline notifications scheduling failed:', err);
         });
+        if (isSessionStale()) return;
         await notifyNewAssignments({
           prevAssignments: prevAssignmentsSnapshot,
           nextAssignments: result.assignments,
@@ -647,9 +649,12 @@ async function runForegroundSyncInternal(
 
     if (latestSettings.googleTasksEnabled) {
       sideEffects.push(
-        performGoogleTasksSync(result.assignments).catch((err) => {
-          console.warn('Non-fatal: Google Tasks sync failed:', err);
-        })
+        (async () => {
+          if (isSessionStale()) return;
+          await performGoogleTasksSync(result.assignments).catch((err) => {
+            console.warn('Non-fatal: Google Tasks sync failed:', err);
+          });
+        })()
       );
     }
   }
@@ -691,8 +696,8 @@ if (
         BackgroundFetch?.BackgroundFetchResult?.Failed ??
         2;
 
+      const bgAuthEpoch = readAuthSessionEpoch();
       try {
-        const bgAuthEpoch = readAuthSessionEpoch();
         setPreference(LAST_BG_SYNC_ATTEMPT_PREF, new Date().toISOString());
 
         const trackedIds = await getTrackedCourseIdsFromDb();
@@ -742,6 +747,9 @@ if (
         return successVal;
       } catch (error: any) {
         console.error('Mobile background sync error:', error);
+        if (readAuthSessionEpoch() !== bgAuthEpoch) {
+          return BackgroundTask ? successVal : (BackgroundFetch?.BackgroundFetchResult?.NoData ?? 1);
+        }
         const msg = String(error?.message || '');
         setPreference(
           LAST_BG_SYNC_STATUS_PREF,

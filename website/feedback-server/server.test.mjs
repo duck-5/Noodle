@@ -242,7 +242,7 @@ describe('noodle feedback-server', () => {
     });
     assert.equal(spoofBlocked.status, 429);
 
-    // TRUST_PROXY='nginx': reads X-Real-IP if non-empty, else rightmost hop of X-Forwarded-For
+    // TRUST_PROXY='nginx': prefers rightmost hop of X-Forwarded-For over spoofable X-Real-IP, falling back to X-Real-IP when X-Forwarded-For is absent
     const prevTrustProxy = process.env.TRUST_PROXY;
     process.env.TRUST_PROXY = 'nginx';
     const nginxTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-nginx-'));
@@ -290,8 +290,8 @@ describe('noodle feedback-server', () => {
       });
       assert.equal(newRightHop.status, 201);
 
-      // Non-empty X-Real-IP takes precedence over X-Forwarded-For
-      const realIpRes = await fetch(`${nginxUrl}/api/feedback`, {
+      // Spoofed X-Real-IP must NOT override the rightmost X-Forwarded-For hop
+      const spoofedRealIpRes = await fetch(`${nginxUrl}/api/feedback`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -300,7 +300,28 @@ describe('noodle feedback-server', () => {
         },
         body: JSON.stringify({ rating: 4 }),
       });
-      assert.equal(realIpRes.status, 201);
+      assert.equal(spoofedRealIpRes.status, 429);
+
+      // When X-Forwarded-For is absent, falls back to X-Real-IP
+      const fallbackRealIpRes = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Real-IP': '192.0.2.77',
+        },
+        body: JSON.stringify({ rating: 4 }),
+      });
+      assert.equal(fallbackRealIpRes.status, 201);
+
+      const fallbackRealIpBlocked = await fetch(`${nginxUrl}/api/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Real-IP': '192.0.2.77',
+        },
+        body: JSON.stringify({ rating: 4 }),
+      });
+      assert.equal(fallbackRealIpBlocked.status, 429);
     } finally {
       if (prevTrustProxy === undefined) {
         delete process.env.TRUST_PROXY;
@@ -428,6 +449,70 @@ describe('noodle feedback-server', () => {
     } finally {
       await new Promise((resolve) => authServer.close(resolve));
       await fs.rm(authTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not exhaust globalBurstMax when a single IP hits per-IP cooldown or rate limit', async () => {
+    const cases = [
+      { label: 'ipCooldownMs', ipCooldownMs: 30_000, rateLimitMax: 5 },
+      { label: 'rateLimitMax', ipCooldownMs: 0, rateLimitMax: 1 },
+    ];
+
+    for (const cfg of cases) {
+      const burstTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'noodle-feedback-burst-'));
+      const burstServer = createFeedbackServer({
+        dataDir: burstTmp,
+        trustProxy: 'cloudflare',
+        rateLimitMax: cfg.rateLimitMax,
+        rateLimitWindowMs: 60_000,
+        ipCooldownMs: cfg.ipCooldownMs,
+        globalCooldownMs: 0,
+        globalBurstMax: 2,
+        globalBurstWindowMs: 60_000,
+        duplicateWindowMs: 0,
+      });
+      await new Promise((resolve) => burstServer.listen(0, '127.0.0.1', resolve));
+      const burstUrl = `http://127.0.0.1:${burstServer.address().port}`;
+
+      try {
+        // First request from spammer IP succeeds and consumes 1 of 2 global burst slots
+        const firstSpammer = await fetch(`${burstUrl}/api/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
+          body: JSON.stringify({ rating: 5 }),
+        });
+        assert.equal(firstSpammer.status, 201, `${cfg.label}: initial request should succeed`);
+
+        // Repeated requests from the same spammer IP are rejected per-IP
+        // and must NOT consume the remaining global burst slot
+        for (let i = 0; i < 5; i++) {
+          const rejectedSpam = await fetch(`${burstUrl}/api/feedback`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
+            body: JSON.stringify({ rating: 5 }),
+          });
+          assert.equal(rejectedSpam.status, 429, `${cfg.label}: spam request ${i} should be 429`);
+        }
+
+        // Another IP must still succeed using the 2nd global burst slot
+        const otherIpRes = await fetch(`${burstUrl}/api/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.11' },
+          body: JSON.stringify({ rating: 5 }),
+        });
+        assert.equal(otherIpRes.status, 201, `${cfg.label}: other IP should still succeed`);
+
+        // A third IP now hits the global burst cap (2/2 consumed by valid per-IP requests)
+        const thirdIpRes = await fetch(`${burstUrl}/api/feedback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.12' },
+          body: JSON.stringify({ rating: 5 }),
+        });
+        assert.equal(thirdIpRes.status, 429, `${cfg.label}: 3rd IP should hit globalBurstMax`);
+      } finally {
+        await new Promise((resolve) => burstServer.close(resolve));
+        await fs.rm(burstTmp, { recursive: true, force: true });
+      }
     }
   });
 });

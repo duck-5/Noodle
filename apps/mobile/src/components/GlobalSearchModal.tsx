@@ -206,7 +206,7 @@ export function GlobalSearchModal({
           if (openSheetTimerRef.current !== null) {
             clearTimeout(openSheetTimerRef.current);
           }
-          openSheetTimerRef.current = setTimeout(flushPendingAssignment, 250);
+          openSheetTimerRef.current = setTimeout(flushPendingAssignment, 600);
         } else {
           setSelectedAssignment(assign);
         }

@@ -85,6 +85,12 @@ export interface FileSystemProvider {
   ): Promise<Record<string, SyncedFileRecord>>;
 
   /**
+   * Pre-warms in-memory verified file/download ID caches from the persisted manifest
+   * so synchronous user-gesture paths can avoid async lookups before opening files.
+   */
+  warmVerifiedIds?(manifest: { files?: Record<string, SyncedFileRecord> }): Promise<void>;
+
+  /**
    * Reveals the file in the OS file manager (Explorer / Finder / Dolphin).
    */
   revealInFileManager?(record: SyncedFileRecord): Promise<void>;

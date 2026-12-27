@@ -1025,6 +1025,53 @@ describe('Fallback Strategy Architecture', () => {
     expect(fetchedUrls.some((u) => u.includes('/2027/') || u.includes('/2023/'))).toBe(false);
   });
 
+  it('TC-FALLBACK-22: RestMoodleStrategy strips /webservice/rest/server.php from instanceUrl and getArchiveOverride', async () => {
+    const { RestMoodleStrategy } = await import('../src/strategies/restStrategy.js');
+    const currentYear = new Date().getFullYear();
+    const archiveYear = currentYear - 1;
+    const fetchedUrls: string[] = [];
+    const customFetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? String(init.body) : '';
+      fetchedUrls.push(u);
+      if (u.includes('core_enrol_get_users_courses') || body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => [
+            { id: 101, shortname: `0368-1111-01-${currentYear}-1`, fullname: 'Root Course' },
+            {
+              id: 102,
+              shortname: `0368-2222-01-${archiveYear}-1`,
+              fullname: 'Pre-tagged Course',
+              instanceUrl: 'https://moodle.tau.ac.il/webservice/rest/server.php/',
+            },
+          ],
+        } as unknown as Response;
+      }
+      if (body.includes('core_course_get_contents') || body.includes('core_enrol_get_enrolled_users')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [] } as unknown as Response;
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) } as unknown as Response;
+    });
+
+    const rest = new RestMoodleStrategy({
+      baseUrl: 'https://moodle.tau.ac.il/webservice/rest/server.php',
+      token: 'tok',
+      fetch: customFetch as any,
+    });
+
+    const courses = await rest.getEnrolledCourses(1);
+    expect(courses[0].instanceUrl).toBe('https://moodle.tau.ac.il');
+    expect(courses[1].instanceUrl).toBe('https://moodle.tau.ac.il');
+
+    await rest.getCourseContents(101);
+    await rest.getCourseStaff(102);
+    expect(fetchedUrls.every((u) => !u.includes('/webservice/rest/server.php/webservice/rest/server.php'))).toBe(true);
+    expect(fetchedUrls.every((u) => u.startsWith('https://moodle.tau.ac.il/webservice/rest/server.php'))).toBe(true);
+  });
+
   it('TC-FALLBACK-21: MoodleClient throws UnsupportedStrategyError when optional strategy methods are missing', async () => {
     const baseStrategy: IMoodleStrategy = {
       name: 'PrimaryWithoutOptionals',

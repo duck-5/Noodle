@@ -104,14 +104,47 @@ async function runKeepMobileSessionsAlive(
       ? reauthCheck.reason
       : undefined;
 
-  const stateMutations: ((s: SessionKeepAliveState) => SessionKeepAliveState)[] = [];
+  let moodleTransientFailed = false;
+  let runPanoptoStarted = false;
+  const applyKeepAliveMutation = (
+    mutate: (s: SessionKeepAliveState) => SessionKeepAliveState
+  ) => {
+    if (isStaleSession()) return;
+    const fresh = getMobileSessionKeepAliveState();
+    const concurrentBreakerTripped = Boolean(
+      fresh.credentialsInvalidatedAt !== null && fresh.credentialsInvalidatedAt > 0
+    );
+    let next = mutate(fresh);
+    if (concurrentBreakerTripped) {
+      next = {
+        ...next,
+        credentialsInvalidatedAt: fresh.credentialsInvalidatedAt,
+        lastErrorCategory: 'invalid_credentials',
+      };
+      credentialsInvalidated = true;
+      skippedReason = 'credentials_invalidated';
+    }
+    saveMobileSessionKeepAliveState(next);
+  };
   const recordSuccess = (which: 'moodle' | 'panopto') => {
     const now = Date.now();
-    stateMutations.push((s) => recordAutoReauthSuccess(s, which, now));
+    applyKeepAliveMutation((s) => {
+      const updated = recordAutoReauthSuccess(s, which, now);
+      if (which === 'panopto' && moodleTransientFailed) {
+        return {
+          ...s,
+          panoptoLastVerifiedAt: updated.panoptoLastVerifiedAt,
+        };
+      }
+      return updated;
+    });
   };
   const recordFailure = (category: ReturnType<typeof classifySsoLoginErrorCategory>) => {
     const now = Date.now();
-    stateMutations.push((s) => recordAutoReauthFailure(s, category, now));
+    if (!runPanoptoStarted && category !== 'invalid_credentials') {
+      moodleTransientFailed = true;
+    }
+    applyKeepAliveMutation((s) => recordAutoReauthFailure(s, category, now));
   };
 
   if (runMoodle) {
@@ -146,6 +179,9 @@ async function runKeepMobileSessionsAlive(
           typeof saveSesskey === 'function'
         ) {
           await saveSesskey(touchRes.sesskey).catch(() => {});
+        }
+        if (isStaleSession()) {
+          return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
         }
         recordSuccess('moodle');
       } else if (touchRes.reason === 'network_error') {
@@ -196,6 +232,9 @@ async function runKeepMobileSessionsAlive(
             await savePrivateToken(pt).catch(() => {});
           }
           await flushCookiesNative().catch(() => false);
+          if (isStaleSession()) {
+            return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+          }
           moodleAlive = true;
           recordSuccess('moodle');
         } else if (nativeRes.unsupported) {
@@ -254,6 +293,7 @@ async function runKeepMobileSessionsAlive(
     }
   }
 
+  runPanoptoStarted = true;
   if (runPanopto && !credentialsInvalidated) {
     if (
       !options?.force &&
@@ -306,6 +346,9 @@ async function runKeepMobileSessionsAlive(
 
       if (nativeRes.authenticated) {
         await flushCookiesNative().catch(() => false);
+        if (isStaleSession()) {
+          return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+        }
         panoptoAlive = true;
         recordSuccess('panopto');
       } else if (nativeRes.unsupported) {
@@ -349,6 +392,9 @@ async function runKeepMobileSessionsAlive(
             await saveSesskey(extractedSesskey).catch(() => {});
           }
           await flushCookiesNative().catch(() => false);
+          if (isStaleSession()) {
+            return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
+          }
           panoptoAlive = true;
           recordSuccess('panopto');
         } else if (hasCreds) {
@@ -368,24 +414,13 @@ async function runKeepMobileSessionsAlive(
     return { moodleAlive: false, panoptoAlive: false, credentialsInvalidated: false, skippedReason: 'session_changed' };
   }
 
-  // Merge updates onto a fresh store read so concurrent breaker trips are never clobbered
-  let mergedState = getMobileSessionKeepAliveState();
-  const concurrentBreakerTripped = Boolean(
-    mergedState.credentialsInvalidatedAt !== null && mergedState.credentialsInvalidatedAt > 0
-  );
-  for (const mutate of stateMutations) {
-    mergedState = mutate(mergedState);
-  }
-  if (concurrentBreakerTripped) {
-    mergedState = {
-      ...mergedState,
-      lastErrorCategory: 'invalid_credentials',
-    };
+  const latestState = getMobileSessionKeepAliveState();
+  if (
+    latestState.credentialsInvalidatedAt !== null &&
+    latestState.credentialsInvalidatedAt > 0
+  ) {
     credentialsInvalidated = true;
     skippedReason = 'credentials_invalidated';
-  }
-  if (stateMutations.length > 0) {
-    saveMobileSessionKeepAliveState(mergedState);
   }
   await flushCookiesNative().catch(() => false);
 

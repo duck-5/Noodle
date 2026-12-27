@@ -84,7 +84,7 @@ export function extractSetCookieHeader(headers: Headers | undefined | null): str
   if (typeof getSetCookie === 'function') {
     const list: unknown = getSetCookie.call(headers);
     if (Array.isArray(list) && list.length > 0) {
-      return list.join(', ');
+      return list.join('\n');
     }
   }
   return typeof headers.get === 'function' ? headers.get('set-cookie') : null;

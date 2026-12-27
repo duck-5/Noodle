@@ -34,18 +34,26 @@ describe('D6 (#62): Android Release Signing Plugin, Native Bridge Contract & APK
   describe('withNoodleNative Expo config plugin helpers', () => {
     it('computes strictly monotonic Android versionCode from semver, prerelease, and 4-segment tags', () => {
       const { computeAndroidVersionCode } = withNoodleNative;
-      expect(computeAndroidVersionCode('1.0.0')).toBe(1000090);
-      expect(computeAndroidVersionCode('4.1.0')).toBe(4010090);
-      expect(computeAndroidVersionCode('v4.1.0')).toBe(4010090);
-      expect(computeAndroidVersionCode('4.1.1')).toBe(4010190);
-      expect(computeAndroidVersionCode('4.2.0')).toBe(4020090);
-      expect(computeAndroidVersionCode('4.10.3')).toBe(4100390);
-      expect(computeAndroidVersionCode('5.0.0')).toBe(5000090);
-      expect(computeAndroidVersionCode('4.3.1')).toBe(4030190);
-      expect(computeAndroidVersionCode('4.3.1.1')).toBe(4030191);
-      expect(computeAndroidVersionCode('4.3.1-alpha.1')).toBe(4030101);
-      expect(computeAndroidVersionCode('4.3.1-beta.1')).toBe(4030130);
-      expect(computeAndroidVersionCode('4.3.1-rc.1')).toBe(4030170);
+      expect(computeAndroidVersionCode('1.0.0')).toBe(10000090);
+      expect(computeAndroidVersionCode('4.1.0')).toBe(40100090);
+      expect(computeAndroidVersionCode('v4.1.0')).toBe(40100090);
+      expect(computeAndroidVersionCode('4.1.1')).toBe(40101090);
+      expect(computeAndroidVersionCode('4.2.0')).toBe(40200090);
+      expect(computeAndroidVersionCode('4.10.3')).toBe(41003090);
+      expect(computeAndroidVersionCode('5.0.0')).toBe(50000090);
+      expect(computeAndroidVersionCode('4.3.1')).toBe(40301090);
+      expect(computeAndroidVersionCode('4.3.1.1')).toBe(40301190);
+      expect(computeAndroidVersionCode('4.3.1-alpha')).toBe(40301001);
+      expect(computeAndroidVersionCode('4.3.1-alpha.0')).toBe(40301002);
+      expect(computeAndroidVersionCode('4.3.1-alpha.1')).toBe(40301003);
+      expect(computeAndroidVersionCode('4.3.1-beta')).toBe(40301030);
+      expect(computeAndroidVersionCode('4.3.1-beta.0')).toBe(40301031);
+      expect(computeAndroidVersionCode('4.3.1-beta.1')).toBe(40301032);
+      expect(computeAndroidVersionCode('4.3.1-rc')).toBe(40301070);
+      expect(computeAndroidVersionCode('4.3.1-rc.0')).toBe(40301071);
+      expect(computeAndroidVersionCode('4.3.1-rc.1')).toBe(40301072);
+      expect(computeAndroidVersionCode('4.3.1.1-beta.1')).toBe(40301132);
+      expect(computeAndroidVersionCode('4.3.2-alpha')).toBe(40302001);
 
       const sequence = [
         '1.0.0',
@@ -54,13 +62,21 @@ describe('D6 (#62): Android Release Signing Plugin, Native Bridge Contract & APK
         '4.1.0',
         '4.1.1',
         '4.2.0',
+        '4.3.1-alpha',
+        '4.3.1-alpha.0',
         '4.3.1-alpha.1',
         '4.3.1-alpha.2',
+        '4.3.1-beta',
+        '4.3.1-beta.0',
         '4.3.1-beta.1',
         '4.3.1-beta.2',
+        '4.3.1-rc',
+        '4.3.1-rc.0',
         '4.3.1-rc.1',
         '4.3.1',
+        '4.3.1.1-beta.1',
         '4.3.1.1',
+        '4.3.2-alpha',
         '4.3.2-alpha.1',
         '5.0.0',
       ];
@@ -189,6 +205,7 @@ dependencies {
       expect(moduleKt).toContain('@TargetApi(Build.VERSION_CODES.Q)');
       expect(moduleKt).toContain('val nextReq: Request = client.newCall(currentReq).execute().use');
       expect(moduleKt).toContain('synchronized(ssoAuthLock)');
+      expect(moduleKt).toContain('cookieClearEpoch');
       expect(moduleKt).toContain('mergedByName.putIfAbsent(cName, built)');
       expect(moduleKt).toContain('if (err.code == "INVALID_CREDENTIALS")');
       expect(packageKt).toContain('class NoodleNativePackage : BaseReactPackage()');

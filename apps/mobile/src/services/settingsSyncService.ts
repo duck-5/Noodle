@@ -921,14 +921,18 @@ export async function performSettingsSync(
     }
     const effectiveToken = providedToken ?? pendingDebounceToken;
     pendingDebounceToken = undefined;
-    const result = await executeSettingsSyncNow(effectiveToken);
     const resolvers = pendingDebounceResolvers;
     pendingDebounceResolvers = [];
     pendingDebouncePromise = null;
-    for (const resolve of resolvers) {
-      resolve(result);
+    let result = false;
+    try {
+      result = await executeSettingsSyncNow(effectiveToken);
+      return result;
+    } finally {
+      for (const resolve of resolvers) {
+        resolve(result);
+      }
     }
-    return result;
   }
 
   // 500ms debounce for non-forced background settings syncs

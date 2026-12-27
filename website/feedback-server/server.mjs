@@ -56,10 +56,6 @@ function getClientIp(req, trustProxy = false) {
       return cfIp.trim().slice(0, 64);
     }
   } else if (trustProxy === 'nginx') {
-    const realIp = req.headers['x-real-ip'];
-    if (typeof realIp === 'string' && realIp.trim()) {
-      return realIp.trim().slice(0, 64);
-    }
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) {
       const hops = xff
@@ -69,6 +65,10 @@ function getClientIp(req, trustProxy = false) {
       if (hops.length > 0) {
         return hops[hops.length - 1].slice(0, 64);
       }
+    }
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return realIp.trim().slice(0, 64);
     }
   }
   return req.socket?.remoteAddress || 'unknown';
@@ -195,15 +195,6 @@ export function createFeedbackServer(options = {}) {
   }
 
   function checkIpAndBurstLimits(ip, now = Date.now()) {
-    if (globalBurstMax > 0 && globalBurstWindowMs > 0) {
-      const burstCutoff = now - globalBurstWindowMs;
-      globalRequestTimestamps = globalRequestTimestamps.filter((ts) => ts > burstCutoff);
-      if (globalRequestTimestamps.length >= globalBurstMax) {
-        return { limited: true, retryAfterSec: Math.max(1, Math.ceil(globalBurstWindowMs / 1000)) };
-      }
-      globalRequestTimestamps.push(now);
-    }
-
     const cutoff = now - rateLimitWindowMs;
     const recent = (ipTimestamps.get(ip) || []).filter((ts) => ts > cutoff);
     const lastForIp = recent.length > 0 ? recent[recent.length - 1] : 0;
@@ -219,6 +210,16 @@ export function createFeedbackServer(options = {}) {
     if (recent.length >= rateLimitMax) {
       setIpMapEntry(ipTimestamps, ip, recent, cutoff);
       return { limited: true, retryAfterSec: 60 };
+    }
+
+    if (globalBurstMax > 0 && globalBurstWindowMs > 0) {
+      const burstCutoff = now - globalBurstWindowMs;
+      globalRequestTimestamps = globalRequestTimestamps.filter((ts) => ts > burstCutoff);
+      if (globalRequestTimestamps.length >= globalBurstMax) {
+        setIpMapEntry(ipTimestamps, ip, recent, cutoff);
+        return { limited: true, retryAfterSec: Math.max(1, Math.ceil(globalBurstWindowMs / 1000)) };
+      }
+      globalRequestTimestamps.push(now);
     }
 
     recent.push(now);

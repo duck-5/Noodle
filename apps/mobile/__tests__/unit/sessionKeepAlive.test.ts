@@ -717,6 +717,130 @@ describe('Always Stay Logged In & In-App Authenticated WebView Viewer', () => {
         expect(await auth.getStoredToken()).toBeNull();
       });
     });
+
+    it('renewTokenSilently JS fallback skips persisting wstoken when authSessionEpoch advances mid-flight', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const prefs = new Map<string, string>();
+        const secureMap = new Map<string, string>();
+        let resolveJsLogin: ((tok: string) => void) | null = null;
+        const performLoginMock = jest.fn(
+          () =>
+            new Promise<string>((resolve) => {
+              resolveJsLogin = resolve;
+            })
+        );
+
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+          clearUserTablesOnLogout: jest.fn(),
+        }));
+        jest.doMock('expo-secure-store', () => ({
+          getItemAsync: jest.fn(async (k: string) => secureMap.get(k) ?? null),
+          setItemAsync: jest.fn(async (k: string, v: string) => {
+            secureMap.set(k, v);
+          }),
+          deleteItemAsync: jest.fn(async (k: string) => {
+            secureMap.delete(k);
+          }),
+        }));
+        jest.doMock('@/services/nativeBridge', () => ({
+          clearAllCookiesNative: jest.fn(async () => true),
+          fetchMoodleMobileTokenViaLaunchNative: jest.fn(async () => ({ unsupported: true })),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            performLogin: performLoginMock,
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const auth = require('@/services/auth');
+        await auth.saveCredentials('alice', '123456782', 'secret');
+
+        const inflight = auth.renewTokenSilently();
+        for (let i = 0; i < 6; i++) {
+          await Promise.resolve();
+        }
+        expect(performLoginMock).toHaveBeenCalledTimes(1);
+
+        auth.bumpAuthSessionEpoch();
+        resolveJsLogin!('0123456789abcdef0123456789abcdef');
+        expect(await inflight).toBeNull();
+        expect(await auth.getStoredToken()).toBeNull();
+      });
+    });
+
+    it('immediately persists Moodle transient failure so runPanopto sees backoff and cannot double-count or wipe it', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const prefs = new Map<string, string>();
+        const ensurePanoptoNativeMock = jest.fn(async () => ({ authenticated: true }));
+
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+        }));
+        jest.doMock('@/services/auth', () => ({
+          getAuthSessionEpoch: jest.fn(() => 0),
+          getStoredCredentials: jest.fn(async () => ({
+            username: 'alice',
+            idNumber: '123456782',
+            password: 'secret',
+          })),
+          getStoredSesskey: jest.fn(async () => 'sess'),
+          saveSesskey: jest.fn(async () => {}),
+          saveToken: jest.fn(async () => {}),
+          savePrivateToken: jest.fn(async () => {}),
+          clearCredentials: jest.fn(async () => {}),
+          tryExtractTokenBundleFromUrl: jest.fn(() => null),
+        }));
+        jest.doMock('@/services/nativeBridge', () => ({
+          fetchMoodleMobileTokenViaLaunchNative: jest.fn(),
+          ensurePanoptoSsoNative: ensurePanoptoNativeMock,
+          flushCookiesNative: jest.fn(async () => true),
+        }));
+        jest.doMock('@/services/settingsSyncService', () => ({
+          getLocalSettingsSnapshot: () => ({
+            ...DEFAULT_MOBILE_SETTINGS,
+            keepSessionsAlive: true,
+            panoptoEnabled: true,
+          }),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            touchMoodleWebSession: jest.fn(async () => ({
+              alive: false,
+              reason: 'network_error',
+            })),
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const keepAlive = require('@/services/sessionKeepAlive');
+        const res = await keepAlive.keepMobileSessionsAlive({ target: 'all' });
+
+        expect(res.moodleAlive).toBe(false);
+        expect(res.panoptoAlive).toBe(true);
+        // runPanopto saw Moodle's backoff immediately, so it did not pass stored credentials
+        expect(ensurePanoptoNativeMock).toHaveBeenCalledWith({
+          forceRefresh: false,
+          sampleCourseId: undefined,
+        });
+
+        // Panopto cookie-only success updated panoptoLastVerifiedAt without wiping Moodle's backoff
+        const persisted = keepAlive.getMobileSessionKeepAliveState();
+        expect(persisted.consecutiveTransientFailures).toBe(1);
+        expect(persisted.nextRetryAt).toBeGreaterThan(Date.now());
+        expect(persisted.lastErrorCategory).toBe('network_timeout');
+        expect(persisted.panoptoLastVerifiedAt).toBeGreaterThan(0);
+      });
+    });
   });
 
   describe('AuthenticatedWebViewModal', () => {
@@ -1100,6 +1224,168 @@ describe('Always Stay Logged In & In-App Authenticated WebView Viewer', () => {
           view.unmount();
         }
         expect(removeSubMock).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('clears google_tasks_client_secret on disconnectAccount and bumps authSessionEpoch on login/reconnect', async () => {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('react', () => React);
+        jest.doMock('react-native', () => RN);
+
+        const bumpEpochMock = jest.fn();
+        const saveTokenMock = jest.fn(async () => {});
+        const setGoogleAccessTokenMock = jest.fn(async () => {});
+        const setGoogleRefreshTokenMock = jest.fn(async () => {});
+        const setGoogleClientSecretMock = jest.fn(async () => {});
+        const callOrder: string[] = [];
+        bumpEpochMock.mockImplementation(() => {
+          callOrder.push('bump');
+          return callOrder.filter((x) => x === 'bump').length;
+        });
+        saveTokenMock.mockImplementation(async () => {
+          callOrder.push('saveToken');
+        });
+
+        const prefs = new Map<string, string>([
+          ['tracked_course_ids', '[101]'],
+          ['onboarding_completed', 'true'],
+        ]);
+
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+          getTrackedCourses: jest.fn(() => [{ moodle_id: 101, is_active: 1 }]),
+          saveTrackedCourses: jest.fn(),
+          loadSyncResultFromDatabase: jest.fn(() => ({
+            assignments: [],
+            files: [],
+            meetings: [],
+            recordings: [],
+            errors: [],
+            syncedAt: '',
+          })),
+          getCourseStaffMap: jest.fn(() => ({})),
+          clearUserTablesOnLogout: jest.fn(),
+        }));
+        jest.doMock('@/services/auth', () => ({
+          bumpAuthSessionEpoch: bumpEpochMock,
+          getAuthSessionEpoch: jest.fn(() => 0),
+          getStoredToken: jest.fn(async () => null),
+          saveToken: saveTokenMock,
+          getStoredSesskey: jest.fn(async () => null),
+          saveSesskey: jest.fn(async () => {}),
+          getStoredCredentials: jest.fn(async () => null),
+          saveCredentials: jest.fn(async () => {}),
+          clearCredentials: jest.fn(async () => {}),
+          loginTauSso: jest.fn(async () => '0123456789abcdef0123456789abcdef'),
+          renewTokenSilently: jest.fn(async () => null),
+          logoutAndTeardownSession: jest.fn(async () => {}),
+        }));
+        jest.doMock('@/services/googleTasks', () => ({
+          performGoogleTasksSync: jest.fn(async () => ({ success: true, message: '' })),
+          setGoogleAccessToken: setGoogleAccessTokenMock,
+          setGoogleRefreshToken: setGoogleRefreshTokenMock,
+          setGoogleClientSecret: setGoogleClientSecretMock,
+        }));
+        jest.doMock('@/services/backgroundSync', () => ({
+          invalidateActiveSyncSession: jest.fn(),
+          isTokenAuthError: () => false,
+          migrateLegacyDiscoveredPanoptoFolders: jest.fn(),
+          registerBackgroundSyncTask: jest.fn(async () => {}),
+          triggerForegroundSync: jest.fn(async () => null),
+          unregisterBackgroundSyncTask: jest.fn(async () => {}),
+        }));
+        jest.doMock('@/services/fileDownloadService', () => ({
+          clearFileDownloadCache: jest.fn(async () => {}),
+        }));
+        jest.doMock('@/services/notifications', () => ({
+          requestNotificationPermissions: jest.fn(async () => true),
+          scheduleDeadlineNotifications: jest.fn(async () => {}),
+        }));
+        jest.doMock('@/services/settingsSyncService', () => {
+          const actual = jest.requireActual('@/services/settingsSyncService');
+          return {
+            ...actual,
+            getLocalSettingsSnapshot: () => ({
+              ...actual.DEFAULT_MOBILE_SETTINGS,
+              trackedCourseIds: [101],
+            }),
+            performSettingsSync: jest.fn(async () => true),
+            resetSettingsSyncThrottle: jest.fn(),
+          };
+        });
+        jest.doMock('@/services/sessionKeepAlive', () => ({
+          clearMobileSessionKeepAliveState: jest.fn(),
+          keepMobileSessionsAlive: jest.fn(async () => ({
+            moodleAlive: true,
+            panoptoAlive: true,
+            credentialsInvalidated: false,
+          })),
+          resetMobileCircuitBreaker: jest.fn(),
+          subscribeCredentialsInvalidated: jest.fn(() => jest.fn()),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            MoodleClient: jest.fn().mockImplementation(() => ({
+              getSiteInfo: jest.fn(async () => ({ fullname: 'Alice' })),
+            })),
+          };
+        });
+        const mockRefreshPreferences = jest.fn();
+        jest.doMock('@/hooks/use-preferences', () => ({
+          usePreferences: () => ({ refreshPreferences: mockRefreshPreferences }),
+        }));
+
+        jest.dontMock('@/hooks/use-app-state');
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { AppStateProvider, useAppState } = require('@/hooks/use-app-state');
+        let latestState: any = null;
+        function Probe() {
+          latestState = useAppState();
+          return null;
+        }
+
+        const view = render(
+          React.createElement(AppStateProvider, null, React.createElement(Probe, null))
+        );
+        try {
+          await act(async () => {
+            for (let i = 0; i < 6; i++) {
+              await Promise.resolve();
+            }
+          });
+
+          await act(async () => {
+            await latestState.loginWithSso('alice', '123456782', 'secret', false);
+          });
+          await act(async () => {
+            await latestState.loginWithToken('0123456789abcdef0123456789abcdef');
+          });
+          await act(async () => {
+            await latestState.reconnectWithToken('fedcba9876543210fedcba9876543210');
+          });
+          expect(callOrder).toEqual([
+            'bump',
+            'saveToken',
+            'bump',
+            'saveToken',
+            'bump',
+            'saveToken',
+          ]);
+
+          await act(async () => {
+            await latestState.disconnectAccount();
+          });
+          expect(setGoogleAccessTokenMock).toHaveBeenCalledWith(null);
+          expect(setGoogleRefreshTokenMock).toHaveBeenCalledWith(null);
+          expect(setGoogleClientSecretMock).toHaveBeenCalledWith(null);
+          expect(bumpEpochMock).toHaveBeenCalledTimes(4);
+        } finally {
+          view.unmount();
+        }
       });
     });
   });

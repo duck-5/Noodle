@@ -166,9 +166,11 @@ export function ColorPalettePickerModal({
   const [prevVisible, setPrevVisible] = useState<boolean>(false);
   const [svSize, setSvSize] = useState<{ w: number; h: number }>({ w: 280, h: 170 });
   const [hueWidth, setHueWidth] = useState<number>(280);
+  const [isDragging, setIsDragging] = useState(false);
 
   if (visible !== prevVisible) {
     setPrevVisible(visible);
+    setIsDragging(false);
     if (visible) {
       const nextInitial =
         normalizeHex(initialColor) ?? COURSE_COLOR_PALETTE[0] ?? '#E58C7A';
@@ -303,6 +305,7 @@ export function ColorPalettePickerModal({
             contentContainerStyle={styles.bodyContent}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
+            scrollEnabled={!isDragging}
           >
             {/* Live Course Card Preview */}
             <Text
@@ -363,8 +366,13 @@ export function ColorPalettePickerModal({
               onStartShouldSetResponder={() => true}
               onMoveShouldSetResponder={() => true}
               onResponderTerminationRequest={() => false}
-              onResponderGrant={applySvFromEvent}
+              onResponderGrant={(e) => {
+                setIsDragging(true);
+                applySvFromEvent(e);
+              }}
               onResponderMove={applySvFromEvent}
+              onResponderRelease={() => setIsDragging(false)}
+              onResponderTerminate={() => setIsDragging(false)}
             >
               <Svg pointerEvents="none" width="100%" height="100%">
                 <Defs>
@@ -405,8 +413,13 @@ export function ColorPalettePickerModal({
               onStartShouldSetResponder={() => true}
               onMoveShouldSetResponder={() => true}
               onResponderTerminationRequest={() => false}
-              onResponderGrant={applyHueFromEvent}
+              onResponderGrant={(e) => {
+                setIsDragging(true);
+                applyHueFromEvent(e);
+              }}
               onResponderMove={applyHueFromEvent}
+              onResponderRelease={() => setIsDragging(false)}
+              onResponderTerminate={() => setIsDragging(false)}
             >
               <Svg pointerEvents="none" width="100%" height="100%">
                 <Defs>

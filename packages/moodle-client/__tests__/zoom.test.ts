@@ -1227,6 +1227,86 @@ describe('Category 5: Zoom Meetings & Live Sessions', () => {
         scrapeZoomMeetings({ username: 'u', idNumber: '1', password: 'p' }, '---')
       ).rejects.toThrow(/was not found/);
     });
+
+    it('CookieJar.get and toRecord prioritize domain-scoped entries over hostless entries', () => {
+      const jarA = new CookieJar();
+      jarA.set('MoodleSession', 'old_hostless');
+      jarA.ingestSetCookie('https://moodle.tau.ac.il/', 'MoodleSession=fresh_domain; Path=/');
+      expect(jarA.get('MoodleSession')).toBe('fresh_domain');
+      expect(jarA.toRecord().MoodleSession).toBe('fresh_domain');
+
+      // Reverse insertion order: domain-scoped inserted first, then hostless fallback
+      const jarB = new CookieJar();
+      jarB.ingestSetCookie('https://moodle.tau.ac.il/', 'MoodleSession=fresh_domain; Path=/');
+      jarB.set('MoodleSession', 'old_hostless');
+      expect(jarB.get('MoodleSession')).toBe('fresh_domain');
+      expect(jarB.toRecord().MoodleSession).toBe('fresh_domain');
+    });
+
+    it('performLogin returns post-init-form token when NIDP is already authenticated before assertTrustedNidpUrl', async () => {
+      const tok = btoa('sig:::ALREADY_AUTH_TOK');
+      const customFetch = jest.fn(async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/admin/tool/mobile/launch.php')) {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://nidp.tau.ac.il/nidp/saml2/sso?id=1',
+            headers: new Headers(),
+            text: async () => '<form action="https://nidp.tau.ac.il/nidp/saml2/sso?sid=init"><input name="SAMLRequest" value="req"></form>',
+          } as unknown as Response;
+        }
+        if (u.includes('sid=init')) {
+          return {
+            ok: false,
+            status: 302,
+            headers: new Headers({ location: `moodlemobile://token=${tok}` }),
+          } as unknown as Response;
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      });
+
+      const token = await performLogin(
+        new CookieJar(),
+        { username: 'u', idNumber: '123', password: 'p' },
+        { fetch: customFetch as any }
+      );
+      expect(token).toBe('ALREADY_AUTH_TOK');
+    });
+
+    it('extractBalancedMeetingArrays ignores quote-containing regex literals and preceding JS syntax', async () => {
+      const mockFetch = jest.fn(async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('mod_lti_get_tool_launch_data')) {
+          return new Response(
+            JSON.stringify({
+              endpoint: 'https://applications.zoom.us/lti/rich',
+              parameters: [{ name: 'oauth_consumer_key', value: 'k1' }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u === 'https://applications.zoom.us/lti/rich') {
+          return new Response(
+            `
+            <script>
+              var quoteRegex = /"/g;
+              var another = /['"\`]/gi;
+              var brokenSingle = 'unmatched " inside single';
+              var meetings = [{"topic": "Regex Immune Lecture", "meetingNumber": "777666555", "type": 2, "startTime": "2026-11-12 10:00:00"}];
+            </script>
+            `,
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ result: { total: 0, list: [] } }), { status: 200 });
+      });
+
+      const meetings = await scrapeZoomMeetingsWithToken('tok', 60, 'https://moodle.tau.ac.il', 60, new CookieJar(), 'lti', {
+        fetch: mockFetch as any,
+      });
+      expect(meetings.some((m) => m.meetingNumber === '777666555' && m.topic === 'Regex Immune Lecture')).toBe(true);
+    });
   });
 });
 

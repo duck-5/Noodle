@@ -1056,4 +1056,66 @@ describe('localFsSync orchestrator', () => {
     await waitForCondition(async () => (await getLocalFsStatus()).state === 'needs_permission');
     expect(getMockAlarms().has(LOCAL_FS_RESUME_ALARM)).toBe(false);
   });
+
+  it('Round 2: Firefox transient 502 probe on unexpected JSON download retries instead of halting queue in needs_auth', async () => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    setMockExtensionRuntime('firefox');
+    await setStoredToken('tok_transient_probe');
+    await setTrackedCourseIds([101], true);
+    await setLocalFsConfig({ enabled: true, rootLabel: 'Noodle' });
+    await setCachedSyncResult(
+      makeSyncResult([
+        { id: 1, courseId: 101, fileName: 'glitchy.pdf' },
+        { id: 2, courseId: 101, fileName: 'healthy.pdf' },
+      ])
+    );
+
+    let dlSeq = 0;
+    let glitchyAttempts = 0;
+    setMockDownloadHandler(async (opts) => {
+      dlSeq++;
+      const id = 970 + dlSeq;
+      const isGlitchy = opts.filename?.includes('glitchy.pdf');
+      if (isGlitchy) glitchyAttempts++;
+      const failGlitchy = isGlitchy && glitchyAttempts === 1;
+      upsertMockDownloadItem({
+        id,
+        url: opts.url,
+        filename: `/home/u/Downloads/${opts.filename}`,
+        mime: failGlitchy ? 'application/json' : 'application/pdf',
+        state: 'complete',
+        exists: true,
+        fileSize: failGlitchy ? 120 : 2048,
+      });
+      emitMockDownloadChanged({ id, state: { current: 'complete' } });
+      return id;
+    });
+
+    globalThis.fetch = jest.fn(async () => new Response('Bad Gateway', { status: 502 })) as unknown as typeof fetch;
+
+    await enqueueLocalFsSync();
+    for (let step = 0; step < 12; step++) {
+      await jest.advanceTimersByTimeAsync(1_000);
+      const st = await getLocalFsStatus();
+      if (st.state === 'cooldown') break;
+    }
+
+    const midSt = await getLocalFsStatus();
+    expect(midSt.state).not.toBe('needs_auth');
+    expect(midSt.syncedCountTotal).toBe(1);
+
+    // Advance past backoff and wake queue to verify glitchy.pdf retries and succeeds
+    await jest.advanceTimersByTimeAsync(10_000);
+    await processLocalFsQueue();
+    for (let step = 0; step < 10; step++) {
+      await jest.advanceTimersByTimeAsync(1_000);
+      if ((await getLocalFsStatus()).state === 'idle') break;
+    }
+
+    const finalSt = await getLocalFsStatus();
+    expect(finalSt.state).toBe('idle');
+    expect(finalSt.syncedCountTotal).toBe(2);
+    expect(finalSt.failedCount).toBe(0);
+    expect(glitchyAttempts).toBe(2);
+  });
 });

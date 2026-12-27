@@ -767,4 +767,204 @@ describe('Mobile Foundation Slice (F1)', () => {
       });
     });
   });
+
+  describe('settingsSyncService.ts & backgroundSync.ts epoch guards', () => {
+    it('snapshots and clears pendingDebounceResolvers before awaiting forced sync', async () => {
+      const origWorkerId = process.env.JEST_WORKER_ID;
+      delete process.env.JEST_WORKER_ID;
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.useFakeTimers();
+          let authEpoch = 0;
+          let resolveSync: ((val: any) => void) | null = null;
+          let syncCallCount = 0;
+
+          jest.doMock('@/services/database', () => ({
+            getPreference: jest.fn(() => null),
+            setPreference: jest.fn(),
+            removePreference: jest.fn(),
+            getTrackedCourses: jest.fn(() => []),
+            saveTrackedCourses: jest.fn(),
+          }));
+          jest.doMock('@/services/auth', () => ({
+            getAuthSessionEpoch: jest.fn(() => authEpoch),
+            getStoredToken: jest.fn(async () => '0123456789abcdef0123456789abcdef'),
+            getStoredSesskey: jest.fn(async () => 'sess_1'),
+          }));
+          jest.doMock('@tautracker/moodle-client', () => {
+            const actual = jest.requireActual('@tautracker/moodle-client');
+            return {
+              ...actual,
+              MoodleClient: jest.fn().mockImplementation(() => ({})),
+              SettingsSyncManager: jest.fn().mockImplementation(() => ({
+                sync: jest.fn(() => {
+                  syncCallCount += 1;
+                  if (syncCallCount === 1) {
+                    return new Promise((resolve) => {
+                      resolveSync = resolve;
+                    });
+                  }
+                  return Promise.resolve({
+                    trackedCourseIds: { value: [101], updatedAt: Date.now() },
+                  });
+                }),
+              })),
+            };
+          });
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const settingsSync = require('@/services/settingsSyncService');
+
+          // 1. Start a debounced sync in epoch 0, then trigger a forced sync
+          const debouncedZero = settingsSync.performSettingsSync('tok_a');
+          const forcedZero = settingsSync.performSettingsSync('tok_a', { force: true });
+          for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+          }
+          expect(syncCallCount).toBe(1);
+
+          // 2. While forcedZero is awaiting, advance authEpoch and queue a new debounced sync in epoch 1
+          authEpoch = 1;
+          let debouncedOneSettled = false;
+          const debouncedOne = settingsSync.performSettingsSync('tok_b').then((v: boolean) => {
+            debouncedOneSettled = true;
+            return v;
+          });
+
+          // Resolve epoch 0's forced sync (returning no tracked courses)
+          resolveSync!({});
+          expect(await forcedZero).toBe(false);
+          expect(await debouncedZero).toBe(false);
+          // Epoch 1's debounced promise must NOT have been wiped or prematurely resolved!
+          expect(debouncedOneSettled).toBe(false);
+
+          jest.advanceTimersByTime(600);
+          expect(await debouncedOne).toBe(true);
+        });
+      } finally {
+        if (origWorkerId !== undefined) {
+          process.env.JEST_WORKER_ID = origWorkerId;
+        }
+        jest.useRealTimers();
+      }
+    });
+
+    it('guards post-sync side effects and BACKGROUND_SYNC_TASK catch on authSessionEpoch', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const originalOs = Platform.OS;
+        Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+        try {
+          let authEpoch = 0;
+          const prefs = new Map<string, string>();
+          const scheduleDeadlinesMock = jest.fn(async () => {
+            // Simulate logout right after deadline notification scheduling
+            authEpoch += 1;
+          });
+          const notifyNewAssignmentsMock = jest.fn(async () => 0);
+          const googleTasksSyncMock = jest.fn(async () => ({ success: true, message: '' }));
+          let definedTaskFn: (() => Promise<number>) | null = null;
+          let bgTrackedCoursesThrow = false;
+
+          jest.doMock('expo-task-manager', () => ({
+            isTaskDefined: jest.fn(() => false),
+            defineTask: jest.fn((_name: string, fn: () => Promise<number>) => {
+              definedTaskFn = fn;
+            }),
+          }));
+          jest.doMock('expo-background-task', () => ({
+            BackgroundTaskResult: { Success: 1, Failed: 2 },
+          }));
+          jest.doMock('expo-background-fetch', () => ({
+            BackgroundFetchResult: { NewData: 1, NoData: 2, Failed: 3 },
+          }));
+          jest.doMock('@/services/database', () => ({
+            getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+            setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+            removePreference: jest.fn((k: string) => prefs.delete(k)),
+            getTrackedCourses: jest.fn(() => {
+              if (bgTrackedCoursesThrow) {
+                authEpoch += 1;
+                throw new Error('Sync cancelled due to account logout.');
+              }
+              return [{ moodle_id: 101, is_active: 1 }];
+            }),
+            getCourseStaffMap: jest.fn(() => ({})),
+            getAssignments: jest.fn(() => []),
+            saveSyncResultToDatabase: jest.fn(),
+          }));
+          jest.doMock('@/services/auth', () => ({
+            getAuthSessionEpoch: jest.fn(() => authEpoch),
+            getStoredToken: jest.fn(async () => '0123456789abcdef0123456789abcdef'),
+            getStoredSesskey: jest.fn(async () => 'sess_1'),
+            getStoredCredentials: jest.fn(async () => null),
+            clearCredentials: jest.fn(async () => {}),
+            saveSesskey: jest.fn(async () => {}),
+            saveToken: jest.fn(async () => {}),
+            renewTokenSilently: jest.fn(async () => null),
+          }));
+          jest.doMock('@/services/notifications', () => ({
+            scheduleDeadlineNotifications: scheduleDeadlinesMock,
+            notifyNewAssignments: notifyNewAssignmentsMock,
+          }));
+          jest.doMock('@/services/googleTasks', () => ({
+            performGoogleTasksSync: googleTasksSyncMock,
+          }));
+          jest.doMock('@/services/settingsSyncService', () => {
+            const actual = jest.requireActual('@/services/settingsSyncService');
+            return {
+              ...actual,
+              getLocalSettingsSnapshot: () => ({
+                ...actual.DEFAULT_MOBILE_SETTINGS,
+                panoptoEnabled: false,
+                googleTasksEnabled: true,
+                trackedCourseIds: [101],
+              }),
+              performSettingsSync: jest.fn(async () => true),
+            };
+          });
+          jest.doMock('@tautracker/moodle-client', () => {
+            const actual = jest.requireActual('@tautracker/moodle-client');
+            return {
+              ...actual,
+              runSync: jest.fn(async () => ({
+                courses: [],
+                sections: [],
+                folders: [],
+                links: [],
+                announcements: [],
+                gradeSummaries: {},
+                assignments: [],
+                files: [],
+                meetings: [],
+                recordings: [],
+                errors: [],
+                syncedAt: new Date().toISOString(),
+              })),
+            };
+          });
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const bgSync = require('@/services/backgroundSync');
+          await bgSync.triggerForegroundSync(undefined, undefined, 'all', {
+            awaitPostSyncSideEffects: true,
+          });
+
+          expect(scheduleDeadlinesMock).toHaveBeenCalledTimes(1);
+          // Session became stale during scheduleDeadlinesMock -> subsequent side effects skipped
+          expect(notifyNewAssignmentsMock).not.toHaveBeenCalled();
+          expect(googleTasksSyncMock).not.toHaveBeenCalled();
+
+          // Verify BACKGROUND_SYNC_TASK catch skips writing LAST_BG_SYNC_STATUS_PREF when authEpoch changed
+          expect(definedTaskFn).toBeTruthy();
+          bgTrackedCoursesThrow = true;
+          prefs.delete('last_background_sync_status');
+          const taskRes = await definedTaskFn!();
+          expect(taskRes).toBe(1);
+          expect(prefs.has('last_background_sync_status')).toBe(false);
+        } finally {
+          Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+        }
+      });
+    });
+  });
 });

@@ -3,18 +3,25 @@ const path = require('path');
 
 /**
  * Computes a monotonically increasing Android integer versionCode from a semver / dotted version string,
- * encoding prerelease channels (`alpha.N`, `beta.N`, `rc.N`) and an optional 4th numeric segment without collisions.
- * Formula: base = (major * 10000 + minor * 100 + patch) * 100, plus channelOffset:
- * - alpha.N -> clamp(N, 1, 29)
- * - beta.N  -> 30 + clamp(N, 1, 40) - 1
- * - rc.N    -> 70 + clamp(N, 1, 20) - 1
- * - final / 4th segment W -> 90 + clamp(W, 0, 9) (e.g., "4.3.1" -> 4030190, "4.3.1.1" -> 4030191)
+ * encoding an optional 4th numeric segment and prerelease channels (`alpha`, `beta`, `rc`) without collisions.
+ * Formula: base = (major * 100000 + minor * 1000 + patch * 10 + fourth) * 100, plus channelOffset:
+ * - alpha -> 1, alpha.0 -> 2, alpha.N -> 2 + clamp(N, 1, 27) (3..29)
+ * - beta  -> 30, beta.0 -> 31, beta.N -> 31 + clamp(N, 1, 38) (32..69)
+ * - rc    -> 70, rc.0   -> 71, rc.N   -> 71 + clamp(N, 1, 18) (72..89)
+ * - final -> 90 (e.g., "4.3.1" -> 40301090, "4.3.1.1" -> 40301190)
  */
 function computeAndroidVersionCode(rawVersion) {
   const clamp = (val, min, max) => Math.min(max, Math.max(min, val));
   const parsePart = (part) => {
     const parsed = parseInt(part, 10);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  };
+  const resolveChannelOffset = (match, unnumberedOffset, zeroOffset, maxN) => {
+    if (!match || !match[1]) {
+      return unnumberedOffset;
+    }
+    const n = parsePart(match[1]);
+    return n === 0 ? zeroOffset : zeroOffset + clamp(n, 1, maxN);
   };
 
   const cleaned = String(rawVersion || '1.0.0')
@@ -38,24 +45,20 @@ function computeAndroidVersionCode(rawVersion) {
     const betaMatch = prePart.match(/^beta(?:[.-]?(\d+))?/);
     const rcMatch = prePart.match(/^rc(?:[.-]?(\d+))?/);
     if (alphaMatch) {
-      const n = alphaMatch[1] ? parsePart(alphaMatch[1]) : 1;
-      channelOffset = clamp(n, 1, 29);
+      channelOffset = resolveChannelOffset(alphaMatch, 1, 2, 27);
     } else if (betaMatch) {
-      const n = betaMatch[1] ? parsePart(betaMatch[1]) : 1;
-      channelOffset = 30 + clamp(n, 1, 40) - 1;
+      channelOffset = resolveChannelOffset(betaMatch, 30, 31, 38);
     } else if (rcMatch) {
-      const n = rcMatch[1] ? parsePart(rcMatch[1]) : 1;
-      channelOffset = 70 + clamp(n, 1, 20) - 1;
+      channelOffset = resolveChannelOffset(rcMatch, 70, 71, 18);
     } else {
       const numMatch = prePart.match(/(\d+)/);
-      const n = numMatch ? parsePart(numMatch[1]) : 1;
-      channelOffset = clamp(n, 1, 29);
+      channelOffset = resolveChannelOffset(numMatch, 1, 2, 27);
     }
   } else {
-    channelOffset = 90 + fourth;
+    channelOffset = 90;
   }
 
-  const base = (major * 10000 + minor * 100 + patch) * 100;
+  const base = (major * 100000 + minor * 1000 + patch * 10 + fourth) * 100;
   return Math.max(1, base + channelOffset);
 }
 

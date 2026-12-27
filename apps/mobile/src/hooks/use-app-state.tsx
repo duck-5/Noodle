@@ -72,6 +72,7 @@ import { clearFileDownloadCache } from '@/services/fileDownloadService';
 import {
   performGoogleTasksSync,
   setGoogleAccessToken,
+  setGoogleClientSecret,
   setGoogleRefreshToken,
 } from '@/services/googleTasks';
 import { generateMockCourseSyncData, MOCK_COURSE_ID } from '@/services/mockCourse';
@@ -994,6 +995,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Authentication did not return a valid Moodle token.');
       }
 
+      if (typeof bumpAuthSessionEpoch === 'function') {
+        bumpAuthSessionEpoch();
+      }
       await saveToken(token);
       if (sesskey) {
         await saveSesskey(sesskey);
@@ -1068,6 +1072,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setPreference('user_fullname', info.fullname);
       }
 
+      if (typeof bumpAuthSessionEpoch === 'function') {
+        bumpAuthSessionEpoch();
+      }
       await saveToken(token);
       clearMobileSessionKeepAliveState();
 
@@ -1105,6 +1112,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Token cannot be empty.');
       }
 
+      if (typeof bumpAuthSessionEpoch === 'function') {
+        bumpAuthSessionEpoch();
+      }
       await saveToken(token);
       resetMobileCircuitBreaker();
       setSessionExpired(false);
@@ -1763,6 +1773,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
     await setGoogleAccessToken(null).catch(() => {});
     await setGoogleRefreshToken(null).catch(() => {});
+    await setGoogleClientSecret(null).catch(() => {});
     await scheduleDeadlineNotifications([]).catch(() => {});
 
     const userPrefsToClear = [

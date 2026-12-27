@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import browser from 'webextension-polyfill';
+import { sanitizeRelativePath } from '@tautracker/moodle-client';
 import {
   doesDownloadMatchPath,
   findBestMatchingDownload,
@@ -534,6 +535,156 @@ describe('FirefoxDownloadsProvider', () => {
       const mf = await getLocalFsManifest();
       expect(mf.files.f_rotated_mismatch.downloadId).toBe(77);
       expect(mf.files.f_deleted_mismatch.downloadId).toBeUndefined();
+    });
+  });
+
+  describe('Round 2 fixes: warmVerifiedIds synchronous open, long/NFC path matching, probe error handling', () => {
+    it('warmVerifiedIds enables synchronous browser.downloads.open before any await without searching', async () => {
+      seedMockDownloads([
+        {
+          id: 91,
+          state: 'complete',
+          exists: true,
+          filename: '/home/u/Downloads/Noodle/Algo/warm.pdf',
+        },
+      ]);
+
+      await provider.warmVerifiedIds({
+        files: {
+          'res:1:91:warm.pdf': {
+            moodleFileId: 'res:1:91:warm.pdf',
+            relativePath: 'Algo/warm.pdf',
+            lastModified: 100,
+            downloadId: 91,
+          },
+        },
+      });
+
+      mockState.searchCalls = 0;
+      const openSpy = jest.spyOn(browser.downloads, 'open');
+
+      const pendingOpen = provider.openLocalFile({
+        moodleFileId: 'res:1:91:warm.pdf',
+        relativePath: 'Algo/warm.pdf',
+        lastModified: 100,
+        downloadId: 91,
+      });
+
+      // MUST have called downloads.open synchronously before yielding to any microtask/await!
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith(91);
+      expect(mockState.searchCalls).toBe(0);
+
+      await expect(pendingOpen).resolves.toBe(true);
+    });
+
+    it('doesDownloadMatchPath matches Firefox-truncated 185-210 char paths and NFD/NFC Unicode paths', () => {
+      const longSegment = 'CourseWithVeryLongName_'.repeat(4) + 'End';
+      const longFile = `${'LectureNotes_'.repeat(6)}01.pdf`;
+      const longRelPath = `${longSegment}/Week 1/${longFile}`; // > 190 chars
+      const boundedBudget = Math.max(80, 190 - 'Noodle'.length);
+      const truncatedOnDisk = sanitizeRelativePath(longRelPath, boundedBudget);
+      expect(truncatedOnDisk.length).toBeLessThanOrEqual(boundedBudget);
+      expect(sanitizeRelativePath(longRelPath).length).toBeGreaterThan(boundedBudget);
+
+      expect(
+        doesDownloadMatchPath(
+          { id: 1, filename: `/home/u/Downloads/Noodle/${truncatedOnDisk}` } as never,
+          'Noodle',
+          longRelPath
+        )
+      ).toBe(true);
+
+      const nfcPath = 'קורס/שיעור_Cafe\u0301.pdf'.normalize('NFC');
+      const nfdDiskPath = `/home/u/Downloads/Noodle/${nfcPath.normalize('NFD')}`;
+      expect(
+        doesDownloadMatchPath({ id: 2, filename: nfdDiskPath } as never, 'Noodle', nfcPath)
+      ).toBe(true);
+    });
+
+    it('classifyUnexpectedJsonDownloadError returns non-auth Error on 5xx, network timeout, non-JSON, and oversized content-length without reading body', async () => {
+      const setupJsonDownload = (id: number) => {
+        setMockDownloadHandler(async (opts) => {
+          upsertMockDownloadItem({
+            id,
+            url: opts.url,
+            filename: `/home/u/Downloads/${opts.filename}`,
+            mime: 'application/json',
+            state: 'complete',
+            exists: true,
+            fileSize: 200,
+          });
+          return id;
+        });
+      };
+
+      const expectNonAuthError = async (p: Promise<unknown>) => {
+        let caught: unknown;
+        try {
+          await p;
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught).not.toBeInstanceOf(LocalFsDownloadAuthError);
+      };
+
+      // 1. 502 Bad Gateway
+      setupJsonDownload(301);
+      globalThis.fetch = jest.fn(async () => new Response('Bad Gateway', { status: 502 })) as unknown as typeof fetch;
+      await expectNonAuthError(
+        provider.writeFile(
+          { moodleFileId: 'res:1:301:a.pdf', relativePath: 'C/a.pdf', lastModified: 10 },
+          { url: 'https://moodle.tau.ac.il/pluginfile.php/301/a.pdf' }
+        )
+      );
+
+      // 2. Network timeout / AbortError
+      setupJsonDownload(302);
+      globalThis.fetch = jest.fn(async () => {
+        throw new Error('The operation was aborted');
+      }) as unknown as typeof fetch;
+      await expectNonAuthError(
+        provider.writeFile(
+          { moodleFileId: 'res:1:302:b.pdf', relativePath: 'C/b.pdf', lastModified: 10 },
+          { url: 'https://moodle.tau.ac.il/pluginfile.php/302/b.pdf' }
+        )
+      );
+
+      // 3. Non-JSON content-type (e.g. text/plain)
+      setupJsonDownload(303);
+      globalThis.fetch = jest.fn(async () =>
+        new Response('plain text', { status: 200, headers: { 'content-type': 'text/plain' } })
+      ) as unknown as typeof fetch;
+      await expectNonAuthError(
+        provider.writeFile(
+          { moodleFileId: 'res:1:303:c.pdf', relativePath: 'C/c.pdf', lastModified: 10 },
+          { url: 'https://moodle.tau.ac.il/pluginfile.php/303/c.pdf' }
+        )
+      );
+
+      // 4. Oversized content-length > 32768 skips res.text()
+      setupJsonDownload(304);
+      const textSpy = jest.fn(async () => '{}');
+      globalThis.fetch = jest.fn(async () => ({
+        status: 200,
+        headers: {
+          get: (name: string) => {
+            const lower = name.toLowerCase();
+            if (lower === 'content-type') return 'application/json';
+            if (lower === 'content-length') return '65536';
+            return null;
+          },
+        },
+        text: textSpy,
+      })) as unknown as typeof fetch;
+      await expectNonAuthError(
+        provider.writeFile(
+          { moodleFileId: 'res:1:304:d.pdf', relativePath: 'C/d.pdf', lastModified: 10 },
+          { url: 'https://moodle.tau.ac.il/pluginfile.php/304/d.pdf' }
+        )
+      );
+      expect(textSpy).not.toHaveBeenCalled();
     });
   });
 });

@@ -172,7 +172,11 @@ export async function runSync(
   const runStage2Activities = syncScope === 'all' || syncScope === 'assignments';
   const runStage3Panopto = syncScope === 'recordings' || (syncScope === 'all' && enablePanopto);
   const syncLang: 'he' | 'en' = options?.lang || 'he';
-  const normalizeBaseUrl = (url: string): string => url.replace(/\/+$/, '');
+  const normalizeBaseUrl = (url: string): string =>
+    url
+      .replace(/\/+$/, '')
+      .replace(/\/webservice\/rest\/server\.php$/i, '')
+      .replace(/\/+$/, '');
   const panoptoSyncFromDate = normalizePanoptoSyncFromDate(options?.panoptoSyncFromDate);
   const coursesPanoptoMap = options?.coursesPanoptoMap || {};
   const cachedDiscoveredPanoptoFolders = options?.cachedDiscoveredPanoptoFolders || {};
@@ -255,7 +259,7 @@ export async function runSync(
         const jar = new CookieJar();
         try {
           const ok = await ensureMoodleWebSessionWithCreds(
-            baseUrl || 'https://moodle.tau.ac.il',
+            normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il'),
             creds,
             jar,
             requestOpts
@@ -321,7 +325,7 @@ export async function runSync(
       } else {
         panoptoAuthPromise = ensurePanoptoAuthenticated(
           PANOPTO_BASE_URL,
-          baseUrl || 'https://moodle.tau.ac.il',
+          normalizeBaseUrl(baseUrl || 'https://moodle.tau.ac.il'),
           jar,
           credentialsInvalidated ? undefined : creds,
           { ...requestOpts, sampleCourseId: trackedCourseIds[0] }
@@ -1075,18 +1079,20 @@ export async function runSync(
       for (const sec of rawSections) {
         for (const mod of sec.modules || []) {
           if (mod.modname === 'subsection') {
+            let resolvedSectionId = false;
             if (mod.customdata) {
               try {
                 const cd = typeof mod.customdata === 'string' ? JSON.parse(mod.customdata) : mod.customdata;
                 const targetSecId = Number(cd?.sectionid || cd?.section);
                 if (!isNaN(targetSecId) && targetSecId > 0) {
                   subsectionParentBySectionId.set(targetSecId, sec.id);
+                  resolvedSectionId = true;
                 }
               } catch {
                 // Ignore JSON parse error and fallback to title
               }
             }
-            if (mod.name) {
+            if (!resolvedSectionId && mod.name) {
               const cleanedModName = cleanMoodleString(mod.name, syncLang);
               if (cleanedModName) {
                 subsectionParentByTitle.set(cleanedModName, sec.id);
@@ -1112,7 +1118,15 @@ export async function runSync(
           candidateBySectionId !== undefined && candidateBySectionId !== section.id
             ? candidateBySectionId
             : undefined;
-        const candidateByTitle = sectionName ? subsectionParentByTitle.get(sectionName) : undefined;
+        const sectionComponent = (section as any).component;
+        const isExplicitNonSubsection =
+          typeof sectionComponent === 'string' &&
+          sectionComponent.trim() !== '' &&
+          sectionComponent !== 'mod_subsection';
+        const candidateByTitle =
+          !isExplicitNonSubsection && sectionName
+            ? subsectionParentByTitle.get(sectionName)
+            : undefined;
         const validTitleParent =
           candidateByTitle !== undefined && candidateByTitle !== section.id
             ? candidateByTitle
@@ -2287,12 +2301,16 @@ export async function runSync(
     });
 
     // Level 3 Complete: Emit all Panopto recordings, discovered folder mappings, and course staff atomically
+    const hadPanoptoError = errors.some(
+      (e) => e.context === 'Panopto Authentication' || e.context.startsWith('Fetching Panopto')
+    );
+    const shouldEmitRecordings = recordings.length > 0 || !hadPanoptoError;
     if (
       onPartialSync &&
       (recordings.length > 0 || Object.keys(courseStaff).length > 0 || Object.keys(discoveredPanoptoFolders).length > 0)
     ) {
       onPartialSync({
-        recordings: [...recordings],
+        ...(shouldEmitRecordings ? { recordings: [...recordings] } : {}),
         ...(Object.keys(courseStaff).length > 0 ? { courseStaff: { ...courseStaff } } : {}),
         ...(Object.keys(discoveredPanoptoFolders).length > 0
           ? { discoveredPanoptoFolders: { ...discoveredPanoptoFolders } }

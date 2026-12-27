@@ -2089,6 +2089,49 @@ export async function ensureMoodleWebSessionWithCreds(
 
   if (!loginPromise) {
     const flightJar = jar ? jar.clone() : new CookieJar();
+    let moodleHost = 'moodle.tau.ac.il';
+    try {
+      moodleHost = new URL(normalizedMoodle).hostname.toLowerCase();
+    } catch {
+      // Keep default moodleHost
+    }
+
+    const tryBuildActiveSession = (
+      res: Response | undefined,
+      resolvedUrl: string,
+      html: string
+    ): MoodleWebSessionFlightResult | null => {
+      if (res && !res.ok) return null;
+      let host = '';
+      try {
+        host = new URL(resolvedUrl).hostname.toLowerCase();
+      } catch {
+        return null;
+      }
+      if (host !== 'moodle.tau.ac.il' && !host.endsWith('.moodle.tau.ac.il') && host !== moodleHost) {
+        return null;
+      }
+      const lowerUrl = resolvedUrl.toLowerCase();
+      if (lowerUrl.includes('/login/') || lowerUrl.includes('/auth/saml2/')) {
+        return null;
+      }
+      const hasLoginOrSamlForm =
+        /id=["']login["']|name=["']logintoken["']|Ecom_User_ID|\bname=["']SAMLResponse["']/i.test(html);
+      if (hasLoginOrSamlForm) return null;
+      const sesskeyMatch =
+        html.match(/"sesskey"\s*:\s*"([^"]+)"/) ||
+        html.match(/\bname=["']sesskey["'][^>]+value=["']([^"']+)["']/i);
+      const extractedSesskey = sesskeyMatch?.[1]?.trim();
+      if (!extractedSesskey) return null;
+      return {
+        ok: true,
+        invalidCredentials: false,
+        sesskey: extractedSesskey,
+        cookies: flightJar.toRecord(),
+        jarSnapshot: flightJar,
+      };
+    };
+
     const runFlight = async (): Promise<MoodleWebSessionFlightResult> => {
       try {
         const { response: initialRes, finalUrl: initialUrl } = await panoptoFetchFollow(
@@ -2101,49 +2144,45 @@ export async function ensureMoodleWebSessionWithCreds(
         let html1 = await initialRes.text();
 
         // If we landed on the Moodle dashboard with a sesskey, Moodle web session is already active
-        const initialSesskeyMatch = html1.match(/"sesskey"\s*:\s*"([^"]+)"/);
-        const initialHasLoginForm = /id=["']login["']|name=["']logintoken["']|Ecom_User_ID/i.test(html1);
-        if (
-          urlAfterLogin.includes('moodle.tau.ac.il') &&
-          !urlAfterLogin.includes('/login/') &&
-          !urlAfterLogin.includes('/auth/saml2/') &&
-          !initialHasLoginForm &&
-          initialSesskeyMatch?.[1]
-        ) {
+        const initialSession = tryBuildActiveSession(initialRes, urlAfterLogin, html1);
+        if (initialSession) {
           console.log('[Panopto][SSO] Existing Moodle web session is already active.');
-          return {
-            ok: true,
-            invalidCredentials: false,
-            sesskey: initialSesskeyMatch[1],
-            cookies: flightJar.toRecord(),
-            jarSnapshot: flightJar,
-          };
+          return initialSession;
         }
 
         let ssoUrl = urlAfterLogin;
+        let samlRes: Response | undefined;
         if (urlAfterLogin.includes('/auth/saml2/login.php')) {
-          const { response: samlRes, finalUrl: samlFinalUrl } = await panoptoFetchFollow(
+          const samlResult = await panoptoFetchFollow(
             urlAfterLogin,
             { method: 'GET' },
             flightJar,
             requestOptions
           );
-          ssoUrl = samlFinalUrl || urlAfterLogin;
+          samlRes = samlResult.response;
+          ssoUrl = samlResult.finalUrl || samlRes.url || urlAfterLogin;
           html1 = await samlRes.text();
         } else if (!ssoUrl.includes('nidp.tau.ac.il')) {
           // Look for /auth/saml2/login.php link in login/index.php HTML
           const samlLinkMatch = html1.match(/href=["'](https?:\/\/[^"']*\/auth\/saml2\/login\.php[^"']*)["']/i);
           if (samlLinkMatch) {
             const samlLoginUrl = decodeHTMLEntities(samlLinkMatch[1]);
-            const { response: samlRes, finalUrl: samlFinalUrl } = await panoptoFetchFollow(
+            const samlResult = await panoptoFetchFollow(
               samlLoginUrl,
               { method: 'GET' },
               flightJar,
               requestOptions
             );
-            ssoUrl = samlFinalUrl || samlLoginUrl;
+            samlRes = samlResult.response;
+            ssoUrl = samlResult.finalUrl || samlRes.url || samlLoginUrl;
             html1 = await samlRes.text();
           }
+        }
+
+        const postSamlSession = samlRes ? tryBuildActiveSession(samlRes, ssoUrl, html1) : null;
+        if (postSamlSession) {
+          console.log('[Panopto][SSO] Moodle web session established via SAML auto-redirect.');
+          return postSamlSession;
         }
 
         if (!isTrustedNidpSsoUrl(ssoUrl)) {
@@ -2169,7 +2208,7 @@ export async function ensureMoodleWebSessionWithCreds(
             }
           }
 
-          const { finalUrl: afterInitUrl } = await panoptoFetchFollow(
+          const { response: initRes, finalUrl: afterInitUrl } = await panoptoFetchFollow(
             ssoUrl,
             {
               method: 'POST',
@@ -2180,6 +2219,12 @@ export async function ensureMoodleWebSessionWithCreds(
             requestOptions
           );
           if (afterInitUrl) ssoUrl = afterInitUrl;
+          const initHtml = await initRes.text().catch(() => '');
+          const postInitSession = tryBuildActiveSession(initRes, ssoUrl || initRes.url, initHtml);
+          if (postInitSession) {
+            console.log('[Panopto][SSO] Moodle web session established after NIDP init form.');
+            return postInitSession;
+          }
         }
 
         if (!isTrustedNidpSsoUrl(ssoUrl)) {
@@ -2448,7 +2493,7 @@ export async function ensurePanoptoAuthenticated(
         return false;
       }
 
-      if (!jar) {
+      if (!jar || isBrowserEnvironment() || requestOptions?.useNativeCookies === true || !currentAspxAuth) {
         const hasPositiveAuthMarker =
           /["']?isAuthenticated["']?\s*:\s*true/i.test(html) ||
           /userId["']?\s*[:=]\s*["'](?!00000000-0000-0000-0000-000000000000)[0-9a-f-]{36}["']/i.test(html) ||

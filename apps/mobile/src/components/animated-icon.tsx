@@ -1,5 +1,5 @@
 import { Image } from 'expo-image';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { Easing, Keyframe } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -8,29 +8,38 @@ import { usePreferences } from '@/hooks/use-preferences';
 const INITIAL_SCALE_FACTOR = Dimensions.get('screen').height / 90;
 const DURATION = 600;
 
-const splashKeyframe = new Keyframe({
-  0: {
-    transform: [{ scale: INITIAL_SCALE_FACTOR }],
-    opacity: 1,
-  },
-  20: {
-    opacity: 1,
-  },
-  70: {
-    opacity: 0,
-    easing: Easing.elastic(0.7),
-  },
-  100: {
-    opacity: 0,
-    transform: [{ scale: 1 }],
-    easing: Easing.elastic(0.7),
-  },
-});
-
 export function AnimatedSplashOverlay() {
   const [visible, setVisible] = useState(true);
   const { theme } = usePreferences();
   const bgColor = theme?.background || '#FAF5EB';
+
+  const splashKeyframe = useMemo(
+    () =>
+      new Keyframe({
+        0: {
+          transform: [{ scale: INITIAL_SCALE_FACTOR }],
+          opacity: 1,
+        },
+        20: {
+          opacity: 1,
+        },
+        70: {
+          opacity: 0,
+          easing: Easing.elastic(0.7),
+        },
+        100: {
+          opacity: 0,
+          transform: [{ scale: 1 }],
+          easing: Easing.elastic(0.7),
+        },
+      })
+        .duration(DURATION)
+        .withCallback(() => {
+          'worklet';
+          scheduleOnRN(setVisible, false);
+        }),
+    []
+  );
 
   useEffect(() => {
     if (!visible) return;
@@ -45,10 +54,7 @@ export function AnimatedSplashOverlay() {
   return (
     <Animated.View
       pointerEvents="none"
-      entering={splashKeyframe.duration(DURATION).withCallback(() => {
-        'worklet';
-        scheduleOnRN(setVisible, false);
-      })}
+      entering={splashKeyframe}
       style={[styles.backgroundSolidColor, { backgroundColor: bgColor }]}
     />
   );

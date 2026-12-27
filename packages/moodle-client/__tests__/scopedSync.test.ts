@@ -910,4 +910,222 @@ describe('Scoped Partial Sync (C1)', () => {
     expect(raceRes.discoveredPanoptoFolders?.[101]).toBe('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
     expect(raceRes.discoveredPanoptoFolders?.[102]).toBe('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
   });
+
+  it('uses root https://moodle.tau.ac.il (never /webservice/rest/server.php/mod/...) when baseUrl is omitted or defaults to rest server.php', async () => {
+    const requestedUrls: string[] = [];
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+      requestedUrls.push(urlStr);
+
+      if (body.includes('core_webservice_get_site_info') || urlStr.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (body.includes('core_enrol_get_users_courses') || urlStr.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 101, shortname: '0368111101', fullname: 'Algorithms' },
+          ],
+        };
+      }
+      if (body.includes('mod_assign_get_assignments') || urlStr.includes('mod_assign_get_assignments')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            courses: [
+              {
+                id: 101,
+                assignments: [{ id: 501, cmid: 1501, course: 101, name: 'HW 1', duedate: 1900000000 }],
+              },
+            ],
+          }),
+        };
+      }
+      if (body.includes('mod_assign_get_submission_status')) {
+        return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'new' } } }) };
+      }
+      if (body.includes('mod_quiz_get_quizzes_by_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            quizzes: [{ id: 701, coursemodule: 1701, course: 101, name: 'Quiz 1', timeclose: 1900000000 }],
+          }),
+        };
+      }
+      if (body.includes('mod_quiz_get_user_attempts')) {
+        return { ok: true, status: 200, json: async () => ({ attempts: [] }) };
+      }
+      if (body.includes('core_course_get_contents')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: 10,
+              section: 1,
+              name: 'Week 1',
+              modules: [
+                { id: 102, modname: 'folder', name: 'Slides', contents: [] },
+                { id: 103, modname: 'lti', name: 'Zoom LTI' },
+              ],
+            },
+          ],
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const res = await runSync('tok', [101], () => {}, undefined);
+    expect(res.assignments[0].link).toBe('https://moodle.tau.ac.il/mod/assign/view.php?id=1501');
+    expect(res.assignments[1]?.link ?? res.assignments.find((a) => a.id === -701)?.link).toBe(
+      'https://moodle.tau.ac.il/mod/quiz/view.php?id=1701'
+    );
+    expect(res.folders?.[0]?.moodleUrl).toBe('https://moodle.tau.ac.il/mod/folder/view.php?id=102');
+    expect(res.links?.[0]?.targetUrl).toBe('https://moodle.tau.ac.il/mod/lti/view.php?id=103');
+    expect(res.sections?.[0]?.sectionUrl).toBe('https://moodle.tau.ac.il/course/view.php?id=101&section=1');
+    expect(requestedUrls.some((u) => u.includes('/webservice/rest/server.php/'))).toBe(false);
+
+    // Also when explicit default server.php baseUrl is passed
+    const resExplicit = await runSync('tok', [101], () => {}, 'https://moodle.tau.ac.il/webservice/rest/server.php');
+    expect(resExplicit.assignments[0].link).toBe('https://moodle.tau.ac.il/mod/assign/view.php?id=1501');
+  });
+
+  it('preserves cached recordings by omitting recordings from Stage 3 onPartialSync when Panopto fails with 0 recordings', async () => {
+    const partials: Array<Partial<SyncResult>> = [];
+    let panoptoMode: 'tier3AuthFail' | 'manualAuthFail' | 'emptyOk' = 'tier3AuthFail';
+
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+
+      if (urlStr.includes('core_webservice_get_site_info') || body.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (urlStr.includes('core_enrol_get_users_courses') || body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 101, shortname: '0368111101', fullname: 'Algorithms' }],
+        };
+      }
+      if (body.includes('core_enrol_get_enrolled_users')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: 1, fullname: 'Prof. Ada', roles: [{ shortname: 'editingteacher', name: 'Teacher' }] },
+          ],
+        };
+      }
+      if (body.includes('core_block_get_course_blocks') || urlStr.includes('core_block_get_course_blocks')) {
+        return { ok: true, status: 200, json: async () => ({ blocks: [] }) };
+      }
+      if (urlStr.includes('Data.svc/GetSessions')) {
+        if (panoptoMode !== 'emptyOk') {
+          return { ok: false, status: 401, text: async () => 'Unauthorized' };
+        }
+        return { ok: true, status: 200, json: async () => ({ d: { Results: [], Subfolders: [] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const runCase = async (mode: 'tier3AuthFail' | 'manualAuthFail' | 'emptyOk') => {
+      partials.length = 0;
+      panoptoMode = mode;
+      return await runSync(
+        'tok',
+        [101],
+        () => {},
+        'https://moodle.tau.ac.il',
+        undefined,
+        undefined,
+        undefined,
+        (p) => partials.push(p),
+        {
+          scope: 'recordings',
+          enablePanopto: true,
+          ...(mode === 'tier3AuthFail' ? {} : { coursesPanoptoMap: { 101: '11111111-1111-4111-8111-111111111111' } }),
+          useNativeCookies: true,
+          onEnsurePanoptoAuth: async () => mode === 'emptyOk',
+        }
+      );
+    };
+
+    const resTier3Fail = await runCase('tier3AuthFail');
+    expect(resTier3Fail.errors.some((e) => e.context === 'Panopto Authentication')).toBe(true);
+    const stage3Tier3Failed = partials[partials.length - 1];
+    expect(stage3Tier3Failed.courseStaff?.[101]).toHaveLength(1);
+    expect('recordings' in stage3Tier3Failed).toBe(false);
+
+    const resManualFail = await runCase('manualAuthFail');
+    expect(resManualFail.errors.some((e) => e.context === 'Panopto Authentication')).toBe(true);
+    const stage3ManualFailed = partials[partials.length - 1];
+    expect(stage3ManualFailed.courseStaff?.[101]).toHaveLength(1);
+    expect('recordings' in stage3ManualFailed).toBe(false);
+
+    const resEmptyOk = await runCase('emptyOk');
+    expect(resEmptyOk.errors.some((e) => e.context === 'Panopto Authentication')).toBe(false);
+    const stage3EmptyOk = partials[partials.length - 1];
+    expect(stage3EmptyOk.courseStaff?.[101]).toHaveLength(1);
+    expect(stage3EmptyOk.recordings).toEqual([]);
+  });
+
+  it('prevents subsectionParentByTitle false nesting when customdata resolves sectionid or section.component is non-subsection', async () => {
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+
+      if (urlStr.includes('core_webservice_get_site_info') || body.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (urlStr.includes('core_enrol_get_users_courses') || body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 101, shortname: '0368111101', fullname: 'Algorithms' }],
+        };
+      }
+      if (body.includes('core_course_get_contents')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: 10,
+              section: 1,
+              name: 'Topic 1',
+              modules: [
+                // Has valid customdata -> sectionid 20: must NOT populate title map for "Shared Name"
+                { id: 100, modname: 'subsection', name: 'Shared Name', customdata: JSON.stringify({ sectionid: 20 }) },
+                // No customdata -> populates title map for "Legacy Name"
+                { id: 101, modname: 'subsection', name: 'Legacy Name' },
+              ],
+            },
+            { id: 20, section: 2, name: 'Shared Name', component: 'mod_subsection', modules: [] },
+            { id: 30, section: 3, name: 'Shared Name', modules: [] },
+            // Explicitly non-subsection section with same title as "Legacy Name" -> must NOT nest
+            { id: 40, section: 4, name: 'Legacy Name', component: 'core_course', modules: [] },
+            // Real legacy subsection without component -> should still nest by title
+            { id: 50, section: 5, name: 'Legacy Name', modules: [] },
+          ],
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const res = await runSync('tok', [101], () => {}, 'https://moodle.tau.ac.il');
+    const sec20 = res.sections?.find((s) => s.id === 20);
+    const sec30 = res.sections?.find((s) => s.id === 30);
+    const sec40 = res.sections?.find((s) => s.id === 40);
+    const sec50 = res.sections?.find((s) => s.id === 50);
+
+    expect(sec20?.parentSectionId).toBe(10);
+    expect(sec30?.parentSectionId).toBeNull();
+    expect(sec40?.parentSectionId).toBeNull();
+    expect(sec50?.parentSectionId).toBe(10);
+  });
 });

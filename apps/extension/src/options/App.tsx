@@ -74,6 +74,7 @@ import {
   mergeCachedCourseStaff,
   getSettings,
   setSettings,
+  updateSettings,
   setSettingsTimestamps,
   getMoodleCredentials,
   setMoodleCredentials,
@@ -388,11 +389,17 @@ export async function handleOpenFileInNewTab(
 
     if (canOpenViaLocalBackend && matchedRecord) {
       const provider = createFileSystemProvider();
-      const openedLocally = await provider.openLocalFile(matchedRecord);
-      if (openedLocally) {
-        return;
+      const targetName = fileName || matchedRecord.relativePath || '';
+      const isActiveMarkup =
+        /\.(?:html?|xhtml|svg|xml|mht|mhtml)$/i.test(targetName) ||
+        /\.(?:html?|xhtml|svg|xml|mht|mhtml)$/i.test(matchedRecord.relativePath || '');
+      if (!(provider.backendType === 'fsa' && isActiveMarkup)) {
+        const openedLocally = await provider.openLocalFile(matchedRecord);
+        if (openedLocally) {
+          return;
+        }
+        onLocalOpenMissing?.(matchedRecord.moodleFileId);
       }
-      onLocalOpenMissing?.(matchedRecord.moodleFileId);
     }
   } catch (err) {
     console.warn('[LocalFS] Local file open check failed, falling back to Moodle URL:', err);
@@ -1495,18 +1502,27 @@ export default function App() {
   tokenRef.current = token;
   const onboardingStepRef = useRef<number>(onboardingStep);
   onboardingStepRef.current = onboardingStep;
+  const isSsoLoginInFlightRef = useRef<boolean>(false);
+  const validatingTokenRef = useRef<boolean>(false);
+  const loadDataRef = useRef<() => Promise<void>>(loadData);
+  loadDataRef.current = loadData;
 
   useEffect(() => {
-    loadData();
+    void loadDataRef.current();
   }, []);
 
   useEffect(() => {
     const handleStorageChange = (changes: { [key: string]: any }, areaName: string) => {
       if (areaName === 'local') {
         if (changes.wstoken && changes.wstoken.newValue) {
-          // If the token is identical to our current state or we are in active course selection, avoid re-running onboarding
-          if (changes.wstoken.newValue !== tokenRef.current && onboardingStepRef.current !== 2) {
-            loadData();
+          // If the token is identical to our current state, SSO login is handling it in-flight,
+          // or we are in active course selection, avoid re-running onboarding
+          if (
+            !isSsoLoginInFlightRef.current &&
+            changes.wstoken.newValue !== tokenRef.current &&
+            onboardingStepRef.current !== 2
+          ) {
+            void loadDataRef.current();
           }
         }
         if (changes.googleAccessToken || changes.googleTokenExpiry) {
@@ -1571,6 +1587,14 @@ export default function App() {
       byUrl: localFilesByUrl,
     };
   }, [localFsConfig.enabled, localFilesByUrl]);
+
+  useEffect(() => {
+    if (!localFsConfig.enabled) return;
+    const provider = createFileSystemProvider();
+    if (provider.backendType === 'downloads') {
+      void provider.warmVerifiedIds?.(localFsManifest).catch(() => {});
+    }
+  }, [localFsConfig.enabled, localFsManifest]);
 
   const localFilesCtxValue = useMemo<LocalFilesContextValue>(() => ({
     enabled: localFsConfig.enabled,
@@ -1776,6 +1800,7 @@ export default function App() {
 
     return {
       ...syncResult,
+      courses: (syncResult.courses || []).filter((c) => !childCourseIds.has(c.id)),
       assignments,
       files,
       meetings,
@@ -1951,12 +1976,14 @@ export default function App() {
     }
 
     setLoading(true);
+    isSsoLoginInFlightRef.current = true;
     try {
       const res = await loginTauSsoOnBackground(moodleUsername, moodleId, moodlePassword);
       if (!res?.success || !res.token) {
         throw new Error(res?.error || 'Failed to generate token from SSO');
       }
       const fetchedToken = res.token;
+      tokenRef.current = fetchedToken;
       await setStoredToken(fetchedToken);
       if (rememberMe) {
         await setMoodleCredentials({ username: moodleUsername, idNumber: moodleId, password: moodlePassword });
@@ -1971,6 +1998,7 @@ export default function App() {
       setLoginError(friendlyError);
       showToast(friendlyError, 'error');
     } finally {
+      isSsoLoginInFlightRef.current = false;
       setLoading(false);
     }
   }
@@ -1988,7 +2016,8 @@ export default function App() {
   }
 
   async function restoreMoodleSettingsForOnboarding(t: string) {
-    if (validatingToken) return;
+    if (validatingTokenRef.current || validatingToken) return;
+    validatingTokenRef.current = true;
     setValidatingToken(true);
     try {
       const sesskey = await getStoredSesskey();
@@ -2057,6 +2086,7 @@ export default function App() {
       console.error('[Onboarding] Error restoring settings:', e);
       await fetchEnrolledCoursesForOnboarding(t); // Fallback
     } finally {
+      validatingTokenRef.current = false;
       setValidatingToken(false);
     }
   }
@@ -2423,38 +2453,28 @@ export default function App() {
 
   async function handleToggleMeetingInterest(targetMeetingKey: string, _allMeetingKeys: string[]) {
     if (!settings) return;
-    const latestSettings = await getSettings();
-    const currentHidden = latestSettings.hiddenZoomMeetings || [];
-    let updatedHidden: string[];
-    if (currentHidden.includes(targetMeetingKey)) {
-      // Unhide meeting (make visible)
-      updatedHidden = currentHidden.filter((key) => key !== targetMeetingKey);
-    } else {
-      // Hide meeting
-      updatedHidden = [...currentHidden, targetMeetingKey];
-    }
-    setSettingsState({ ...latestSettings, hiddenZoomMeetings: updatedHidden });
-    await setSettings({ hiddenZoomMeetings: updatedHidden });
+    const updated = await updateSettings((latestSettings) => {
+      const currentHidden = latestSettings.hiddenZoomMeetings || [];
+      const updatedHidden = currentHidden.includes(targetMeetingKey)
+        ? currentHidden.filter((key) => key !== targetMeetingKey)
+        : [...currentHidden, targetMeetingKey];
+      return { hiddenZoomMeetings: updatedHidden };
+    });
+    setSettingsState(updated);
   }
 
   async function handleSetCourseMeetingsVisibility(courseMeetings: ZoomMeeting[], makeVisible: boolean) {
     if (!settings) return;
-    const latestSettings = await getSettings();
     const courseKeys = courseMeetings.map((m) => getZoomMeetingKey(m));
     const courseKeySet = new Set(courseKeys);
-    const currentHidden = latestSettings.hiddenZoomMeetings || [];
-
-    let updatedHidden: string[];
-    if (makeVisible) {
-      // Remove all course meetings from hiddenZoomMeetings
-      updatedHidden = currentHidden.filter((key) => !courseKeySet.has(key));
-    } else {
-      // Add all course meetings to hiddenZoomMeetings
-      updatedHidden = Array.from(new Set([...currentHidden, ...courseKeys]));
-    }
-
-    setSettingsState({ ...latestSettings, hiddenZoomMeetings: updatedHidden });
-    await setSettings({ hiddenZoomMeetings: updatedHidden });
+    const updated = await updateSettings((latestSettings) => {
+      const currentHidden = latestSettings.hiddenZoomMeetings || [];
+      const updatedHidden = makeVisible
+        ? currentHidden.filter((key) => !courseKeySet.has(key))
+        : Array.from(new Set([...currentHidden, ...courseKeys]));
+      return { hiddenZoomMeetings: updatedHidden };
+    });
+    setSettingsState(updated);
   }
 
 
@@ -2489,29 +2509,33 @@ export default function App() {
   // Course customization helpers
   async function handleUpdateCourseColor(courseId: number, color: string) {
     if (!settings) return;
-    const latestSettings = await getSettings();
-    const updatedMap = { ...latestSettings.coursesColorMap, [courseId]: color };
-    setSettingsState({ ...latestSettings, coursesColorMap: updatedMap });
-    await setSettings({ coursesColorMap: updatedMap });
+    const updated = await updateSettings((latestSettings) => ({
+      coursesColorMap: { ...latestSettings.coursesColorMap, [courseId]: color },
+    }));
+    setSettingsState(updated);
   }
 
   async function handleUpdateCourseCustomName(courseId: number, customName: string) {
     if (!settings) return;
-    const latestSettings = await getSettings();
-    const updatedMap = { ...latestSettings.coursesCustomNames, [courseId]: customName };
-    setSettingsState({ ...latestSettings, coursesCustomNames: updatedMap });
-    await setSettings({ coursesCustomNames: updatedMap });
+    const updated = await updateSettings((latestSettings) => ({
+      coursesCustomNames: { ...latestSettings.coursesCustomNames, [courseId]: customName },
+    }));
+    setSettingsState(updated);
   }
 
   async function handleUpdateCoursePanopto(courseId: number, panoptoValue: string, triggerSync = false) {
     if (!settings) return;
-    const latestSettings = await getSettings();
-    const updatedMap = { ...(latestSettings.coursesPanoptoMap || {}), [courseId]: panoptoValue.trim() };
-    if (!panoptoValue.trim()) {
-      delete updatedMap[courseId];
-    }
-    setSettingsState({ ...latestSettings, coursesPanoptoMap: updatedMap });
-    await setSettings({ coursesPanoptoMap: updatedMap });
+    const trimmed = panoptoValue.trim();
+    const updated = await updateSettings((latestSettings) => {
+      const updatedMap = { ...(latestSettings.coursesPanoptoMap || {}) };
+      if (!trimmed) {
+        delete updatedMap[courseId];
+      } else {
+        updatedMap[courseId] = trimmed;
+      }
+      return { coursesPanoptoMap: updatedMap };
+    });
+    setSettingsState(updated);
     if (triggerSync) {
       handleManualSync();
     }
@@ -2530,20 +2554,7 @@ export default function App() {
     return aliases;
   }
 
-  async function handleUpdateCoursePanoptoStaff(courseId: number, entries: CoursePanoptoStaffEntry[]) {
-    if (!settings) return;
-    const latestSettings = await getSettings();
-    const nextStaffMap: Record<number, CoursePanoptoStaffEntry[]> = {
-      ...(latestSettings.coursesPanoptoStaff || {}),
-    };
-    if (entries.length === 0) {
-      delete nextStaffMap[courseId];
-    } else {
-      nextStaffMap[courseId] = entries;
-    }
-    setSettingsState({ ...latestSettings, coursesPanoptoStaff: nextStaffMap });
-    await setSettings({ coursesPanoptoStaff: nextStaffMap });
-
+  async function reclassifyAndCacheRecordings(nextStaffMap?: Record<number, CoursePanoptoStaffEntry[]>) {
     if (syncResult?.recordings && syncResult.recordings.length > 0) {
       const aliasMap = buildCourseAliasMap();
       const reclassified = reclassifyPanoptoRecordings(
@@ -2556,6 +2567,23 @@ export default function App() {
       setSyncResult(updatedSync);
       await setCachedSyncResult(updatedSync);
     }
+  }
+
+  async function handleUpdateCoursePanoptoStaff(courseId: number, entries: CoursePanoptoStaffEntry[]) {
+    if (!settings) return;
+    const updated = await updateSettings((latestSettings) => {
+      const nextStaffMap: Record<number, CoursePanoptoStaffEntry[]> = {
+        ...(latestSettings.coursesPanoptoStaff || {}),
+      };
+      if (entries.length === 0) {
+        delete nextStaffMap[courseId];
+      } else {
+        nextStaffMap[courseId] = entries;
+      }
+      return { coursesPanoptoStaff: nextStaffMap };
+    });
+    setSettingsState(updated);
+    await reclassifyAndCacheRecordings(updated.coursesPanoptoStaff);
   }
 
   async function handleImportCourseStaff(courseId: number, forceRefresh = false): Promise<CourseStaffMember[]> {
@@ -2621,17 +2649,28 @@ export default function App() {
     recordingType: PanoptoRecordingType
   ) {
     if (!settings) return;
-    const latestSettings = await getSettings();
-    const existingEntries =
-      latestSettings.coursesPanoptoStaff?.[courseId] ||
-      (latestSettings.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(courseId)] ||
-      [];
     const moodleStaff =
       mergedSyncView?.courseStaff?.[courseId] ||
       cachedCourseStaff[courseId] ||
       syncResult?.courseStaff?.[courseId];
-    const nextEntries = toggleTrackedHostEntry(existingEntries, hostName, recordingType, moodleStaff);
-    await handleUpdateCoursePanoptoStaff(courseId, nextEntries);
+    const updated = await updateSettings((latestSettings) => {
+      const existingEntries =
+        latestSettings.coursesPanoptoStaff?.[courseId] ||
+        (latestSettings.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(courseId)] ||
+        [];
+      const nextEntries = toggleTrackedHostEntry(existingEntries, hostName, recordingType, moodleStaff);
+      const nextStaffMap: Record<number, CoursePanoptoStaffEntry[]> = {
+        ...(latestSettings.coursesPanoptoStaff || {}),
+      };
+      if (nextEntries.length === 0) {
+        delete nextStaffMap[courseId];
+      } else {
+        nextStaffMap[courseId] = nextEntries;
+      }
+      return { coursesPanoptoStaff: nextStaffMap };
+    });
+    setSettingsState(updated);
+    await reclassifyAndCacheRecordings(updated.coursesPanoptoStaff);
   }
 
   // One-time automatic Moodle staff population when Manage Courses opens (for courses not yet cached in local storage)
@@ -2707,72 +2746,73 @@ export default function App() {
 
   async function handleToggleRecordingWatched(recordingId: string) {
     if (!settings || !recordingId) return;
-    const latestSettings = await getSettings();
-    const currentWatched = latestSettings.watchedRecordings || [];
-    const updatedWatched = currentWatched.includes(recordingId)
-      ? currentWatched.filter((id) => id !== recordingId)
-      : [...currentWatched, recordingId];
-    setSettingsState({ ...latestSettings, watchedRecordings: updatedWatched });
-    await setSettings({ watchedRecordings: updatedWatched });
+    const updated = await updateSettings((latestSettings) => {
+      const currentWatched = latestSettings.watchedRecordings || [];
+      const updatedWatched = currentWatched.includes(recordingId)
+        ? currentWatched.filter((id) => id !== recordingId)
+        : [...currentWatched, recordingId];
+      return { watchedRecordings: updatedWatched };
+    });
+    setSettingsState(updated);
   }
 
   async function handleToggleRecordingHidden(recordingId: string) {
     if (!settings || !recordingId) return;
-    const latestSettings = await getSettings();
-    const currentHidden = latestSettings.hiddenRecordings || [];
-    const updatedHidden = currentHidden.includes(recordingId)
-      ? currentHidden.filter((id) => id !== recordingId)
-      : [...currentHidden, recordingId];
-    setSettingsState({ ...latestSettings, hiddenRecordings: updatedHidden });
-    await setSettings({ hiddenRecordings: updatedHidden });
+    const updated = await updateSettings((latestSettings) => {
+      const currentHidden = latestSettings.hiddenRecordings || [];
+      const updatedHidden = currentHidden.includes(recordingId)
+        ? currentHidden.filter((id) => id !== recordingId)
+        : [...currentHidden, recordingId];
+      return { hiddenRecordings: updatedHidden };
+    });
+    setSettingsState(updated);
   }
 
   async function handleToggleCompleted(assignmentId: number | string) {
-    const latestSettings = await getSettings();
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
     const assign = rawAssignments.find(
       (x) => matchesActivityIdentifier(assignmentId, x) || x.uid === assignmentId || getActivityUid(x) === String(assignmentId) || x.id === assignmentId || x.id === Number(assignmentId)
     );
-    const targetKey = assign ? getActivityUid(assign) : String(assignmentId);
+    const fallbackAssign = parseActivityUidFallback(assignmentId);
+    const targetActivity = assign || { ...fallbackAssign, status: 'Not submitted' as const };
+    const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(assignmentId));
     const isMoodleSubmitted = assign ? isMoodleActivitySubmitted(assign) : false;
 
-    const currentCompleted = latestSettings.completedAssignments || [];
-    const currentUncompleted = latestSettings.uncompletedAssignments || [];
+    let willBeCompleted = false;
+    const updated = await updateSettings((latestSettings) => {
+      const currentCompleted = latestSettings.completedAssignments || [];
+      const currentUncompleted = latestSettings.uncompletedAssignments || [];
 
-    const isCurrentlyCompleted = isActivityCompleted(
-      assign || { id: Number(assignmentId), status: 'Not submitted' },
-      currentCompleted,
-      currentUncompleted
-    );
+      const isCurrentlyCompleted = isActivityCompleted(
+        targetActivity,
+        currentCompleted,
+        currentUncompleted
+      );
 
-    let updatedCompleted = currentCompleted.filter(
-      (id) => !matchesActivityIdentifier(id, assign || { id: Number(assignmentId) })
-    );
-    let updatedUncompleted = currentUncompleted.filter(
-      (id) => !matchesActivityIdentifier(id, assign || { id: Number(assignmentId) })
-    );
+      const updatedCompleted = currentCompleted.filter(
+        (id) => !matchesActivityIdentifier(id, targetActivity)
+      );
+      const updatedUncompleted = currentUncompleted.filter(
+        (id) => !matchesActivityIdentifier(id, targetActivity)
+      );
 
-    const willBeCompleted = !isCurrentlyCompleted;
-    if (willBeCompleted) {
-      if (!isMoodleSubmitted) {
-        updatedCompleted.push(targetKey);
+      willBeCompleted = !isCurrentlyCompleted;
+      if (willBeCompleted) {
+        if (!isMoodleSubmitted) {
+          updatedCompleted.push(targetKey);
+        }
+      } else {
+        if (isMoodleSubmitted) {
+          updatedUncompleted.push(targetKey);
+        }
       }
-    } else {
-      if (isMoodleSubmitted) {
-        updatedUncompleted.push(targetKey);
-      }
-    }
 
-    const updated = {
-      ...latestSettings,
-      completedAssignments: updatedCompleted,
-      uncompletedAssignments: updatedUncompleted,
-    };
-    setSettingsState(updated);
-    await setSettings({
-      completedAssignments: updatedCompleted,
-      uncompletedAssignments: updatedUncompleted,
+      return {
+        completedAssignments: updatedCompleted,
+        uncompletedAssignments: updatedUncompleted,
+      };
     });
+    setSettingsState(updated);
 
     if (assign && assign.requiresManualCompletion && token) {
       try {
@@ -2792,7 +2832,6 @@ export default function App() {
   }
 
   async function handleToggleHidden(assignmentId: number | string) {
-    const latestSettings = await getSettings();
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
     const assign = rawAssignments.find(
       (x) => matchesActivityIdentifier(assignmentId, x) || x.uid === assignmentId || getActivityUid(x) === String(assignmentId)
@@ -2801,64 +2840,64 @@ export default function App() {
     const targetActivity = assign || fallbackAssign;
     const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(assignmentId));
     const unhiddenKey = `unhidden:${targetKey}`;
-    const currentHidden = latestSettings.hiddenAssignments || [];
 
-    const isCurrentlyHidden = isActivityHidden(targetActivity, currentHidden);
+    const updated = await updateSettings((latestSettings) => {
+      const currentHidden = latestSettings.hiddenAssignments || [];
+      const isCurrentlyHidden = isActivityHidden(targetActivity, currentHidden);
 
-    let updatedHidden = currentHidden.filter(
-      (id) =>
-        id !== unhiddenKey &&
-        id !== targetKey &&
-        !matchesActivityIdentifier(id, targetActivity)
-    );
-    if (!isCurrentlyHidden) {
-      if (!assign?.isHidden) {
-        updatedHidden.push(targetKey);
-      }
-    } else if (assign?.isHidden) {
-      updatedHidden.push(unhiddenKey);
-    }
-
-    const updated = { ...latestSettings, hiddenAssignments: updatedHidden };
-    setSettingsState(updated);
-    await setSettings({ hiddenAssignments: updatedHidden });
-    if (updated.googleTasksEnabled) {
-      syncGoogleTasksOnBackground(false).catch(() => { });
-    }
-  }
-
-  async function handleToggleHideAllCourse(courseAssignIds: Array<number | string>, shouldHideAll: boolean) {
-    const latestSettings = await getSettings();
-    const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
-    let updatedHidden = [...(latestSettings.hiddenAssignments || [])];
-
-    for (const rawId of courseAssignIds) {
-      const assign = rawAssignments.find(
-        (x) => matchesActivityIdentifier(rawId, x) || x.uid === rawId || getActivityUid(x) === String(rawId)
-      );
-      const fallbackAssign = parseActivityUidFallback(rawId);
-      const targetActivity = assign || fallbackAssign;
-      const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(rawId));
-      const unhiddenKey = `unhidden:${targetKey}`;
-      updatedHidden = updatedHidden.filter(
+      const updatedHidden = currentHidden.filter(
         (id) =>
           id !== unhiddenKey &&
           id !== targetKey &&
           !matchesActivityIdentifier(id, targetActivity)
       );
-      if (shouldHideAll) {
+      if (!isCurrentlyHidden) {
         if (!assign?.isHidden) {
           updatedHidden.push(targetKey);
         }
       } else if (assign?.isHidden) {
         updatedHidden.push(unhiddenKey);
       }
-    }
 
-    const dedupedHidden = Array.from(new Set(updatedHidden));
-    const updated = { ...latestSettings, hiddenAssignments: dedupedHidden };
+      return { hiddenAssignments: updatedHidden };
+    });
     setSettingsState(updated);
-    await setSettings({ hiddenAssignments: dedupedHidden });
+    if (updated.googleTasksEnabled) {
+      syncGoogleTasksOnBackground(false).catch(() => { });
+    }
+  }
+
+  async function handleToggleHideAllCourse(courseAssignIds: Array<number | string>, shouldHideAll: boolean) {
+    const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
+    const updated = await updateSettings((latestSettings) => {
+      let updatedHidden = [...(latestSettings.hiddenAssignments || [])];
+
+      for (const rawId of courseAssignIds) {
+        const assign = rawAssignments.find(
+          (x) => matchesActivityIdentifier(rawId, x) || x.uid === rawId || getActivityUid(x) === String(rawId)
+        );
+        const fallbackAssign = parseActivityUidFallback(rawId);
+        const targetActivity = assign || fallbackAssign;
+        const targetKey = assign ? getActivityUid(assign) : (fallbackAssign.uid || String(rawId));
+        const unhiddenKey = `unhidden:${targetKey}`;
+        updatedHidden = updatedHidden.filter(
+          (id) =>
+            id !== unhiddenKey &&
+            id !== targetKey &&
+            !matchesActivityIdentifier(id, targetActivity)
+        );
+        if (shouldHideAll) {
+          if (!assign?.isHidden) {
+            updatedHidden.push(targetKey);
+          }
+        } else if (assign?.isHidden) {
+          updatedHidden.push(unhiddenKey);
+        }
+      }
+
+      return { hiddenAssignments: Array.from(new Set(updatedHidden)) };
+    });
+    setSettingsState(updated);
     if (updated.googleTasksEnabled) {
       syncGoogleTasksOnBackground(false).catch(() => { });
     }
@@ -3258,7 +3297,7 @@ export default function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      const isSlash = !isTypingTarget && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === '/';
+      const isSlash = !isTypingTarget && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/';
       const isAltK = e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
       const isCtrlOrCmdK = (e.ctrlKey || e.metaKey) && !e.altKey && (e.code === 'KeyK' || e.key.toLowerCase() === 'k');
 
@@ -3317,11 +3356,22 @@ export default function App() {
     await setLastSeenSnapshot(merged);
   };
 
+  const resolveActiveCourseId = (courseId: number): number => {
+    const trackedSet = new Set(trackedCourseIds);
+    const parent = groupedCoursesResult.academicCourses.find(
+      (u) =>
+        u.subCourses.length > 1 &&
+        (trackedSet.has(u.id) || u.subCourses.filter((s) => trackedSet.has(s.courseId)).length > 1) &&
+        u.subCourses.some((s) => s.courseId === courseId && trackedSet.has(s.courseId))
+    );
+    return parent ? parent.id : courseId;
+  };
+
   const handleGlobalSearchSelect = (item: SearchResultItem) => {
     setGlobalSearchOpen(false);
     if (item.type === 'course' || item.type === 'folder') {
       setActiveTab('dashboard');
-      setSelectedCourseId(item.courseId);
+      setSelectedCourseId(resolveActiveCourseId(item.courseId));
     } else if (item.type === 'assignment' || item.type === 'quiz') {
       setSelectedCourseId(null);
       setAssignmentFilterCourseId(null);
@@ -3351,7 +3401,7 @@ export default function App() {
         }
       } else {
         setActiveTab('dashboard');
-        setSelectedCourseId(item.courseId);
+        setSelectedCourseId(resolveActiveCourseId(item.courseId));
       }
     }
   };
@@ -3878,14 +3928,27 @@ export default function App() {
               })()}
 
               <div className="action-row" style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1rem', alignItems: 'center' }}>
-                <button
-                  className="primary-btn"
-                  onClick={handleSaveOnboardingCourses}
-                  disabled={trackedCourseIds.length === 0}
-                  style={{ width: '100%', maxWidth: '280px' }}
-                >
-                  {t('start_tracking')} ({trackedCourseIds.length} {currentLang === 'he' ? 'קורסים' : 'Courses'})
-                </button>
+                {(() => {
+                  const hasGroupedOnboardingCourses =
+                    groupedCoursesResult.academicCourses.length > 0 ||
+                    (groupedCoursesResult.administrativeUmbrella?.subCourses?.length ?? 0) > 0;
+                  const selectedOnboardingCardCount = hasGroupedOnboardingCourses
+                    ? groupedCoursesResult.academicCourses.filter((u) => trackedCourseIds.includes(u.id)).length +
+                      (groupedCoursesResult.administrativeUmbrella?.subCourses || []).filter((sub) =>
+                        trackedCourseIds.includes(sub.courseId)
+                      ).length
+                    : trackedCourseIds.length;
+                  return (
+                    <button
+                      className="primary-btn"
+                      onClick={handleSaveOnboardingCourses}
+                      disabled={trackedCourseIds.length === 0}
+                      style={{ width: '100%', maxWidth: '280px' }}
+                    >
+                      {t('start_tracking')} ({selectedOnboardingCardCount} {currentLang === 'he' ? 'קורסים' : 'Courses'})
+                    </button>
+                  );
+                })()}
                 <label className="secondary-btn btn-sm" style={{ width: '100%', maxWidth: '280px', textAlign: 'center', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
                   <UploadIcon size={13} />
                   <span>{t('import_config_btn')}</span>
@@ -4508,8 +4571,9 @@ export default function App() {
                         }
                       }
                       const normalized = normalizePanoptoSyncFromDate(syncFromDate);
-                      const updated = { ...settings, panoptoEnabled: true, panoptoSyncFromDate: normalized };
-                      setSettingsState(updated);
+                      setSettingsState((prev) =>
+                        prev ? { ...prev, panoptoEnabled: true, panoptoSyncFromDate: normalized } : prev
+                      );
                       await setSettings({ panoptoEnabled: true, panoptoSyncFromDate: normalized });
                       const hasCachedFolders =
                         Boolean(syncResult?.discoveredPanoptoFolders && Object.keys(syncResult.discoveredPanoptoFolders).length > 0);
@@ -4642,14 +4706,17 @@ export default function App() {
                       const shouldDefaultDate = enabled && wasDisabled && !settings.panoptoSyncFromDate;
                       const nextSyncFromDate = shouldDefaultDate
                         ? computePanoptoDateDaysAgo(14)
-                        : settings.panoptoSyncFromDate;
+                        : undefined;
                       setPanoptoJustEnabled(shouldDefaultDate);
-                      const updated = {
-                        ...settings,
-                        panoptoEnabled: enabled,
-                        panoptoSyncFromDate: nextSyncFromDate,
-                      };
-                      setSettingsState(updated);
+                      setSettingsState((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              panoptoEnabled: enabled,
+                              ...(shouldDefaultDate ? { panoptoSyncFromDate: nextSyncFromDate } : {}),
+                            }
+                          : prev
+                      );
                       await setSettings(
                         shouldDefaultDate
                           ? { panoptoEnabled: enabled, panoptoSyncFromDate: nextSyncFromDate }

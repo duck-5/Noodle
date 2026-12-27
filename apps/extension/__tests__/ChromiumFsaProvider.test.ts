@@ -1,10 +1,10 @@
-import { describe, it, expect, beforeEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import {
   ChromiumFsaProvider,
   LocalFsPermissionError,
 } from '../src/services/fs/ChromiumFsaProvider.js';
 import { setMockDirectoryHandle } from './__mocks__/fsaHandleStore.js';
-import { resetAllExtensionMocks } from './__mocks__/webextensionPolyfill.js';
+import { mockState, resetAllExtensionMocks } from './__mocks__/webextensionPolyfill.js';
 
 function makeError(name: string, message: string): Error {
   const err = new Error(message);
@@ -209,6 +209,61 @@ describe('ChromiumFsaProvider', () => {
       expect(third).toEqual({ success: true, displayPath: 'Noodle', changed: true });
     } finally {
       (globalThis as Record<string, unknown>).window = prevWin;
+    }
+  });
+
+  it('openLocalFile refuses to create extension-origin blob URLs for active markup files (html/svg/xml/xhtml/mhtml)', async () => {
+    const createObjectUrlSpy = jest.spyOn(URL, 'createObjectURL').mockReturnValue('blob:chrome-extension://test/1');
+    const revokeObjectUrlSpy = jest.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    try {
+      const makeHandleForFile = (file: File) => {
+        const dirHandle = {
+          name: 'Noodle',
+          queryPermission: async () => 'granted',
+          getDirectoryHandle: async () => dirHandle,
+          getFileHandle: async () => ({
+            getFile: async () => file,
+          }),
+        } as unknown as FileSystemDirectoryHandle;
+        setMockDirectoryHandle(dirHandle);
+      };
+
+      const dangerousFiles = [
+        new File(['<script>alert(1)</script>'], 'page.html', { type: 'text/html' }),
+        new File(['<svg onload="alert(1)"/>'], 'diagram.svg', { type: 'image/svg+xml' }),
+        new File(['<root/>'], 'feed.xml', { type: 'application/xml' }),
+        new File(['<html/>'], 'doc.xhtml', { type: 'application/xhtml+xml' }),
+        new File(['From: <>'], 'saved.mhtml', { type: 'multipart/related' }),
+        new File(['<script>alert(1)</script>'], 'disguised.bin', { type: 'text/html' }),
+      ];
+
+      for (const file of dangerousFiles) {
+        makeHandleForFile(file);
+        const opened = await provider.openLocalFile({
+          moodleFileId: `res:1:1:${file.name}`,
+          relativePath: `Algo/${file.name}`,
+          lastModified: 100,
+        });
+        expect(opened).toBe(false);
+      }
+
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+      expect(mockState.tabsCreated).toHaveLength(0);
+
+      // Safe inline file (PDF) still opens via blob URL
+      makeHandleForFile(new File(['%PDF-1.4'], 'slides.pdf', { type: 'application/pdf' }));
+      const safeOpened = await provider.openLocalFile({
+        moodleFileId: 'res:1:2:slides.pdf',
+        relativePath: 'Algo/slides.pdf',
+        lastModified: 100,
+      });
+      expect(safeOpened).toBe(true);
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      expect(mockState.tabsCreated).toEqual(['blob:chrome-extension://test/1']);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
     }
   });
 });

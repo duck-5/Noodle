@@ -521,16 +521,19 @@ async function loginTauSsoJsFallback(
   username: string,
   idNumber: string,
   password: string,
-  options?: { allowManageTokenReset?: boolean }
+  options?: { allowManageTokenReset?: boolean; skipPersist?: boolean }
 ): Promise<string> {
   const allowManageTokenReset = options?.allowManageTokenReset !== false;
+  const skipPersist = Boolean(options?.skipPersist);
   // Primary JS path: Moodle Mobile launch.php flow via @tautracker/moodle-client
   try {
     const jar = new CookieJar();
     const token = await performLogin(jar, { username, idNumber, password });
     if (isValidRealToken(token)) {
       const cleanToken = token.trim();
-      await saveToken(cleanToken);
+      if (!skipPersist) {
+        await saveToken(cleanToken);
+      }
       return cleanToken;
     }
   } catch (err) {
@@ -550,7 +553,9 @@ async function loginTauSsoJsFallback(
   // Fallback path: SAML + managetoken.php reset (never returns fake web_session_*)
   try {
     const fallbackToken = await loginViaSamlAndManageToken(username, idNumber, password);
-    await saveToken(fallbackToken);
+    if (!skipPersist) {
+      await saveToken(fallbackToken);
+    }
     return fallbackToken;
   } catch (err) {
     if (isCredentialError(err)) {
@@ -625,9 +630,18 @@ export function renewTokenSilently(): Promise<string | null> {
 
       const nativeBundle = extractNativeLaunchTokenBundle(nativeRes);
       if (nativeBundle) {
+        if (authSessionEpoch !== epochAtStart) {
+          return null;
+        }
         await saveToken(nativeBundle.token);
+        if (authSessionEpoch !== epochAtStart) {
+          return null;
+        }
         if (nativeBundle.privateToken) {
           await savePrivateToken(nativeBundle.privateToken);
+          if (authSessionEpoch !== epochAtStart) {
+            return null;
+          }
         }
         saveMobileSessionKeepAliveState(
           recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'moodle')
@@ -660,12 +674,16 @@ export function renewTokenSilently(): Promise<string | null> {
         creds!.username,
         creds!.idNumber,
         creds!.password,
-        { allowManageTokenReset: false }
+        { allowManageTokenReset: false, skipPersist: true }
       );
       if (authSessionEpoch !== epochAtStart) {
         return null;
       }
       if (isValidRealToken(fallbackToken)) {
+        await saveToken(fallbackToken);
+        if (authSessionEpoch !== epochAtStart) {
+          return null;
+        }
         saveMobileSessionKeepAliveState(
           recordAutoReauthSuccess(getMobileSessionKeepAliveState(), 'moodle')
         );

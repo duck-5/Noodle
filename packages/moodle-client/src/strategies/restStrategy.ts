@@ -73,16 +73,19 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     return !RestMoodleStrategy.isCoolingDown();
   }
 
+  private getRootUrl(): string {
+    return this.context.baseUrl
+      .replace(/\/+$/, '')
+      .replace(/\/webservice\/rest\/server\.php$/i, '')
+      .replace(/\/+$/, '');
+  }
+
   private getRestEndpoint(): string {
-    const base = this.context.baseUrl.replace(/\/+$/, '');
-    if (base.endsWith('/webservice/rest/server.php')) {
-      return base;
-    }
-    return `${base}/webservice/rest/server.php`;
+    return `${this.getRootUrl()}/webservice/rest/server.php`;
   }
 
   private getArchiveOverride(year?: number): string | undefined {
-    const normalizedBase = this.context.baseUrl.replace(/\/+$/, '');
+    const normalizedBase = this.getRootUrl();
     if (!year || year === new Date().getFullYear()) {
       return undefined;
     }
@@ -246,7 +249,7 @@ export class RestMoodleStrategy implements IMoodleStrategy {
     }
 
     if (Array.isArray(rootCourses)) {
-      const normalizedBaseUrl = this.context.baseUrl.replace(/\/+$/, '');
+      const normalizedBaseUrl = this.getRootUrl();
       rootCourses.forEach(c => {
         let year = String(currentYear);
         if (c.idnumber) {
@@ -258,9 +261,12 @@ export class RestMoodleStrategy implements IMoodleStrategy {
           if (match) year = match[1];
         }
         c.year = year;
-        // Root-fetched courses always live on this.context.baseUrl unless an explicit instanceUrl was already provided.
+        // Root-fetched courses always live on this.getRootUrl() unless an explicit instanceUrl was already provided.
         c.instanceUrl = c.instanceUrl
-          ? String(c.instanceUrl).replace(/\/+$/, '')
+          ? String(c.instanceUrl)
+              .replace(/\/+$/, '')
+              .replace(/\/webservice\/rest\/server\.php$/i, '')
+              .replace(/\/+$/, '')
           : normalizedBaseUrl;
       });
       allCourses.push(...rootCourses);
@@ -523,10 +529,17 @@ export class RestMoodleStrategy implements IMoodleStrategy {
 
     allEvents.sort((a: any, b: any) => b.id - a.id);
     const syncEvent = allEvents[0];
-    let cleanJson = String(syncEvent.description ?? '').trim();
-    if (!cleanJson.startsWith('{')) {
-      cleanJson = cleanJson.replace(/(<([^>]+)>)/gi, '').trim();
+    const rawTrimmed = String(syncEvent.description ?? '').trim();
+    if (rawTrimmed.startsWith('{')) {
+      try {
+        return JSON.parse(rawTrimmed);
+      } catch {
+        // Fallback to HTML entity decoding below (preserving literal <...> inside JSON strings)
+      }
     }
+    let cleanJson = rawTrimmed.startsWith('{')
+      ? rawTrimmed
+      : rawTrimmed.replace(/(<([^>]+)>)/gi, '').trim();
     cleanJson = this.decodeHtmlEntities(cleanJson).trim();
     try {
       return JSON.parse(cleanJson);

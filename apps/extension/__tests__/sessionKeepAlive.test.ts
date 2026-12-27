@@ -9,6 +9,7 @@ import {
 import {
   getSettings,
   setSettings,
+  updateSettings,
   setTrackedCourseIds,
   getSettingsTimestamps,
   getMoodleCredentials,
@@ -37,6 +38,7 @@ import {
   reauthenticateForLocalFs,
   injectedPanoptoLoginStep,
   messageHandler,
+  handleStorageChanged,
 } from '../src/background/serviceWorker.js';
 import {
   resetAllExtensionMocks,
@@ -46,6 +48,7 @@ import {
   getMockNotifications,
   getMockSyncStorage,
   seedMockSyncStorage,
+  seedMockStorage,
   setMockPermissions,
   mockState,
 } from './__mocks__/webextensionPolyfill.js';
@@ -211,7 +214,7 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
       expect(classifyAuthTarget('https://tau-ac-il.zoom.us/j/123456')).toBe('other');
     });
 
-    it('touches archive Moodle base URL before opening tab and preserves active=false', async () => {
+    it('touches archive Moodle base URL before opening tab without leaking primary sesskey and preserves active=false', async () => {
       await setStoredToken('c'.repeat(32));
       await setStoredSesskey('sk_old');
       await setMoodleCredentials({ username: 'u', idNumber: '123456782', password: 'p' });
@@ -220,8 +223,8 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
       globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         calledUrls.push(url);
-        if (url.includes('/2025/lib/ajax/service.php')) {
-          return makeResponse(JSON.stringify([{ error: false, data: true }]), { url });
+        if (url.startsWith('https://moodle.tau.ac.il/2025/my/')) {
+          return makeResponse('<html><script>var M = {"sesskey":"sk_2025"};</script></html>', { url });
         }
         return makeResponse('', { status: 404, url });
       }) as unknown as typeof fetch;
@@ -235,7 +238,8 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
 
       expect(res?.success).toBe(true);
       expect(res?.opened).toBe(true);
-      expect(calledUrls.some((u) => u.startsWith('https://moodle.tau.ac.il/2025/lib/ajax/service.php'))).toBe(true);
+      expect(calledUrls.some((u) => u.startsWith('https://moodle.tau.ac.il/2025/my/'))).toBe(true);
+      expect(calledUrls.some((u) => u.includes('sk_old'))).toBe(false);
       expect(mockState.tabsCreatedDetails).toContainEqual({ url: archiveUrl, active: false });
     });
 
@@ -1063,6 +1067,234 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
       await setSettings({ keepSessionsAlive: false }, true);
       await setupSessionKeepAliveAlarm();
       expect(getMockAlarms().has(SESSION_KEEP_ALIVE_ALARM)).toBe(false);
+    });
+  });
+
+  describe('Round 2 fixes: settings-sync loop, per-key storage merge, archive TTL, sessionEpoch & while guards', () => {
+    it('prevents Firefox 900ms settings-sync loop via performSettingsSync idempotency and handleStorageChanged snapshot/no-op guard', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      await setStoredToken('h'.repeat(32));
+      await setStoredSesskey('sk_sync_loop');
+
+      const remoteTs = 50000;
+      const remoteDescription = JSON.stringify({
+        language: { value: 'en', updatedAt: remoteTs, deviceId: 'other-pc' },
+      });
+
+      let syncFetchCount = 0;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const bodyStr = init?.body ? String(init.body) : '';
+        if (url.includes('core_calendar_get_calendar_events') || bodyStr.includes('core_calendar_get_calendar_events')) {
+          syncFetchCount++;
+          return makeResponse(
+            JSON.stringify({
+              events: [{ id: 301, name: 'NOODLE_SYNC_DATA', description: remoteDescription }],
+            }),
+            { url }
+          );
+        }
+        return makeResponse(JSON.stringify({ warnings: [] }), { url });
+      }) as unknown as typeof fetch;
+
+      await performSettingsSync();
+      expect(syncFetchCount).toBe(1);
+      const savedTs = await getSettingsTimestamps();
+      expect(savedTs.language).toBe(remoteTs);
+
+      // Simulate Firefox asynchronous storage.onChanged firing AFTER performSettingsSync returned
+      handleStorageChanged(
+        {
+          settings_timestamps_local: {
+            oldValue: {},
+            newValue: { ...savedTs },
+          },
+        },
+        'local'
+      );
+      await jest.advanceTimersByTimeAsync(1500);
+      expect(syncFetchCount).toBe(1);
+
+      // No-op storage.onChanged (oldValue deep-equals newValue) is also ignored
+      handleStorageChanged(
+        {
+          settings_timestamps: {
+            oldValue: { language: 99999 },
+            newValue: { language: 99999 },
+          },
+        },
+        'sync'
+      );
+      await jest.advanceTimersByTimeAsync(1500);
+      expect(syncFetchCount).toBe(1);
+
+      // Second performSettingsSync with identical timestamps/values must NOT write storage at all
+      const localSetSpy = jest.spyOn(browser.storage.local, 'set');
+      const syncSetSpy = jest.spyOn(browser.storage.sync, 'set');
+      await performSettingsSync();
+      expect(syncFetchCount).toBe(2);
+      expect(localSetSpy).not.toHaveBeenCalled();
+      expect(syncSetSpy).not.toHaveBeenCalled();
+    });
+
+    it('merges sync vs local settings per-key by timestamp in getSettings() and serializes updateSettings()', async () => {
+      seedMockSyncStorage({
+        settings: {
+          language: 'en',
+          theme: 'light',
+          keepSessionsAlive: true,
+        },
+        settings_timestamps: {
+          language: 2000,
+          theme: 1500,
+          keepSessionsAlive: 999999,
+        },
+      });
+      seedMockStorage({
+        settings_local: {
+          language: 'he',
+          theme: 'coffee',
+          keepSessionsAlive: false,
+        },
+        settings_timestamps_local: {
+          language: 1000,
+          theme: 3000,
+        },
+      });
+
+      const merged = await getSettings();
+      // sync wins for language (2000 > 1000)
+      expect(merged.language).toBe('en');
+      // local wins for theme (3000 > 1500)
+      expect(merged.theme).toBe('coffee');
+      // keepSessionsAlive remains strictly machine-local
+      expect(merged.keepSessionsAlive).toBe(false);
+
+      // Concurrent updateSettings() calls serialize cleanly and return merged ExtensionSettings
+      const [res1, res2] = await Promise.all([
+        updateSettings((cur) => ({
+          watchedRecordings: [...(cur.watchedRecordings || []), 'rec-1'],
+        })),
+        updateSettings((cur) => ({
+          watchedRecordings: [...(cur.watchedRecordings || []), 'rec-2'],
+        })),
+      ]);
+      expect(res1.watchedRecordings).toEqual(['rec-1']);
+      expect(res2.watchedRecordings).toEqual(['rec-1', 'rec-2']);
+      expect((await getSettings()).watchedRecordings).toEqual(['rec-1', 'rec-2']);
+    });
+
+    it('isolates primary Moodle TTL from archive Moodle instances and caches per-base archive TTL in memory', async () => {
+      seedMockCookies([
+        {
+          name: 'MoodleSession',
+          value: 'ms_cookie',
+          domain: 'moodle.tau.ac.il',
+          path: '/',
+          secure: true,
+          expirationDate: Math.floor(Date.now() / 1000) + 3600,
+        },
+      ]);
+      await setStoredSesskey('sk_primary');
+      await setSessionKeepAliveState({
+        ...createDefaultSessionKeepAliveState(),
+        moodleLastVerifiedAt: Date.now(),
+      });
+
+      const calledUrls: string[] = [];
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.startsWith('https://moodle.tau.ac.il/2025/my/')) {
+          return makeResponse('<html><script>var M = {"sesskey":"sk_archive_2025"};</script></html>', { url });
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      // Primary Moodle fast-paths via state.moodleLastVerifiedAt
+      const primaryRes = await ensureMoodleWebSessionAlive();
+      expect(primaryRes.alive).toBe(true);
+      expect(calledUrls).toHaveLength(0);
+
+      // Archive Moodle MUST NOT fast-path off primary moodleLastVerifiedAt or send primary sesskey
+      const archiveFirst = await ensureMoodleWebSessionAlive({ baseUrl: 'https://moodle.tau.ac.il/2025' });
+      expect(archiveFirst.alive).toBe(true);
+      expect(calledUrls).toHaveLength(1);
+      expect(calledUrls[0].startsWith('https://moodle.tau.ac.il/2025/my/')).toBe(true);
+      expect(await getStoredSesskey()).toBe('sk_primary');
+
+      // Second archive call within TTL fast-paths from per-base in-memory cache
+      const archiveSecond = await ensureMoodleWebSessionAlive({ baseUrl: 'https://moodle.tau.ac.il/2025' });
+      expect(archiveSecond.alive).toBe(true);
+      expect(calledUrls).toHaveLength(1);
+
+      // clearUserSession clears archive in-memory TTL cache too
+      globalThis.fetch = jest.fn(async () => makeResponse('', { status: 200 })) as unknown as typeof fetch;
+      await clearUserSession();
+    });
+
+    it('performBackgroundSync auto-relogin catch bails out immediately when sessionEpoch changes mid-relogin', async () => {
+      await setStoredToken('i'.repeat(32));
+      await setTrackedCourseIds([101], true);
+      await setMoodleCredentials({ username: 'u', idNumber: '123456782', password: 'p' });
+
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('core_calendar_get_calendar_events')) {
+          return makeResponse(JSON.stringify({ events: [] }), { url });
+        }
+        if (url.includes('core_webservice_get_site_info')) {
+          return makeResponse(
+            JSON.stringify({ exception: 'moodle_exception', errorcode: 'invalidtoken', message: 'Invalid token' }),
+            { url }
+          );
+        }
+        if (url.includes('/my/') || url.includes('/login/index.php')) {
+          // Simulate logout happening concurrently during background auto-relogin
+          await clearUserSession();
+          throw new Error('WRONG_USERNAME_OR_PASSWORD');
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      await expect(performBackgroundSync(true, 'assignments')).rejects.toThrow();
+
+      // Must NOT record invalid_credentials failure or show moodle_token_expired notification after logout
+      const state = await getSessionKeepAliveState();
+      expect(state.credentialsInvalidatedAt).toBeNull();
+      expect(state.consecutiveTransientFailures).toBe(0);
+      expect(getMockNotifications().some((n) => n.id === 'moodle_token_expired')).toBe(false);
+    });
+
+    it('ensurePanoptoWebSessionAlive uses a while single-flight guard across queued callers', async () => {
+      await setMoodleCredentials(null);
+
+      let meChecks = 0;
+      let releaseFirstCheck!: () => void;
+      const firstGate = new Promise<void>((r) => {
+        releaseFirstCheck = r;
+      });
+
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/Panopto/Api/v1/users/me')) {
+          meChecks++;
+          if (meChecks === 1) {
+            await firstGate;
+          }
+          return makeResponse('Unauthorized', { status: 401, url });
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      const p1 = ensurePanoptoWebSessionAlive({ allowHiddenTab: false });
+      const p2 = ensurePanoptoWebSessionAlive({ allowHiddenTab: false });
+      releaseFirstCheck();
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.alive).toBe(false);
+      expect(r2.alive).toBe(false);
+      expect(meChecks).toBe(1);
     });
   });
 });

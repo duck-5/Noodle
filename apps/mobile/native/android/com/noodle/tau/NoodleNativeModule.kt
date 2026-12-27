@@ -94,6 +94,7 @@ class NoodleNativeModule(
   private val ioExecutor = Executors.newCachedThreadPool()
   private val saveLock = Any()
   private val ssoAuthLock = Any()
+  private val cookieClearEpoch = java.util.concurrent.atomic.AtomicLong(0L)
   private var pendingSavePromise: Promise? = null
   private var pendingSaveSourcePath: String? = null
 
@@ -406,6 +407,7 @@ class NoodleNativeModule(
 
   @ReactMethod
   fun clearAllCookies(promise: Promise) {
+    cookieClearEpoch.incrementAndGet()
     UiThreadUtil.runOnUiThread {
       try {
         val cm = getSafeCookieManager()
@@ -454,11 +456,14 @@ class NoodleNativeModule(
 
   private class NidpAuthError(val code: String, override val message: String) : Exception(message)
 
-  private fun buildHybridOkHttpClient(cookieManager: CookieManager?): OkHttpClient {
+  private fun buildHybridOkHttpClient(cookieManager: CookieManager?, startEpoch: Long): OkHttpClient {
     val sessionCookies = CopyOnWriteArrayList<Cookie>()
     val deletedCookieNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     val hybridJar = object : CookieJar {
       override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookieClearEpoch.get() != startEpoch) {
+          return
+        }
         val now = System.currentTimeMillis()
         for (cookie in cookies) {
           sessionCookies.removeAll { existing ->
@@ -490,6 +495,9 @@ class NoodleNativeModule(
       }
 
       override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        if (cookieClearEpoch.get() != startEpoch) {
+          return emptyList()
+        }
         val now = System.currentTimeMillis()
         val mergedByName = LinkedHashMap<String, Cookie>()
 
@@ -541,9 +549,12 @@ class NoodleNativeModule(
       .addNetworkInterceptor { chain ->
         val response = chain.proceed(chain.request())
         val setCookies = response.headers("Set-Cookie")
-        if (cookieManager != null && setCookies.isNotEmpty()) {
+        if (cookieManager != null && setCookies.isNotEmpty() && cookieClearEpoch.get() == startEpoch) {
           val urlStr = response.request.url.toString()
           for (rawHeader in setCookies) {
+            if (cookieClearEpoch.get() != startEpoch) {
+              break
+            }
             try {
               cookieManager.setCookie(urlStr, rawHeader)
             } catch (_: Throwable) {
@@ -778,16 +789,25 @@ class NoodleNativeModule(
     sampleCourseId: Double,
     promise: Promise,
   ) {
+    val startEpoch = cookieClearEpoch.get()
     ioExecutor.execute {
       synchronized(ssoAuthLock) {
       try {
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Panopto SSO handshake.")
+          return@execute
+        }
         val cookieManager = getSafeCookieManager()
-        val client = buildHybridOkHttpClient(cookieManager)
+        val client = buildHybridOkHttpClient(cookieManager, startEpoch)
         val hasCreds =
           !username.isNullOrBlank() && !idNumber.isNullOrBlank() && !password.isNullOrBlank()
 
         if (!forceRefresh && hasAnyPanoptoAspxAuthCookie(cookieManager) && verifyPanoptoSessionServerSide(client)) {
-          flushCookieManagerQuietly(cookieManager)
+          if (cookieClearEpoch.get() != startEpoch) {
+            promise.reject("SESSION_CLEARED", "Cookies were cleared during Panopto SSO handshake.")
+            return@execute
+          }
+          flushCookieManagerQuietly(cookieManager, startEpoch)
           val result = Arguments.createMap().apply {
             putBoolean("authenticated", true)
             putBoolean("needsInteractiveSso", false)
@@ -799,6 +819,7 @@ class NoodleNativeModule(
         var needsInteractive = false
 
         fun runPanoptoBounceChain(startUrl: String): Boolean {
+          if (cookieClearEpoch.get() != startEpoch) return false
           val initialHttpUrl = startUrl.toHttpUrlOrNull() ?: return false
           val step = executeAndFollowForToken(
             client,
@@ -814,6 +835,7 @@ class NoodleNativeModule(
           var landing: HttpFollowOutcome.LandingPage = step
           var guard = 0
           while (guard < 5) {
+            if (cookieClearEpoch.get() != startEpoch) return false
             guard += 1
             val advanced = advanceMoodleAndSamlForms(client, landing)
             if (advanced !is HttpFollowOutcome.LandingPage) break
@@ -826,6 +848,7 @@ class NoodleNativeModule(
                 needsInteractive = true
                 return false
               }
+              if (cookieClearEpoch.get() != startEpoch) return false
               val authRes = authenticateOnNidpForm(client, landing.url, username!!, idNumber!!, password!!)
               if (authRes !is HttpFollowOutcome.LandingPage) break
               landing = authRes
@@ -839,7 +862,8 @@ class NoodleNativeModule(
             }
           }
 
-          flushCookieManagerQuietly(cookieManager)
+          if (cookieClearEpoch.get() != startEpoch) return false
+          flushCookieManagerQuietly(cookieManager, startEpoch)
           return verifyPanoptoSessionServerSide(client)
         }
 
@@ -875,7 +899,7 @@ class NoodleNativeModule(
         }
 
         // Strategy 2: Moodle block_panopto SSO.php endpoint fallback
-        if (!authed && !needsInteractive) {
+        if (!authed && !needsInteractive && cookieClearEpoch.get() == startEpoch) {
           try {
             val cid = if (sampleCourseId > 0) sampleCourseId.toLong() else 0L
             val ssoUrl = if (cid > 0L) {
@@ -891,8 +915,12 @@ class NoodleNativeModule(
           }
         }
 
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Panopto SSO handshake.")
+          return@execute
+        }
         if (authed) {
-          flushCookieManagerQuietly(cookieManager)
+          flushCookieManagerQuietly(cookieManager, startEpoch)
         }
         val result = Arguments.createMap().apply {
           putBoolean("authenticated", authed)
@@ -919,11 +947,16 @@ class NoodleNativeModule(
     password: String?,
     promise: Promise,
   ) {
+    val startEpoch = cookieClearEpoch.get()
     ioExecutor.execute {
       synchronized(ssoAuthLock) {
       try {
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Moodle token launch.")
+          return@execute
+        }
         val cookieManager = getSafeCookieManager()
-        val client = buildHybridOkHttpClient(cookieManager)
+        val client = buildHybridOkHttpClient(cookieManager, startEpoch)
 
         val passport = UUID.randomUUID().toString().replace("-", "")
         val launchUrl = "$MOODLE_BASE_URL/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=$passport"
@@ -938,15 +971,23 @@ class NoodleNativeModule(
           .build()
 
         var step = executeAndFollowForToken(client, initialReq)
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Moodle token launch.")
+          return@execute
+        }
         if (step is HttpFollowOutcome.TokenCaptured) {
-          flushCookieManagerQuietly(cookieManager)
+          flushCookieManagerQuietly(cookieManager, startEpoch)
           resolveTokenOutcome(promise, step)
           return@execute
         }
 
         step = advanceMoodleAndSamlForms(client, step as HttpFollowOutcome.LandingPage)
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Moodle token launch.")
+          return@execute
+        }
         if (step is HttpFollowOutcome.TokenCaptured) {
-          flushCookieManagerQuietly(cookieManager)
+          flushCookieManagerQuietly(cookieManager, startEpoch)
           resolveTokenOutcome(promise, step)
           return@execute
         }
@@ -968,11 +1009,19 @@ class NoodleNativeModule(
           promise.reject(authErr.code, authErr.message)
           return@execute
         }
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Moodle token launch.")
+          return@execute
+        }
         if (finalStep is HttpFollowOutcome.LandingPage) {
           finalStep = advanceMoodleAndSamlForms(client, finalStep)
         }
+        if (cookieClearEpoch.get() != startEpoch) {
+          promise.reject("SESSION_CLEARED", "Cookies were cleared during Moodle token launch.")
+          return@execute
+        }
         if (finalStep is HttpFollowOutcome.TokenCaptured) {
-          flushCookieManagerQuietly(cookieManager)
+          flushCookieManagerQuietly(cookieManager, startEpoch)
           resolveTokenOutcome(promise, finalStep)
           return@execute
         }
@@ -1236,7 +1285,10 @@ class NoodleNativeModule(
     }
   }
 
-  private fun flushCookieManagerQuietly(cookieManager: CookieManager?) {
+  private fun flushCookieManagerQuietly(cookieManager: CookieManager?, startEpoch: Long? = null) {
+    if (startEpoch != null && cookieClearEpoch.get() != startEpoch) {
+      return
+    }
     try {
       cookieManager?.flush()
     } catch (_: Throwable) {

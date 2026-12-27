@@ -310,10 +310,43 @@ export async function setSettingsTimestamps(timestamps: Record<string, number>):
 
 export async function getSettings(): Promise<ExtensionSettings> {
   const [syncRes, localRes] = await Promise.all([
-    browser.storage.sync.get('settings').catch(() => ({})) as Promise<{ settings?: Partial<ExtensionSettings> }>,
-    browser.storage.local.get('settings_local').catch(() => ({})) as Promise<{ settings_local?: Partial<ExtensionSettings> }>,
+    browser.storage.sync.get(['settings', 'settings_timestamps']).catch(() => ({})) as Promise<{
+      settings?: Partial<ExtensionSettings>;
+      settings_timestamps?: Record<string, number>;
+    }>,
+    browser.storage.local.get(['settings_local', 'settings_timestamps_local']).catch(() => ({})) as Promise<{
+      settings_local?: Partial<ExtensionSettings>;
+      settings_timestamps_local?: Record<string, number>;
+    }>,
   ]);
-  const merged: ExtensionSettings = { ...DEFAULT_SETTINGS, ...syncRes.settings, ...localRes.settings_local };
+
+  const syncSettings = (syncRes.settings || {}) as Record<string, unknown>;
+  const localSettings = (localRes.settings_local || {}) as Record<string, unknown>;
+  const syncTs = syncRes.settings_timestamps || {};
+  const localTs = localRes.settings_timestamps_local || {};
+
+  const merged: ExtensionSettings = { ...DEFAULT_SETTINGS };
+  const mergedRec = merged as unknown as Record<string, unknown>;
+  const allKeys = new Set<string>([
+    ...Object.keys(syncSettings),
+    ...Object.keys(localSettings),
+  ]);
+
+  for (const k of allKeys) {
+    if (k === 'keepSessionsAlive') continue;
+    const hasSync =
+      Object.prototype.hasOwnProperty.call(syncSettings, k) && syncSettings[k] !== undefined;
+    const hasLocal =
+      Object.prototype.hasOwnProperty.call(localSettings, k) && localSettings[k] !== undefined;
+    if (hasSync && hasLocal) {
+      mergedRec[k] = (syncTs[k] || 0) > (localTs[k] || 0) ? syncSettings[k] : localSettings[k];
+    } else if (hasSync) {
+      mergedRec[k] = syncSettings[k];
+    } else if (hasLocal) {
+      mergedRec[k] = localSettings[k];
+    }
+  }
+
   // keepSessionsAlive is strictly machine-local: never allow storage.sync to inject or override it.
   if (typeof localRes.settings_local?.keepSessionsAlive === 'boolean') {
     merged.keepSessionsAlive = localRes.settings_local.keepSessionsAlive;
@@ -323,46 +356,67 @@ export async function getSettings(): Promise<ExtensionSettings> {
   return merged;
 }
 
-export function setSettings(settings: Partial<ExtensionSettings>, skipSync = false): Promise<void> {
-  const run = async () => {
-    const current = await getSettings();
-    const merged = { ...current, ...settings };
-    await browser.storage.local.set({ settings_local: merged }).catch(() => {});
-    const syncPayload: Partial<ExtensionSettings> = { ...merged };
-    delete syncPayload.keepSessionsAlive;
-    try {
-      await browser.storage.sync.set({ settings: syncPayload });
-    } catch (e) {
-      // storage.sync has a small per-item quota (8 KB in Chromium). Growing lists such as
-      // watchedRecordings / completedAssignments can exceed it. If the write fails, drop the
-      // stale sync copy so it can't shadow the fresh local copy in getSettings(); cross-device
-      // sync still happens through the Moodle NOODLE_SYNC_DATA store.
-      console.warn('[storage] storage.sync settings write failed (quota?); using local copy only.', e);
-      await browser.storage.sync.remove('settings').catch(() => {});
-    }
+async function persistSettingsPatch(
+  current: ExtensionSettings,
+  patch: Partial<ExtensionSettings>,
+  skipSync: boolean
+): Promise<ExtensionSettings> {
+  const merged = { ...current, ...patch };
+  await browser.storage.local.set({ settings_local: merged }).catch(() => {});
+  const syncPayload: Partial<ExtensionSettings> = { ...merged };
+  delete syncPayload.keepSessionsAlive;
+  try {
+    await browser.storage.sync.set({ settings: syncPayload });
+  } catch (e) {
+    // storage.sync has a small per-item quota (8 KB in Chromium). Growing lists such as
+    // watchedRecordings / completedAssignments can exceed it. If the write fails, drop the
+    // stale sync copy so it can't shadow the fresh local copy in getSettings(); cross-device
+    // sync still happens through the Moodle NOODLE_SYNC_DATA store.
+    console.warn('[storage] storage.sync settings write failed (quota?); using local copy only.', e);
+    await browser.storage.sync.remove('settings').catch(() => {});
+  }
 
-    if (!skipSync) {
-      // Only update timestamps for keys whose value actually changed (skip machine-local keys)
-      const timestamps = await getSettingsTimestamps();
-      const now = Date.now();
-      let changed = false;
-      for (const [key, val] of Object.entries(settings)) {
-        if (key === 'keepSessionsAlive') continue;
-        const prevVal = (current as unknown as Record<string, unknown>)[key];
-        if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
-          timestamps[key] = now;
-          changed = true;
-        }
-      }
-      if (changed) {
-        await setSettingsTimestamps(timestamps);
-        scheduleSettingsSyncBroadcast();
+  if (!skipSync) {
+    // Only update timestamps for keys whose value actually changed (skip machine-local keys)
+    const timestamps = await getSettingsTimestamps();
+    const now = Date.now();
+    let changed = false;
+    for (const [key, val] of Object.entries(patch)) {
+      if (key === 'keepSessionsAlive') continue;
+      const prevVal = (current as unknown as Record<string, unknown>)[key];
+      if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
+        timestamps[key] = now;
+        changed = true;
       }
     }
+    if (changed) {
+      await setSettingsTimestamps(timestamps);
+      scheduleSettingsSyncBroadcast();
+    }
+  }
+
+  return merged;
+}
+
+export function updateSettings(
+  updater: (current: ExtensionSettings) => Partial<ExtensionSettings>,
+  skipSync = false
+): Promise<ExtensionSettings> {
+  const run = async (): Promise<ExtensionSettings> => {
+    const current = await getSettings();
+    const patch = updater(current);
+    return await persistSettingsPatch(current, patch, skipSync);
   };
   const next = settingsWriteChain.then(run, run);
-  settingsWriteChain = next;
+  settingsWriteChain = next.then(
+    () => undefined,
+    () => undefined
+  );
   return next;
+}
+
+export function setSettings(settings: Partial<ExtensionSettings>, skipSync = false): Promise<void> {
+  return updateSettings(() => settings, skipSync).then(() => undefined);
 }
 
 export function getGoogleOAuthRedirectUrl(): string {

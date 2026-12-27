@@ -39,6 +39,7 @@ import {
   setCachedSyncResult,
   getSettings,
   setSettings,
+  type ExtensionSettings,
   DEFAULT_SETTINGS,
   getCachedSyncResult,
   getCachedCourseStaff,
@@ -98,9 +99,11 @@ interface InFlightMoodleEnsure {
 
 let activeStoreUpdateCheckPromise: Promise<StoreVersionCheckResult> | null = null;
 const activeMoodleEnsurePromises = new Map<string, InFlightMoodleEnsure>();
+const archiveMoodleLastVerifiedAt = new Map<string, number>();
 let activePanoptoEnsurePromise: Promise<SessionEnsureResult> | null = null;
 let swSettingsSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let isWritingFromSettingsSync = false;
+let lastSyncedTimestampsJson: string | null = null;
 
 async function notifyCredentialsInvalidated(): Promise<void> {
   try {
@@ -214,21 +217,26 @@ export async function ensureMoodleWebSessionAlive(options?: {
 
   const ensurePromise = (async (): Promise<SessionEnsureResult> => {
     const epoch = sessionEpoch;
+    const isPrimaryMoodle = cleanBase === 'https://moodle.tau.ac.il';
 
     const [state, hasCookie] = await Promise.all([
       getSessionKeepAliveState(),
       hasMoodleSessionCookie(),
     ]);
 
+    const lastVerifiedAt = isPrimaryMoodle
+      ? state.moodleLastVerifiedAt
+      : (archiveMoodleLastVerifiedAt.get(cleanBase) ?? null);
+
     if (
       !isForced &&
-      isSessionRecentlyVerified(state.moodleLastVerifiedAt, SESSION_VERIFY_TTL_MS) &&
+      isSessionRecentlyVerified(lastVerifiedAt, SESSION_VERIFY_TTL_MS) &&
       hasCookie
     ) {
       return { alive: true, reauthenticated: false, credentialsInvalidated: false };
     }
 
-    const sesskey = await getStoredSesskey();
+    const sesskey = isPrimaryMoodle ? await getStoredSesskey() : null;
     const probe = await touchMoodleWebSession({ baseUrl: cleanBase, sesskey });
     if (epoch !== sessionEpoch) {
       return { alive: false, reauthenticated: false, credentialsInvalidated: false };
@@ -236,7 +244,7 @@ export async function ensureMoodleWebSessionAlive(options?: {
 
     if (probe.alive) {
       if (
-        cleanBase === 'https://moodle.tau.ac.il' &&
+        isPrimaryMoodle &&
         probe.sesskey &&
         probe.sesskey !== sesskey &&
         epoch === sessionEpoch
@@ -244,8 +252,12 @@ export async function ensureMoodleWebSessionAlive(options?: {
         await setStoredSesskey(probe.sesskey);
       }
       if (epoch === sessionEpoch) {
-        const latest = await getSessionKeepAliveState();
-        await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+        if (isPrimaryMoodle) {
+          const latest = await getSessionKeepAliveState();
+          await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+        } else {
+          archiveMoodleLastVerifiedAt.set(cleanBase, Date.now());
+        }
       }
       return { alive: true, reauthenticated: false, credentialsInvalidated: false };
     }
@@ -322,11 +334,15 @@ export async function ensureMoodleWebSessionAlive(options?: {
     }
 
     if (ok) {
-      if (cleanBase === 'https://moodle.tau.ac.il' && extractedSesskey) {
+      if (isPrimaryMoodle && extractedSesskey) {
         await setStoredSesskey(extractedSesskey);
       }
-      const latest = await getSessionKeepAliveState();
-      await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+      if (isPrimaryMoodle) {
+        const latest = await getSessionKeepAliveState();
+        await setSessionKeepAliveState(recordAutoReauthSuccess(latest, 'moodle'));
+      } else {
+        archiveMoodleLastVerifiedAt.set(cleanBase, Date.now());
+      }
       return { alive: true, reauthenticated: true, credentialsInvalidated: false };
     }
 
@@ -358,7 +374,7 @@ export async function ensurePanoptoWebSessionAlive(options?: {
   force?: boolean;
   allowHiddenTab?: boolean;
 }): Promise<SessionEnsureResult> {
-  if (activePanoptoEnsurePromise) {
+  while (activePanoptoEnsurePromise) {
     const existing = await activePanoptoEnsurePromise;
     if (existing.alive || existing.credentialsInvalidated || !options?.allowHiddenTab) {
       return existing;
@@ -1159,8 +1175,10 @@ browser.runtime?.onStartup?.addListener(() => {
   keepSessionsAliveNow({ force: false, allowHiddenTab: false }).catch(() => {});
 });
 
-// Update toolbar badge and re-arm alarm whenever cachedSyncResult or settings change
-browser.storage?.onChanged?.addListener((changes, areaName) => {
+export const handleStorageChanged = (
+  changes: Record<string, browser.Storage.StorageChange>,
+  areaName: string
+): void => {
   if (
     (areaName === 'local' && (changes.cachedSyncResult || changes.wstoken || changes.settings_local)) ||
     (areaName === 'sync' && changes.settings)
@@ -1180,25 +1198,34 @@ browser.storage?.onChanged?.addListener((changes, areaName) => {
       setupAlarm(true).catch(() => {});
     }
   }
-  if (
-    !isWritingFromSettingsSync &&
-    ((areaName === 'local' && changes.settings_timestamps_local?.newValue) ||
-      (areaName === 'sync' && changes.settings_timestamps?.newValue))
-  ) {
-    if (swSettingsSyncTimer) {
-      clearTimeout(swSettingsSyncTimer);
+  const tsChange =
+    areaName === 'local'
+      ? changes.settings_timestamps_local
+      : areaName === 'sync'
+        ? changes.settings_timestamps
+        : undefined;
+  if (!isWritingFromSettingsSync && tsChange?.newValue) {
+    const newTsJson = JSON.stringify(tsChange.newValue);
+    const oldTsJson = tsChange.oldValue !== undefined ? JSON.stringify(tsChange.oldValue) : undefined;
+    if (newTsJson !== oldTsJson && newTsJson !== lastSyncedTimestampsJson) {
+      if (swSettingsSyncTimer) {
+        clearTimeout(swSettingsSyncTimer);
+      }
+      swSettingsSyncTimer = setTimeout(() => {
+        swSettingsSyncTimer = null;
+        getStoredToken()
+          .then((t) => {
+            if (t) return performSettingsSync();
+            return undefined;
+          })
+          .catch(() => {});
+      }, 900);
     }
-    swSettingsSyncTimer = setTimeout(() => {
-      swSettingsSyncTimer = null;
-      getStoredToken()
-        .then((t) => {
-          if (t) return performSettingsSync();
-          return undefined;
-        })
-        .catch(() => {});
-    }, 900);
   }
-});
+};
+
+// Update toolbar badge and re-arm alarm whenever cachedSyncResult or settings change
+browser.storage?.onChanged?.addListener(handleStorageChanged);
 
 // Initialize badge when service worker wakes up
 updateActionBadge().catch(() => {});
@@ -1420,6 +1447,8 @@ async function invalidateSsoSession(options?: { preservePanopto?: boolean }): Pr
  */
 export async function clearUserSession(): Promise<void> {
   sessionEpoch++;
+  archiveMoodleLastVerifiedAt.clear();
+  lastSyncedTimestampsJson = null;
   if (swSettingsSyncTimer) {
     clearTimeout(swSettingsSyncTimer);
     swSettingsSyncTimer = null;
@@ -1676,22 +1705,49 @@ export async function performSettingsSync(): Promise<void> {
       }
     }
 
-    // Save back to storage without triggering another sync
-    isWritingFromSettingsSync = true;
-    try {
-      if (Object.keys(newSettings).length > 0) {
-        await setSettings(newSettings, true);
-      }
-      if (newTrackedCourseIds !== null) {
-        await setTrackedCourseIds(newTrackedCourseIds, true);
-      }
+    const latestTimestampsJson = JSON.stringify(latestTimestamps);
+    const newTimestampsJson = JSON.stringify(newTimestamps);
+    const timestampsChanged = newTimestampsJson !== latestTimestampsJson;
 
-      // Update timestamps
-      await setSettingsTimestamps(newTimestamps);
-    } finally {
-      isWritingFromSettingsSync = false;
+    const currentSettingsForDiff = await getSettings();
+    const changedSettings: Partial<ExtensionSettings> = {};
+    const changedSettingsRec = changedSettings as Record<string, unknown>;
+    for (const [k, v] of Object.entries(newSettings)) {
+      const prevVal = (currentSettingsForDiff as unknown as Record<string, unknown>)[k];
+      if (JSON.stringify(prevVal) !== JSON.stringify(v)) {
+        changedSettingsRec[k] = v;
+      }
     }
-    console.log('[SettingsSync] Successfully synced settings with Moodle.');
+    const currentTrackedForDiff = await getTrackedCourseIds();
+    const trackedChanged =
+      newTrackedCourseIds !== null &&
+      JSON.stringify(currentTrackedForDiff) !== JSON.stringify(newTrackedCourseIds);
+
+    if (sessionEpoch !== startEpoch) return;
+
+    if (
+      Object.keys(changedSettings).length > 0 ||
+      trackedChanged ||
+      timestampsChanged
+    ) {
+      // Save back to storage without triggering another sync
+      isWritingFromSettingsSync = true;
+      try {
+        if (Object.keys(changedSettings).length > 0) {
+          await setSettings(changedSettings, true);
+        }
+        if (trackedChanged && newTrackedCourseIds !== null) {
+          await setTrackedCourseIds(newTrackedCourseIds, true);
+        }
+        if (timestampsChanged) {
+          lastSyncedTimestampsJson = newTimestampsJson;
+          await setSettingsTimestamps(newTimestamps);
+        }
+      } finally {
+        isWritingFromSettingsSync = false;
+      }
+      console.log('[SettingsSync] Successfully synced settings with Moodle.');
+    }
   };
   const next = activeSettingsSyncChain.then(run);
   activeSettingsSyncChain = next.catch(() => {});
@@ -1831,7 +1887,7 @@ let activeSyncProgressPercent = 0;
 let activeSyncState: any = null;
 
 export async function performBackgroundSync(isManual = false, scope: SyncScope = 'all'): Promise<SyncResult> {
-  if (activeBackgroundSyncPromise) {
+  while (activeBackgroundSyncPromise) {
     const activeScope = activeBackgroundSyncScope || 'all';
     const scopeCovered = activeScope === 'all' || activeScope === scope;
     if (scopeCovered && !isManual) {
@@ -2035,6 +2091,9 @@ export async function performBackgroundSync(isManual = false, scope: SyncScope =
             );
             retrySuccessful = true;
           } catch (loginErr: any) {
+            if (sessionEpoch !== startEpoch) {
+              throw loginErr;
+            }
             console.error('Automatic background re-login failed:', loginErr);
             const category = classifySsoLoginErrorCategory(loginErr?.message);
             const prevState = await getSessionKeepAliveState();
@@ -2046,6 +2105,9 @@ export async function performBackgroundSync(isManual = false, scope: SyncScope =
         }
         
         if (!retrySuccessful) {
+          if (sessionEpoch !== startEpoch) {
+            throw new Error('Session changed during sync');
+          }
           console.log('Automatic re-login failed or no credentials. Prompting user to re-login.');
           browser.notifications.create('moodle_token_expired', {
             type: 'basic',

@@ -501,8 +501,7 @@ export function AuthenticatedWebViewModal() {
 
       if (
         lower.startsWith('moodlemobile://') ||
-        lower.startsWith('moodleapp://') ||
-        lower.startsWith('javascript:')
+        lower.startsWith('moodleapp://')
       ) {
         return false;
       }
@@ -511,7 +510,8 @@ export function AuthenticatedWebViewModal() {
         lower.startsWith('https://') ||
         lower.startsWith('about:') ||
         lower.startsWith('blob:') ||
-        lower.startsWith('data:')
+        lower.startsWith('data:') ||
+        lower.startsWith('javascript:')
       ) {
         return true;
       }
@@ -565,7 +565,7 @@ export function AuthenticatedWebViewModal() {
       animationType="slide"
       presentationStyle="pageSheet"
       onRequestClose={() => {
-        if (canGoBack && !preparingSession) {
+        if (Platform.OS === 'android' && canGoBack && !preparingSession) {
           webViewRef.current?.goBack?.();
         } else {
           handleClose();
@@ -764,7 +764,7 @@ export function AuthenticatedWebViewModal() {
               javaScriptEnabled={true}
               domStorageEnabled={true}
               setSupportMultipleWindows={false}
-              originWhitelist={['https://*', 'http://*', 'moodlemobile://*', 'moodleapp://*']}
+              originWhitelist={['*']}
               onLoadStart={(e: { nativeEvent?: { url?: string } }) => {
                 const nextUrl = e?.nativeEvent?.url;
                 if (nextUrl) {

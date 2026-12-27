@@ -36,6 +36,17 @@ const MOODLE_SSO_LAUNCH_URL =
   'https://moodle.tau.ac.il/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=noodle';
 const PANOPTO_SSO_URL = 'https://tau.cloud.panopto.eu/Panopto/Pages/Auth/Login.aspx';
 
+function isAllowedWebViewScheme(lowerUrl: string): boolean {
+  return (
+    lowerUrl.startsWith('http://') ||
+    lowerUrl.startsWith('https://') ||
+    lowerUrl.startsWith('about:') ||
+    lowerUrl.startsWith('blob:') ||
+    lowerUrl.startsWith('data:') ||
+    lowerUrl.startsWith('javascript:')
+  );
+}
+
 function isExpectedPanoptoSsoHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (!host) return false;
@@ -357,7 +368,8 @@ export function SsoWebViewModal({
     onClose();
   };
 
-  const handleMoodleUrlCheck = (url: string): boolean => {
+  const handleMoodleUrlCheck = (rawUrl: string): boolean => {
+    const url = (rawUrl || '').trim();
     if (!url) return true;
     const lower = url.toLowerCase();
     const isCustomScheme =
@@ -383,7 +395,20 @@ export function SsoWebViewModal({
     if (isCustomScheme) {
       return false;
     }
-    return true;
+    return isAllowedWebViewScheme(lower);
+  };
+
+  const handleShouldStartLoad = (req: { url?: string }): boolean => {
+    const url = (req?.url || '').trim();
+    if (!url) return true;
+    if (mode === 'moodle') {
+      return handleMoodleUrlCheck(url);
+    }
+    const lower = url.toLowerCase();
+    if (lower.startsWith('moodlemobile://') || lower.startsWith('moodleapp://')) {
+      return false;
+    }
+    return isAllowedWebViewScheme(lower);
   };
 
   const handleNavigationChange = (navState: { url?: string; loading?: boolean }) => {
@@ -624,7 +649,7 @@ export function SsoWebViewModal({
               thirdPartyCookiesEnabled={true}
               javaScriptEnabled={true}
               domStorageEnabled={true}
-              originWhitelist={['https://*', 'http://*', 'moodlemobile://*', 'moodleapp://*']}
+              originWhitelist={['*']}
               onLoadStart={(e: { nativeEvent?: { url?: string } }) => {
                 const nextUrl = e?.nativeEvent?.url;
                 if (nextUrl) {
@@ -657,12 +682,7 @@ export function SsoWebViewModal({
                 }
               }}
               onNavigationStateChange={handleNavigationChange}
-              onShouldStartLoadWithRequest={(req: { url?: string }) => {
-                if (mode === 'moodle') {
-                  return handleMoodleUrlCheck(req?.url || '');
-                }
-                return true;
-              }}
+              onShouldStartLoadWithRequest={handleShouldStartLoad}
             />
           </View>
         )}

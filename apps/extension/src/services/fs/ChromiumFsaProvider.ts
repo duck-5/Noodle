@@ -331,6 +331,13 @@ export class ChromiumFsaProvider implements FileSystemProvider {
       if (!file) return false;
 
       const inlineMime = getInlineMimeType(file.name);
+      if (
+        inlineMime === null &&
+        (/html|svg|xml|xhtml|mhtml/i.test(file.type || '') ||
+          /\.(?:html?|xhtml|svg|xml|mht|mhtml)$/i.test(file.name || ''))
+      ) {
+        return false;
+      }
       const blob = inlineMime && inlineMime !== file.type ? new Blob([file], { type: inlineMime }) : file;
       const blobUrl = URL.createObjectURL(blob);
       await browser.tabs.create({ url: blobUrl });

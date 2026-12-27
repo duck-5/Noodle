@@ -208,6 +208,13 @@ describe('Category 9: Cross-Device Settings Sync (Moodle Calendar)', () => {
       expect(seenUrls[0]).toContain('moodlewssettingfilter=false');
       expect(loaded.note.value).toBe("x 'a' 'b' <y> & <tag>");
 
+      // Valid raw JSON containing literal &quot; / &amp; / &#39; must parse directly without entity corruption
+      descriptionPayload = JSON.stringify({
+        note: { value: 'A &quot;quoted&quot; &amp; &#39;item&#39;', updatedAt: 3, deviceId: 'd3' },
+      });
+      const loadedRaw = await strategy.loadNoodleSettings();
+      expect(loadedRaw.note.value).toBe('A &quot;quoted&quot; &amp; &#39;item&#39;');
+
       // Wrapped in HTML paragraph without leading '{'
       descriptionPayload = '<p>{"theme":{"value":"coffee","updatedAt":2,"deviceId":"d2"}}</p>';
       const loadedWrapped = await strategy.loadNoodleSettings();
@@ -228,7 +235,7 @@ describe('Category 9: Cross-Device Settings Sync (Moodle Calendar)', () => {
         'device_chrome_1'
       );
       await expect(realManager.sync(local)).rejects.toThrow();
-      expect(customFetch).toHaveBeenCalledTimes(4);
+      expect(customFetch).toHaveBeenCalledTimes(5);
       expect(seenUrls.some((u) => u.includes('core_calendar_create_calendar_events'))).toBe(false);
     });
   });

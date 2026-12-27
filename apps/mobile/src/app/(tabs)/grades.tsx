@@ -11,6 +11,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import {
   Assignment,
+  CourseGradeSummary,
   aggregateUnifiedCourseItems,
   calculateGradesSummary,
   expandTrackedCourseIds,
@@ -76,7 +77,7 @@ export default function GradesScreen() {
     return ids;
   }, [groupedCourses?.administrativeUmbrella, syncResult.courses]);
 
-  const trackedAssignments = useMemo(() => {
+  const { trackedAssignments, mergedGradeSummaries } = useMemo(() => {
     const rawAssigns = syncResult.assignments || [];
     const trackedIds = trackedCourseIds || [];
     const hasTrackedFilter = trackedIds.length > 0;
@@ -120,12 +121,16 @@ export default function GradesScreen() {
       (a) => !childCourseIds.has(a.courseId) && isTrackedId(a.courseId)
     );
 
+    const gradeSummariesMap = new Map<number, CourseGradeSummary>();
     for (const u of multiPortalGroups) {
       const agg = aggregateUnifiedCourseItems(u, syncResult);
       assignments = assignments.filter((a) => a.courseId !== u.id).concat(agg.assignments);
+      if (agg.gradeSummary) {
+        gradeSummariesMap.set(u.id, agg.gradeSummary);
+      }
     }
 
-    return assignments;
+    return { trackedAssignments: assignments, mergedGradeSummaries: gradeSummariesMap };
   }, [syncResult, groupedCourses, trackedCourseIds]);
 
   const summary = useMemo(() => {
@@ -418,7 +423,8 @@ export default function GradesScreen() {
             {courseEntries.map(([courseIdStr, group]) => {
               const courseId = Number(courseIdStr);
               const { displayName, color } = resolveCourseMeta(courseId, group.courseName);
-              const moodleGradeSummary = syncResult.gradeSummaries?.[courseId];
+              const moodleGradeSummary =
+                mergedGradeSummaries.get(courseId) ?? syncResult.gradeSummaries?.[courseId];
 
               return (
                 <View

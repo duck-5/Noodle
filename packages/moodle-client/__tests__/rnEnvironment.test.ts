@@ -171,13 +171,36 @@ describe('React Native / Hermes Runtime Compatibility', () => {
         get: () => 'fallback',
       } as unknown as Headers;
       expect(extractSetCookieHeader(mockWithGetSetCookie)).toBe(
-        'MoodleSession=abc; Path=/, .ASPXAUTH=xyz; HttpOnly'
+        'MoodleSession=abc; Path=/\n.ASPXAUTH=xyz; HttpOnly'
       );
 
       const mockWithGet = {
         get: (name: string) => (name === 'set-cookie' ? 'MoodleSession=def; Path=/' : null),
       } as unknown as Headers;
       expect(extractSetCookieHeader(mockWithGet)).toBe('MoodleSession=def; Path=/');
+
+      // Quoted comma inside cookie value + Expires comma across multi-line and single-line headers
+      const multiLineHeaders = {
+        getSetCookie: () => [
+          'foo="a,b=1"; Path=/',
+          'bar=2; Expires=Thu, 01 Jan 2099 00:00:00 GMT; Path=/',
+        ],
+      } as unknown as Headers;
+      const jarMulti = new CookieJar();
+      jarMulti.ingestSetCookie('https://moodle.tau.ac.il/', extractSetCookieHeader(multiLineHeaders));
+      expect(jarMulti.get('foo')).toBe('"a,b=1"');
+      expect(jarMulti.get('bar')).toBe('2');
+      expect(jarMulti.has('b')).toBe(false);
+
+      const jarSingle = new CookieJar();
+      jarSingle.ingestSetCookie(
+        'https://moodle.tau.ac.il/',
+        'A=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT; Path=/, B="x,y=z"; Path=/, C=3'
+      );
+      expect(jarSingle.get('A')).toBe('1');
+      expect(jarSingle.get('B')).toBe('"x,y=z"');
+      expect(jarSingle.get('C')).toBe('3');
+      expect(jarSingle.has('y')).toBe(false);
     });
 
     it('mergeCookieHeaders deduplicates and preserves cookie order', () => {
