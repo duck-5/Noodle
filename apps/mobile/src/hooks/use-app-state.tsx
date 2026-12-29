@@ -31,6 +31,8 @@ import {
   parseTauCourseMetadata,
   reclassifyPanoptoRecordings,
   toggleTrackedHostEntry,
+  pruneWatchedRecordingsAt,
+  type StatisticId,
 } from '@tautracker/moodle-client';
 import { COURSE_COLOR_PALETTE } from '@/constants/theme';
 import { usePreferences } from '@/hooks/use-preferences';
@@ -154,7 +156,10 @@ export interface AppStateContextValue {
   uncompletedAssignments: (number | string)[];
   hiddenZoomMeetings: string[];
   watchedRecordings: string[];
+  watchedRecordingsAt: Record<string, number>;
   hiddenRecordings: string[];
+  highlightedStatId: StatisticId | null;
+  highlightStatNonce: number;
   trackedPanoptoHosts: Record<number, string[]>;
   coursesPanoptoStaff: Record<number, CoursePanoptoStaffEntry[]>;
   coursesPanoptoMap: Record<number, string>;
@@ -201,6 +206,8 @@ export interface AppStateContextValue {
   startTour: () => void;
   setTourStep: (step: number) => void;
   stopTour: () => void;
+  focusStatistic: (statId: StatisticId) => void;
+  clearHighlightedStat: () => void;
 }
 
 const AppStateContext = createContext<AppStateContextValue | null>(null);
@@ -540,6 +547,18 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
     return safeMap;
   }, [settings.trackedCourseIds, groupedCourses, enrolledCourses, syncResult.courses]);
+
+  const [highlightedStatId, setHighlightedStatId] = useState<StatisticId | null>(null);
+  const [highlightStatNonce, setHighlightStatNonce] = useState<number>(0);
+
+  const focusStatistic = useCallback((statId: StatisticId) => {
+    setHighlightedStatId(statId);
+    setHighlightStatNonce((n) => n + 1);
+  }, []);
+
+  const clearHighlightedStat = useCallback(() => {
+    setHighlightedStatId(null);
+  }, []);
 
   const getCourseDisplayName = useCallback(
     (courseId: number, fallbackName?: string): string => {
@@ -1408,10 +1427,23 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     async (recordingId: string): Promise<void> => {
       if (!recordingId) return;
       const current = settingsRef.current.watchedRecordings;
-      const updated = current.includes(recordingId)
+      const isWatched = current.includes(recordingId);
+      const updated = isWatched
         ? current.filter((id) => id !== recordingId)
         : [...current, recordingId];
-      applyLocalSettingsPatch({ watchedRecordings: updated }, true);
+      const nextWatchedAt: Record<string, number> = {
+        ...(settingsRef.current.watchedRecordingsAt || {}),
+      };
+      if (isWatched) {
+        delete nextWatchedAt[recordingId];
+      } else {
+        nextWatchedAt[recordingId] = Math.floor(Date.now() / 1000);
+      }
+      const prunedWatchedAt = pruneWatchedRecordingsAt(nextWatchedAt, Date.now(), 90, updated);
+      applyLocalSettingsPatch(
+        { watchedRecordings: updated, watchedRecordingsAt: prunedWatchedAt },
+        true
+      );
       updateSettingsState(getLocalSettingsSnapshot());
     },
     [updateSettingsState]
@@ -1868,7 +1900,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       uncompletedAssignments: settings.uncompletedAssignments,
       hiddenZoomMeetings: settings.hiddenZoomMeetings,
       watchedRecordings: settings.watchedRecordings,
+      watchedRecordingsAt: settings.watchedRecordingsAt,
       hiddenRecordings: settings.hiddenRecordings,
+      highlightedStatId,
+      highlightStatNonce,
       trackedPanoptoHosts: settings.trackedPanoptoHosts,
       coursesPanoptoStaff: settings.coursesPanoptoStaff,
       coursesPanoptoMap: settings.coursesPanoptoMap,
@@ -1901,6 +1936,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       startTour,
       setTourStep,
       stopTour,
+      focusStatistic,
+      clearHighlightedStat,
     }),
     [
       isInitialized,
@@ -1946,6 +1983,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       startTour,
       setTourStep,
       stopTour,
+      highlightedStatId,
+      highlightStatNonce,
+      focusStatistic,
+      clearHighlightedStat,
     ]
   );
 

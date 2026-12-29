@@ -51,6 +51,7 @@ import {
   RecordingsIcon,
   SearchIcon,
   SettingsIcon,
+  StatsIcon,
   TourIcon,
 } from '@/components/icons/NoodleIcons';
 import { animateLayout } from '@/components/ui/NoodleAnimations';
@@ -64,6 +65,7 @@ type NavKey =
   | 'assignments'
   | 'recordings'
   | 'grades'
+  | 'statistics'
   | 'settings';
 type NavHref =
   | '/'
@@ -71,6 +73,7 @@ type NavHref =
   | '/assignments'
   | '/recordings'
   | '/grades'
+  | '/statistics'
   | '/settings';
 type NavLabelKey =
   | 'home'
@@ -78,6 +81,7 @@ type NavLabelKey =
   | 'assignments'
   | 'recordings'
   | 'grades'
+  | 'statistics'
   | 'settings';
 
 const ALL_NAV_ITEMS: {
@@ -90,6 +94,7 @@ const ALL_NAV_ITEMS: {
   { key: 'assignments', href: '/assignments', labelKey: 'assignments' },
   { key: 'recordings', href: '/recordings', labelKey: 'recordings' },
   { key: 'grades', href: '/grades', labelKey: 'grades' },
+  { key: 'statistics', href: '/statistics', labelKey: 'statistics' },
   { key: 'settings', href: '/settings', labelKey: 'settings' },
 ];
 
@@ -155,6 +160,8 @@ function renderNavIcon(key: NavKey, color: string, size: number) {
       return <RecordingsIcon color={color} size={size} />;
     case 'grades':
       return <GradesIcon color={color} size={size} />;
+    case 'statistics':
+      return <StatsIcon color={color} size={size} />;
     case 'settings':
       return <SettingsIcon color={color} size={size} />;
   }
@@ -1021,6 +1028,10 @@ export default function TabsLayout() {
       />
       <SwipeableTabs.Screen name="grades" options={{ title: t('grades') }} />
       <SwipeableTabs.Screen
+        name="statistics"
+        options={{ title: t('statistics') }}
+      />
+      <SwipeableTabs.Screen
         name="settings"
         options={{ title: t('settings') }}
       />
@@ -1063,7 +1074,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   bottomTabLabel: {
-    fontSize: 10.5,
+    fontSize: 9.5,
     fontWeight: '700',
     textAlign: 'center',
   },

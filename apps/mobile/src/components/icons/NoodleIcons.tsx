@@ -427,3 +427,15 @@ export function TourIcon({ size = DEFAULT_SIZE, color = DEFAULT_COLOR, strokeWid
     </Svg>
   );
 }
+
+
+export function StatsIcon({ size = DEFAULT_SIZE, color = DEFAULT_COLOR, strokeWidth = DEFAULT_STROKE }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round">
+      <Path d="M3 3v18h18" />
+      <Rect x="7" y="11" width="3" height="6" rx="1" />
+      <Rect x="12" y="7" width="3" height="10" rx="1" />
+      <Rect x="17" y="13" width="3" height="4" rx="1" />
+    </Svg>
+  );
+}

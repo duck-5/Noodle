@@ -6,6 +6,9 @@ import {
   CoursePanoptoStaffEntry,
   computePanoptoDateDaysAgo,
   normalizePanoptoSyncFromDate,
+  clampRelativeProgressDays,
+  pruneWatchedRecordingsAt,
+  RELATIVE_PROGRESS_DEFAULT_DAYS,
 } from '@tautracker/moodle-client';
 import { ThemeMode } from '@/constants/theme';
 import { SupportedLanguage } from './i18n';
@@ -21,6 +24,7 @@ import { getStoredToken, getStoredSesskey, saveToken } from './auth';
 
 export type SemesterProgressMode = 'assignments' | 'recordings' | 'total' | 'all';
 export type CoursesViewMode = 'list' | 'cards';
+export type StatisticsViewMode = 'cards' | 'list';
 export type DeadlineNotificationMode = 'off' | 'all' | 'urgent_only';
 
 export function normalizeDeadlineNotificationMode(raw: unknown): DeadlineNotificationMode {
@@ -71,6 +75,9 @@ export interface MobileAppSettings {
   showPanoptoFolderOverride: boolean;
   showEmptySections: boolean;
   semesterProgressMode: SemesterProgressMode;
+  relativeProgressEnabled: boolean;
+  relativeProgressDays: number;
+  statisticsViewMode: StatisticsViewMode;
   coursesViewMode: CoursesViewMode;
   trackedCourseIds: number[];
   coursesColorMap: Record<number, string>;
@@ -80,6 +87,7 @@ export interface MobileAppSettings {
   uncompletedAssignments: (number | string)[];
   hiddenZoomMeetings: string[];
   watchedRecordings: string[];
+  watchedRecordingsAt: Record<string, number>;
   hiddenRecordings: string[];
   trackedPanoptoHosts: Record<number, string[]>;
   coursesPanoptoStaff: Record<number, CoursePanoptoStaffEntry[]>;
@@ -106,6 +114,9 @@ export const DEFAULT_MOBILE_SETTINGS: MobileAppSettings = {
   showPanoptoFolderOverride: false,
   showEmptySections: false,
   semesterProgressMode: 'total',
+  relativeProgressEnabled: false,
+  relativeProgressDays: RELATIVE_PROGRESS_DEFAULT_DAYS,
+  statisticsViewMode: 'cards',
   coursesViewMode: 'cards',
   trackedCourseIds: [],
   coursesColorMap: {},
@@ -115,6 +126,7 @@ export const DEFAULT_MOBILE_SETTINGS: MobileAppSettings = {
   uncompletedAssignments: [],
   hiddenZoomMeetings: [],
   watchedRecordings: [],
+  watchedRecordingsAt: {},
   hiddenRecordings: [],
   trackedPanoptoHosts: {},
   coursesPanoptoStaff: {},
@@ -147,6 +159,9 @@ const SHARED_SETTINGS_KEYS: readonly (keyof MobileAppSettings)[] = [
   'showPanoptoFolderOverride',
   'showEmptySections',
   'semesterProgressMode',
+  'relativeProgressEnabled',
+  'relativeProgressDays',
+  'statisticsViewMode',
   'coursesViewMode',
   'trackedCourseIds',
   'coursesColorMap',
@@ -156,6 +171,7 @@ const SHARED_SETTINGS_KEYS: readonly (keyof MobileAppSettings)[] = [
   'uncompletedAssignments',
   'hiddenZoomMeetings',
   'watchedRecordings',
+  'watchedRecordingsAt',
   'hiddenRecordings',
   'trackedPanoptoHosts',
   'coursesPanoptoStaff',
@@ -418,6 +434,15 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
     ),
     showEmptySections: parseBoolPref(readPref('show_empty_sections'), DEFAULT_MOBILE_SETTINGS.showEmptySections),
     semesterProgressMode,
+    relativeProgressEnabled: parseBoolPref(
+      readPref('relative_progress_enabled'),
+      DEFAULT_MOBILE_SETTINGS.relativeProgressEnabled
+    ),
+    relativeProgressDays: clampRelativeProgressDays(
+      readPref('relative_progress_days') ?? DEFAULT_MOBILE_SETTINGS.relativeProgressDays
+    ),
+    statisticsViewMode:
+      readPref('statistics_view_mode') === 'list' ? 'list' : DEFAULT_MOBILE_SETTINGS.statisticsViewMode,
     coursesViewMode,
     trackedCourseIds,
     coursesColorMap,
@@ -427,6 +452,12 @@ export function getLocalSettingsSnapshot(): MobileAppSettings {
     uncompletedAssignments: normalizeIdArray(safeJsonParse<unknown[]>(readPref('uncompleted_assignments'), [])),
     hiddenZoomMeetings: normalizeStringArray(safeJsonParse<unknown[]>(readPref('hidden_zoom_meetings'), [])),
     watchedRecordings: normalizeStringArray(safeJsonParse<unknown[]>(readPref('watched_recordings'), [])),
+    watchedRecordingsAt: pruneWatchedRecordingsAt(
+      safeJsonParse<Record<string, number>>(readPref('watched_recordings_at'), {}),
+      Date.now(),
+      90,
+      normalizeStringArray(safeJsonParse<unknown[]>(readPref('watched_recordings'), []))
+    ),
     hiddenRecordings: normalizeStringArray(safeJsonParse<unknown[]>(readPref('hidden_recordings'), [])),
     trackedPanoptoHosts: normalizeNumberStringArrayMap(safeJsonParse<Record<string, unknown>>(readPref('tracked_panopto_hosts'), {})),
     coursesPanoptoStaff: normalizePanoptoStaffMap(safeJsonParse<Record<string, unknown>>(readPref('courses_panopto_staff'), {})),
@@ -525,6 +556,18 @@ function writeSettingsToLocalStorage(
     setPreference('semester_progress_mode', normalizeSemesterProgressMode(patch.semesterProgressMode));
     updatedKeys.push('semesterProgressMode');
   }
+  if (patch.relativeProgressEnabled !== undefined) {
+    setPreference('relative_progress_enabled', patch.relativeProgressEnabled ? 'true' : 'false');
+    updatedKeys.push('relativeProgressEnabled');
+  }
+  if (patch.relativeProgressDays !== undefined) {
+    setPreference('relative_progress_days', String(clampRelativeProgressDays(patch.relativeProgressDays)));
+    updatedKeys.push('relativeProgressDays');
+  }
+  if (patch.statisticsViewMode === 'cards' || patch.statisticsViewMode === 'list') {
+    setPreference('statistics_view_mode', patch.statisticsViewMode);
+    updatedKeys.push('statisticsViewMode');
+  }
   if (patch.coursesViewMode !== undefined && (patch.coursesViewMode === 'list' || patch.coursesViewMode === 'cards')) {
     setPreference('courses_view_mode', patch.coursesViewMode);
     updatedKeys.push('coursesViewMode');
@@ -574,9 +617,16 @@ function writeSettingsToLocalStorage(
     setPreference('hidden_zoom_meetings', JSON.stringify(normalizeStringArray(patch.hiddenZoomMeetings)));
     updatedKeys.push('hiddenZoomMeetings');
   }
+  let nextWatchedRecordings = current.watchedRecordings;
   if (patch.watchedRecordings !== undefined) {
-    setPreference('watched_recordings', JSON.stringify(normalizeStringArray(patch.watchedRecordings)));
+    nextWatchedRecordings = normalizeStringArray(patch.watchedRecordings);
+    setPreference('watched_recordings', JSON.stringify(nextWatchedRecordings));
     updatedKeys.push('watchedRecordings');
+  }
+  if (patch.watchedRecordingsAt !== undefined) {
+    const prunedAt = pruneWatchedRecordingsAt(patch.watchedRecordingsAt, Date.now(), 90, nextWatchedRecordings);
+    setPreference('watched_recordings_at', JSON.stringify(prunedAt));
+    updatedKeys.push('watchedRecordingsAt');
   }
   if (patch.hiddenRecordings !== undefined) {
     setPreference('hidden_recordings', JSON.stringify(normalizeStringArray(patch.hiddenRecordings)));
@@ -731,6 +781,15 @@ function unpackMergedSettings(merged: SharedSettings, newTimestamps: Record<stri
   if (merged.semesterProgressMode?.value !== undefined && isRecognizedSemesterProgressMode(merged.semesterProgressMode.value)) {
     patch.semesterProgressMode = normalizeSemesterProgressMode(merged.semesterProgressMode.value);
   }
+  if (merged.relativeProgressEnabled?.value !== undefined) {
+    patch.relativeProgressEnabled = Boolean(merged.relativeProgressEnabled.value);
+  }
+  if (merged.relativeProgressDays?.value !== undefined) {
+    patch.relativeProgressDays = clampRelativeProgressDays(merged.relativeProgressDays.value);
+  }
+  if (merged.statisticsViewMode?.value === 'cards' || merged.statisticsViewMode?.value === 'list') {
+    patch.statisticsViewMode = merged.statisticsViewMode.value;
+  }
   if (merged.coursesViewMode?.value !== undefined) {
     patch.coursesViewMode = merged.coursesViewMode.value as CoursesViewMode;
   }
@@ -757,6 +816,14 @@ function unpackMergedSettings(merged: SharedSettings, newTimestamps: Record<stri
   }
   if (merged.watchedRecordings?.value !== undefined) {
     patch.watchedRecordings = normalizeStringArray(merged.watchedRecordings.value);
+  }
+  if (merged.watchedRecordingsAt?.value !== undefined) {
+    patch.watchedRecordingsAt = pruneWatchedRecordingsAt(
+      merged.watchedRecordingsAt.value,
+      Date.now(),
+      90,
+      patch.watchedRecordings ?? getLocalSettingsSnapshot().watchedRecordings
+    );
   }
   if (merged.hiddenRecordings?.value !== undefined) {
     patch.hiddenRecordings = normalizeStringArray(merged.hiddenRecordings.value);
@@ -1113,6 +1180,18 @@ export async function importConfigBackupJson(
     patch.semesterProgressMode = normalizeSemesterProgressMode(settingsObj.semesterProgressMode);
     importedCount++;
   }
+  if (typeof settingsObj.relativeProgressEnabled === 'boolean') {
+    patch.relativeProgressEnabled = settingsObj.relativeProgressEnabled;
+    importedCount++;
+  }
+  if (settingsObj.relativeProgressDays !== undefined && Number.isFinite(Number(settingsObj.relativeProgressDays))) {
+    patch.relativeProgressDays = clampRelativeProgressDays(settingsObj.relativeProgressDays);
+    importedCount++;
+  }
+  if (settingsObj.statisticsViewMode === 'cards' || settingsObj.statisticsViewMode === 'list') {
+    patch.statisticsViewMode = settingsObj.statisticsViewMode;
+    importedCount++;
+  }
   if (settingsObj.coursesViewMode === 'list' || settingsObj.coursesViewMode === 'cards') {
     patch.coursesViewMode = settingsObj.coursesViewMode;
     importedCount++;
@@ -1141,6 +1220,15 @@ export async function importConfigBackupJson(
 
   if (Array.isArray(settingsObj.watchedRecordings)) {
     patch.watchedRecordings = normalizeStringArray(settingsObj.watchedRecordings);
+    importedCount++;
+  }
+  if (settingsObj.watchedRecordingsAt && typeof settingsObj.watchedRecordingsAt === 'object') {
+    patch.watchedRecordingsAt = pruneWatchedRecordingsAt(
+      settingsObj.watchedRecordingsAt as Record<string, number>,
+      Date.now(),
+      90,
+      patch.watchedRecordings ?? current.watchedRecordings
+    );
     importedCount++;
   }
   if (Array.isArray(settingsObj.hiddenRecordings)) {
