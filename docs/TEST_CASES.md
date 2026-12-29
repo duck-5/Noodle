@@ -2321,3 +2321,24 @@ graph LR
   3. Mobile notifications are strictly scoped to **new assignments** and **deadlines**: `notifyNewAssignments()` respects `notifyNewAssignments` and baseline/dedup guards; `scheduleDeadlineNotifications()` obeys `deadlineNotificationMode` (`all` = Yellow `dueDateGreenDays` + Red `dueDateYellowDays` + `24h`/`1h`; `urgent_only` = Red `dueDateYellowDays` + `24h`/`1h`; `off` = disabled) and reschedules automatically when thresholds change.
   4. `app.json` configures monochrome `./assets/images/notification-icon.png` with `#C47D4E` accent on `sync-updates`, and Settings displays background sync status, `"New assignments"` switch, `"Deadline reminders"` threshold mode pills, `"Send Test Notification"`, and device settings shortcut when denied.
 * **Verification**: `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test --runInBand`, `pnpm --filter mobile exec expo prebuild --platform android --no-install --clean`.
+
+#### TC-PROG-REL-01: Relative Progress Window, Stacked Micro-Ribbons & Settings (`#76`)
+* **Platform Target**: `@tautracker/moodle-client`, `Extension (Chrome & Firefox)`, `Mobile (Expo)`
+* **Modality**: `Automated`
+* **Target Components**: `packages/moodle-client/src/statistics.ts`, `packages/moodle-client/src/settingsSync.ts`, `apps/extension/src/options/RelativeProgressBar.tsx`, `apps/extension/src/options/App.tsx`, `apps/mobile/src/components/RelativeProgressTrack.tsx`, `apps/mobile/src/app/(tabs)/index.tsx`, `apps/mobile/src/app/(tabs)/settings.tsx`
+* **Expected Behavior**:
+  1. Settings exposes an opt-in Relative Progress toggle (default `false`) and a numeric up/down stepper for window `N` days clamped to `[1, 15]` (default `7`) via `clampRelativeProgressDays`.
+  2. `calculateRelativeProgress` evaluates Assignments over the symmetric `[now - N, now + N]` deadline window, Recordings over the past `N` days (`publishedDate`), and Total over both combined.
+  3. When enabled, the Semester Progress bar renders two stacked `4px` micro-ribbons separated by a `1px` gap (top = Semester, bottom = Relative `N` days) with theme-aware semantic tinting (`ahead`, `on_pace`, `behind`, `empty`), flush alignment when equal, and no delta badge.
+* **Verification**: `pnpm --filter @tautracker/moodle-client test -- __tests__/statistics.test.ts`, `pnpm --filter extension test`, `pnpm --filter mobile test`.
+
+#### TC-STAT-01: Timestamp Capture, `watchedRecordingsAt` Sync, Dashboard Insights Strip & Statistics Tab (`#76`)
+* **Platform Target**: `@tautracker/moodle-client`, `Extension (Chrome & Firefox)`, `Mobile (Expo)`
+* **Modality**: `Automated`
+* **Target Components**: `packages/moodle-client/src/syncEngine.ts`, `packages/moodle-client/src/statistics.ts`, `apps/extension/src/options/StatisticsTab.tsx`, `apps/extension/src/shared/storage.ts`, `apps/extension/src/background/serviceWorker.ts`, `apps/mobile/src/services/database.ts`, `apps/mobile/src/services/settingsSyncService.ts`, `apps/mobile/src/components/DashboardInsightsStrip.tsx`, `apps/mobile/src/app/(tabs)/statistics.tsx`
+* **Expected Behavior**:
+  1. `syncEngine` captures `Assignment.submittedAt` and `Assignment.gradedAt` / `CourseGradeItem.gradedAt` with zero extra Moodle API calls, and Mobile `database.ts` persists `submitted_at` and `graded_at`.
+  2. `watchedRecordingsAt` updates atomically on recording watch/unwatch, prunes to a rolling 90-day window & active `watchedRecordings` via `pruneWatchedRecordingsAt`, and syncs cross-device through `NOODLE_SYNC_DATA`.
+  3. `computeDashboardStatistics` computes all 7 v1 statistics (excluding early-vs-late grade correlation) with minimum sample guards and KISS natural-language copy (no statistical jargon).
+  4. The Dashboard Insights Strip spans full container width while keeping its clickable highlight box sized to content, transitioning smoothly with fade-in/fade-out animations via vertical dots, bounded up/down arrows, mouse-wheel cycling (non-passive `wheel` listener while hovering), and 7-second auto-scroll paused on hover; tapping an insight navigates to the Statistics tab and highlights the matching card, with larger widescreen grid cards and persisted Grid/List layout toggle across Dark, Noodle, Coffee, and Light themes in Hebrew (RTL) and English.
+* **Verification**: `pnpm --filter @tautracker/moodle-client test`, `pnpm --filter extension test`, `pnpm --filter extension run build:chrome`, `pnpm --filter extension run build:firefox`, `pnpm --filter mobile run typecheck`, `pnpm --filter mobile test`.

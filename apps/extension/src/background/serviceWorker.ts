@@ -26,6 +26,8 @@ import {
   classifySsoLoginErrorCategory,
   ensureMoodleWebSessionWithCreds,
   ensurePanoptoAuthenticated,
+  clampRelativeProgressDays,
+  pruneWatchedRecordingsAt,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -1376,8 +1378,19 @@ export async function performSettingsSync() {
   const localShared: Record<string, any> = {};
 
   // Package settings (strictly skip machine-local keys)
-  for (const [key, value] of Object.entries(settings)) {
+  for (const [key, rawValue] of Object.entries(settings)) {
     if (key.startsWith('localFs') || key === 'keepSessionsAlive') continue;
+    const value =
+      key === 'watchedRecordingsAt'
+        ? pruneWatchedRecordingsAt(
+            rawValue as Record<string, number> | undefined,
+            Date.now(),
+            90,
+            settings.watchedRecordings
+          )
+        : key === 'relativeProgressDays'
+          ? clampRelativeProgressDays(rawValue)
+          : rawValue;
     if (value !== undefined) {
       const ts = timestamps[key] || 0;
       // Only send default values if they were explicitly set (ts > 0)
@@ -1423,6 +1436,15 @@ export async function performSettingsSync() {
 
     if (key === 'trackedCourseIds') {
       newTrackedCourseIds = tracked.value;
+    } else if (key === 'watchedRecordingsAt') {
+      newSettings[key] = pruneWatchedRecordingsAt(
+        tracked.value,
+        Date.now(),
+        90,
+        (merged.watchedRecordings?.value as string[] | undefined) ?? settings.watchedRecordings
+      );
+    } else if (key === 'relativeProgressDays') {
+      newSettings[key] = clampRelativeProgressDays(tracked.value);
     } else {
       // All shared keys (incl. Panopto: panoptoEnabled, coursesPanoptoMap, watchedRecordings)
       // use per-key last-write-wins so edits/removals propagate across devices.

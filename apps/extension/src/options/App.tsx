@@ -61,7 +61,17 @@ import {
   createDefaultSessionKeepAliveState,
   normalizeSessionKeepAliveState,
   type SessionKeepAliveState,
+  calculateRelativeProgress,
+  computeDashboardStatistics,
+  clampRelativeProgressDays,
+  pruneWatchedRecordingsAt,
+  RELATIVE_PROGRESS_MIN_DAYS,
+  RELATIVE_PROGRESS_MAX_DAYS,
+  RELATIVE_PROGRESS_DEFAULT_DAYS,
+  type StatisticId,
 } from '@tautracker/moodle-client';
+import { RelativeProgressBar } from './RelativeProgressBar.js';
+import { DashboardInsightsStrip, StatisticsTab, StatsIcon } from './StatisticsTab.js';
 import {
   getStoredToken,
   setStoredToken,
@@ -904,6 +914,7 @@ export default function App() {
   const [assignmentFilterCourseId, setAssignmentFilterCourseId] = useState<number | null>(null);
   const [focusedAssignmentId, setFocusedAssignmentId] = useState<number | null>(null);
   const [focusedRecordingId, setFocusedRecordingId] = useState<string | null>(null);
+  const [highlightedStatId, setHighlightedStatId] = useState<StatisticId | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
   const [showHiddenZoomCourseIds, setShowHiddenZoomCourseIds] = useState<Set<number>>(new Set());
   const [showHiddenPanoptoCourseIds, setShowHiddenPanoptoCourseIds] = useState<Set<number>>(new Set());
@@ -2624,12 +2635,20 @@ export default function App() {
   async function handleToggleRecordingWatched(recordingId: string) {
     if (!settings || !recordingId) return;
     const currentWatched = settings.watchedRecordings || [];
-    const updatedWatched = currentWatched.includes(recordingId)
+    const isCurrentlyWatched = currentWatched.includes(recordingId);
+    const updatedWatched = isCurrentlyWatched
       ? currentWatched.filter((id) => id !== recordingId)
       : [...currentWatched, recordingId];
-    const updated = { ...settings, watchedRecordings: updatedWatched };
+    const nextWatchedAt: Record<string, number> = { ...(settings.watchedRecordingsAt || {}) };
+    if (isCurrentlyWatched) {
+      delete nextWatchedAt[recordingId];
+    } else {
+      nextWatchedAt[recordingId] = Math.floor(Date.now() / 1000);
+    }
+    const prunedWatchedAt = pruneWatchedRecordingsAt(nextWatchedAt, Date.now(), 90, updatedWatched);
+    const updated = { ...settings, watchedRecordings: updatedWatched, watchedRecordingsAt: prunedWatchedAt };
     setSettingsState(updated);
-    await setSettings(updated);
+    await setSettings({ watchedRecordings: updatedWatched, watchedRecordingsAt: prunedWatchedAt });
   }
 
   async function handleToggleRecordingHidden(recordingId: string) {
@@ -3924,6 +3943,13 @@ export default function App() {
               <GradesIcon size={18} /> <span>{t('grades')}</span>
             </button>
             <button
+              className={`nav-item ${activeTab === 'statistics' && selectedCourseId === null ? 'active' : ''}`}
+              data-testid="nav-statistics"
+              onClick={() => { setActiveTab('statistics'); setSelectedCourseId(null); }}
+            >
+              <StatsIcon size={18} /> <span>{t('statistics')}</span>
+            </button>
+            <button
               className={`nav-item ${activeTab === 'settings' && selectedCourseId === null ? 'active' : ''}`}
               onClick={() => { setActiveTab('settings'); setSelectedCourseId(null); }}
             >
@@ -4322,6 +4348,12 @@ export default function App() {
                       setSettingsState(updated);
                       await setSettings({ semesterProgressMode: mode });
                     }}
+                    excludedGpaCourseIds={excludedGpaCourseIds}
+                    onSelectInsight={(statId: StatisticId) => {
+                      setSelectedCourseId(null);
+                      setHighlightedStatId(statId);
+                      setActiveTab('statistics');
+                    }}
                     onReconnectLocalFs={async () => {
                       const provider = createFileSystemProvider();
                       if (provider instanceof ChromiumFsaProvider) {
@@ -4434,6 +4466,51 @@ export default function App() {
                   />
                 )}
 
+                {selectedCourseId === null && activeTab === 'statistics' && (() => {
+                  const trackedSet = new Set(trackedCourseIds);
+                  const hiddenRecSet = new Set(settings?.hiddenRecordings || []);
+                  const trackedRecordingsForStats = ((mergedSyncView || syncResult)?.recordings || []).filter((r) => {
+                    if (!trackedSet.has(r.courseId) || hiddenRecSet.has(r.id)) return false;
+                    const configuredStaff =
+                      settings?.coursesPanoptoStaff?.[r.courseId] ||
+                      (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.courseId)];
+                    if (Array.isArray(configuredStaff) && configuredStaff.length > 0) {
+                      return doesRecordingMatchStaffEntries(r, configuredStaff);
+                    }
+                    return true;
+                  });
+                  return (
+                    <StatisticsTab
+                      stats={computeDashboardStatistics({
+                        assignments: assignmentsList.filter((a) => trackedSet.has(a.courseId)),
+                        recordings: trackedRecordingsForStats,
+                        watchedRecordings: settings?.watchedRecordings,
+                        watchedRecordingsAt: settings?.watchedRecordingsAt,
+                        hiddenAssignments: settings?.hiddenAssignments,
+                        completedAssignments: settings?.completedAssignments,
+                        uncompletedAssignments: settings?.uncompletedAssignments,
+                        hiddenRecordings: settings?.hiddenRecordings,
+                        gradeSummaries: (mergedSyncView || syncResult)?.gradeSummaries,
+                        excludedCourseIds: excludedGpaCourseIds,
+                        courseNames: settings?.coursesCustomNames,
+                        panoptoEnabled: settings?.panoptoEnabled ?? true,
+                        windowDays: settings?.relativeProgressDays,
+                      })}
+                      viewMode={settings?.statisticsViewMode || 'cards'}
+                      onUpdateViewMode={async (mode) => {
+                        if (!settings) return;
+                        const updated = { ...settings, statisticsViewMode: mode };
+                        setSettingsState(updated);
+                        await setSettings({ statisticsViewMode: mode });
+                      }}
+                      highlightedStatId={highlightedStatId}
+                      onClearHighlight={() => setHighlightedStatId(null)}
+                      getCourseColor={getCourseColor}
+                      t={t}
+                    />
+                  );
+                })()}
+
                 {selectedCourseId === null && activeTab === 'settings' && (
                   <SettingsTab
                     settings={settings}
@@ -4487,6 +4564,13 @@ export default function App() {
                       const updated = { ...settings, assignmentGreenDaysThreshold: green, assignmentYellowDaysThreshold: yellow };
                       setSettingsState(updated);
                       await setSettings(updated);
+                    }}
+                    onUpdateRelativeProgress={async (enabled: boolean, days: number) => {
+                      if (!settings) return;
+                      const clampedDays = clampRelativeProgressDays(days);
+                      const updated = { ...settings, relativeProgressEnabled: enabled, relativeProgressDays: clampedDays };
+                      setSettingsState(updated);
+                      await setSettings({ relativeProgressEnabled: enabled, relativeProgressDays: clampedDays });
                     }}
                     onTogglePanoptoFolderOverride={async (enabled: boolean) => {
                       if (!settings) return;
@@ -6206,6 +6290,8 @@ function DashboardTab({
   onJumpToRecordings,
   onJumpToAssignments,
   onUpdateSemesterProgressMode,
+  excludedGpaCourseIds,
+  onSelectInsight,
 }: {
   assignments: EnhancedAssignment[];
   meetings: ZoomMeeting[];
@@ -6250,6 +6336,8 @@ function DashboardTab({
   onJumpToRecordings?: () => void;
   onJumpToAssignments?: () => void;
   onUpdateSemesterProgressMode?: (mode: 'assignments' | 'recordings' | 'total' | 'all') => void;
+  excludedGpaCourseIds?: Set<number>;
+  onSelectInsight?: (statId: StatisticId) => void;
 } & TabProps) {
   const [expandedUpcomingId, setExpandedUpcomingId] = useState<number | null>(null);
   const [coursesViewMode, setCoursesViewMode] = useState<'list' | 'cards'>(() => {
@@ -6493,6 +6581,68 @@ function DashboardTab({
   const completedTotalCount = completedRecordingsCount + completedAssignCount;
   const semProgressPercent = totalOverallCount > 0 ? Math.round((completedTotalCount / totalOverallCount) * 100) : 0;
 
+  const relativeProgressEnabled = Boolean(settings?.relativeProgressEnabled);
+  const relativeWindowDays = clampRelativeProgressDays(settings?.relativeProgressDays);
+  const relativeProgress = useMemo(
+    () =>
+      calculateRelativeProgress({
+        assignments: visibleAssignments,
+        recordings: trackedRecordingsForProgress,
+        watchedRecordings: watchedRecordingsSet,
+        hiddenAssignments: settings?.hiddenAssignments,
+        completedAssignments: settings?.completedAssignments,
+        uncompletedAssignments: settings?.uncompletedAssignments,
+        hiddenRecordings: settings?.hiddenRecordings,
+        panoptoEnabled: isPanoptoActive,
+        windowDays: relativeWindowDays,
+      }),
+    [
+      visibleAssignments,
+      trackedRecordingsForProgress,
+      watchedRecordingsSet,
+      settings?.hiddenAssignments,
+      settings?.completedAssignments,
+      settings?.uncompletedAssignments,
+      settings?.hiddenRecordings,
+      isPanoptoActive,
+      relativeWindowDays,
+    ]
+  );
+
+  const dashboardStats = useMemo(
+    () =>
+      computeDashboardStatistics({
+        assignments: visibleAssignments,
+        recordings: trackedRecordingsForProgress,
+        watchedRecordings: watchedRecordingsSet,
+        watchedRecordingsAt: settings?.watchedRecordingsAt,
+        hiddenAssignments: settings?.hiddenAssignments,
+        completedAssignments: settings?.completedAssignments,
+        uncompletedAssignments: settings?.uncompletedAssignments,
+        hiddenRecordings: settings?.hiddenRecordings,
+        gradeSummaries: syncResult?.gradeSummaries,
+        excludedCourseIds: excludedGpaCourseIds,
+        courseNames: settings?.coursesCustomNames,
+        panoptoEnabled: isPanoptoActive,
+        windowDays: relativeWindowDays,
+      }),
+    [
+      visibleAssignments,
+      trackedRecordingsForProgress,
+      watchedRecordingsSet,
+      settings?.watchedRecordingsAt,
+      settings?.hiddenAssignments,
+      settings?.completedAssignments,
+      settings?.uncompletedAssignments,
+      settings?.hiddenRecordings,
+      syncResult?.gradeSummaries,
+      excludedGpaCourseIds,
+      settings?.coursesCustomNames,
+      isPanoptoActive,
+      relativeWindowDays,
+    ]
+  );
+
   const semesterProgressCategories = [
     {
       key: 'assignments' as const,
@@ -6500,6 +6650,11 @@ function DashboardTab({
       completed: completedAssignCount,
       total: totalAssignCount,
       percent: assignPercent,
+      relCompleted: relativeProgress.assignments.done,
+      relTotal: relativeProgress.assignments.total,
+      relPercent: relativeProgress.assignments.percent,
+      pace: relativeProgress.pace.assignments,
+      windowLabel: t('relative_progress_pill').replace('{days}', String(relativeWindowDays)),
       icon: <AssignmentsIcon size={13} />,
       fillClass: 'fill-assignments',
       isTotal: false,
@@ -6510,6 +6665,11 @@ function DashboardTab({
       completed: completedRecordingsCount,
       total: totalRecordingsCount,
       percent: recordingsPercent,
+      relCompleted: relativeProgress.recordings.done,
+      relTotal: relativeProgress.recordings.total,
+      relPercent: relativeProgress.recordings.percent,
+      pace: relativeProgress.pace.recordings,
+      windowLabel: t('relative_progress_rec_pill').replace('{days}', String(relativeWindowDays)),
       icon: <VideoIcon size={13} />,
       fillClass: 'fill-recordings',
       isTotal: false,
@@ -6520,6 +6680,11 @@ function DashboardTab({
       completed: completedTotalCount,
       total: totalOverallCount,
       percent: semProgressPercent,
+      relCompleted: relativeProgress.total.done,
+      relTotal: relativeProgress.total.total,
+      relPercent: relativeProgress.total.percent,
+      pace: relativeProgress.pace.total,
+      windowLabel: t('relative_progress_pill').replace('{days}', String(relativeWindowDays)),
       icon: <CheckIcon size={13} />,
       fillClass: 'fill-total',
       isTotal: true,
@@ -7257,6 +7422,11 @@ function DashboardTab({
               <div className="semester-progress-header">
                 <div className="semester-progress-title-group">
                   <span className="semester-progress-title">{t('semester_progress')}</span>
+                  {relativeProgressEnabled && (
+                    <span className="semester-progress-window-pill" data-testid="relative-progress-window-pill">
+                      {t('relative_progress_pill').replace('{days}', String(relativeWindowDays))}
+                    </span>
+                  )}
                   <span
                     className="semester-progress-info-trigger"
                     tabIndex={0}
@@ -7308,29 +7478,47 @@ function DashboardTab({
 
               {semesterProgressMode === 'all' ? (
                 <div className="semester-progress-grid">
-                  {semesterProgressCategories.map((item) => (
-                    <div
-                      key={item.key}
-                      data-category={item.key}
-                      className={`semester-progress-item${item.isTotal ? ' is-total' : ''}${item.total === 0 ? ' is-empty' : ''}`}
-                    >
-                      <div className="semester-progress-item-top">
-                        <span className="semester-progress-item-label">
-                          {item.icon}
-                          <span>{item.label}</span>
-                        </span>
-                        <span className="semester-progress-item-stats">
-                          {item.completed}/{item.total} ({item.percent}%)
-                        </span>
-                      </div>
-                      <div className="progress-bar-bg semester-progress-track">
-                        <div
-                          className={`progress-bar-fill semester-progress-fill ${item.fillClass}`}
-                          style={{ width: `${item.percent}%` }}
+                  {semesterProgressCategories.map((item) => {
+                    const barTooltip = relativeProgressEnabled
+                      ? t('relative_progress_bar_tooltip')
+                          .replace('{semDone}', String(item.completed))
+                          .replace('{semTotal}', String(item.total))
+                          .replace('{semPct}', String(item.percent))
+                          .replace('{relDone}', String(item.relCompleted))
+                          .replace('{relTotal}', String(item.relTotal))
+                          .replace('{relPct}', String(item.relPercent))
+                      : undefined;
+                    return (
+                      <div
+                        key={item.key}
+                        data-category={item.key}
+                        className={`semester-progress-item${item.isTotal ? ' is-total' : ''}${item.total === 0 ? ' is-empty' : ''}`}
+                      >
+                        <div className="semester-progress-item-top">
+                          <span className="semester-progress-item-label">
+                            {item.icon}
+                            <span>{item.label}</span>
+                          </span>
+                          <span className="semester-progress-item-stats">
+                            <span>{item.completed}/{item.total} ({item.percent}%)</span>
+                            {relativeProgressEnabled && (
+                              <span className="semester-progress-relative-stats">
+                                {item.windowLabel}: {item.relCompleted}/{item.relTotal} ({item.relPercent}%)
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <RelativeProgressBar
+                          semesterPercent={item.percent}
+                          relativePercent={item.relPercent}
+                          relativeEnabled={relativeProgressEnabled}
+                          pace={item.pace}
+                          fillClass={item.fillClass}
+                          tooltip={barTooltip}
                         />
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div
@@ -7343,15 +7531,35 @@ function DashboardTab({
                       <span>{activeSemesterProgressCategory.label}</span>
                     </span>
                     <span className="semester-progress-single-stats">
-                      {activeSemesterProgressCategory.completed}/{activeSemesterProgressCategory.total} ({activeSemesterProgressCategory.percent}%)
+                      <span>
+                        {activeSemesterProgressCategory.completed}/{activeSemesterProgressCategory.total} ({activeSemesterProgressCategory.percent}%)
+                      </span>
+                      {relativeProgressEnabled && (
+                        <span className="semester-progress-relative-stats">
+                          {activeSemesterProgressCategory.windowLabel}: {activeSemesterProgressCategory.relCompleted}/{activeSemesterProgressCategory.relTotal} ({activeSemesterProgressCategory.relPercent}%)
+                        </span>
+                      )}
                     </span>
                   </div>
-                  <div className="progress-bar-bg semester-progress-track is-single">
-                    <div
-                      className={`progress-bar-fill semester-progress-fill ${activeSemesterProgressCategory.fillClass}`}
-                      style={{ width: `${activeSemesterProgressCategory.percent}%` }}
-                    />
-                  </div>
+                  <RelativeProgressBar
+                    semesterPercent={activeSemesterProgressCategory.percent}
+                    relativePercent={activeSemesterProgressCategory.relPercent}
+                    relativeEnabled={relativeProgressEnabled}
+                    pace={activeSemesterProgressCategory.pace}
+                    fillClass={activeSemesterProgressCategory.fillClass}
+                    isSingle
+                    tooltip={
+                      relativeProgressEnabled
+                        ? t('relative_progress_bar_tooltip')
+                            .replace('{semDone}', String(activeSemesterProgressCategory.completed))
+                            .replace('{semTotal}', String(activeSemesterProgressCategory.total))
+                            .replace('{semPct}', String(activeSemesterProgressCategory.percent))
+                            .replace('{relDone}', String(activeSemesterProgressCategory.relCompleted))
+                            .replace('{relTotal}', String(activeSemesterProgressCategory.relTotal))
+                            .replace('{relPct}', String(activeSemesterProgressCategory.relPercent))
+                        : undefined
+                    }
+                  />
                 </div>
               )}
             </div>
@@ -7385,6 +7593,15 @@ function DashboardTab({
             </div>
           )}
         </div>
+      )}
+
+      {/* 3. Dashboard Insights Strip (single natural-language card + dot/arrow navigation) */}
+      {onSelectInsight && dashboardStats.insights.length > 0 && (
+        <DashboardInsightsStrip
+          insights={dashboardStats.insights}
+          t={t}
+          onSelectInsight={onSelectInsight}
+        />
       )}
 
       {/* 4. My Tracked Courses List Pane */}
@@ -9840,6 +10057,7 @@ function SettingsTab({
   onUpdateTimeThemeHours,
   onOpenManageCourses,
   onUpdateThresholds,
+  onUpdateRelativeProgress,
   onTogglePanopto,
   onTogglePanoptoFolderOverride,
   onUpdatePanoptoSyncFromDate,
@@ -9883,6 +10101,7 @@ function SettingsTab({
   onUpdateTimeThemeHours?: (start: number, end: number) => void;
   onOpenManageCourses?: () => void;
   onUpdateThresholds: (green: number, yellow: number) => void;
+  onUpdateRelativeProgress?: (enabled: boolean, days: number) => void;
   onTogglePanopto?: (enabled: boolean) => void;
   onTogglePanoptoFolderOverride?: (enabled: boolean) => void;
   onUpdatePanoptoSyncFromDate?: (date: string | null) => void;
@@ -10171,6 +10390,90 @@ function SettingsTab({
                 {t('threshold_preview_red').replace('{days}', String(yellowThresholdVal))}
               </span>
             </div>
+          </div>
+
+          {/* Relative Progress Pace Ribbon Settings */}
+          <div className="settings-subblock" data-testid="relative-progress-settings">
+            <div className="toggle-row">
+              <div>
+                <span className="toggle-label">{t('relative_progress_settings_title')}</span>
+                <p className="subtitle" style={{ margin: '0.15rem 0 0 0' }}>
+                  {t('relative_progress_settings_desc')}
+                </p>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.relativeProgressEnabled)}
+                  onChange={(e) =>
+                    onUpdateRelativeProgress?.(
+                      e.target.checked,
+                      clampRelativeProgressDays(settings.relativeProgressDays ?? RELATIVE_PROGRESS_DEFAULT_DAYS)
+                    )
+                  }
+                />
+                <span className="slider round" />
+              </label>
+            </div>
+            {Boolean(settings.relativeProgressEnabled) && (
+              <div className="settings-inline-well" style={{ marginTop: '0.65rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                  <label htmlFor="relative-progress-days-input" style={{ fontSize: '0.84rem', fontWeight: 600 }}>
+                    {t('relative_progress_window_label')}
+                  </label>
+                  <div className="numeric-stepper" dir="ltr">
+                    <button
+                      type="button"
+                      className="numeric-stepper-btn"
+                      aria-label="-"
+                      disabled={clampRelativeProgressDays(settings.relativeProgressDays) <= RELATIVE_PROGRESS_MIN_DAYS}
+                      onClick={() => {
+                        const next = clampRelativeProgressDays(
+                          clampRelativeProgressDays(settings.relativeProgressDays) - 1
+                        );
+                        onUpdateRelativeProgress?.(true, next);
+                      }}
+                    >
+                      −
+                    </button>
+                    <input
+                      id="relative-progress-days-input"
+                      type="number"
+                      min={RELATIVE_PROGRESS_MIN_DAYS}
+                      max={RELATIVE_PROGRESS_MAX_DAYS}
+                      className="settings-text-input numeric-stepper-input"
+                      value={clampRelativeProgressDays(settings.relativeProgressDays)}
+                      onChange={(e) => {
+                        const parsed = parseInt(e.target.value, 10);
+                        if (!Number.isNaN(parsed)) {
+                          onUpdateRelativeProgress?.(true, clampRelativeProgressDays(parsed));
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="numeric-stepper-btn"
+                      aria-label="+"
+                      disabled={clampRelativeProgressDays(settings.relativeProgressDays) >= RELATIVE_PROGRESS_MAX_DAYS}
+                      onClick={() => {
+                        const next = clampRelativeProgressDays(
+                          clampRelativeProgressDays(settings.relativeProgressDays) + 1
+                        );
+                        onUpdateRelativeProgress?.(true, next);
+                      }}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                <p className="subtitle" style={{ margin: '0.45rem 0 0 0', fontSize: '0.8rem' }}>
+                  {t('relative_progress_window_hint').replace(
+                    '{days}',
+                    String(clampRelativeProgressDays(settings.relativeProgressDays))
+                  )}
+                </p>
+              </div>
+            )}
           </div>
         </section>
 
