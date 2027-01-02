@@ -420,22 +420,23 @@ describe('Fallback Strategy Architecture', () => {
   });
 
   it('TC-FALLBACK-08: should scrape courses across multiple academic archive years and tag their years and instance URLs', async () => {
+    const prevYear = String(new Date().getFullYear() - 1);
     const scraper = new ScraperMoodleStrategy({
       token: 'TEST_TOKEN',
       baseUrl: 'https://moodle.tau.ac.il/webservice/rest/server.php',
       devMode: true,
     });
 
-    const mock2025OverviewHtml = `
+    const mockPrevYearOverviewHtml = `
       <!DOCTYPE html>
       <html>
         <body>
           <table class="generaltable">
             <tr>
-              <td><a href="https://moodle.tau.ac.il/2025/course/view.php?id=301">0368-2154-01-2025-1 אלגוריתמים</a></td>
+              <td><a href="https://moodle.tau.ac.il/${prevYear}/course/view.php?id=301">0368-2154-01-${prevYear}-1 אלגוריתמים</a></td>
             </tr>
             <tr>
-              <td><a href="/2025/course/view.php?id=302">0368-1111-02-2025-2 חדווא 1</a></td>
+              <td><a href="/${prevYear}/course/view.php?id=302">0368-1111-02-${prevYear}-2 חדווא 1</a></td>
             </tr>
           </table>
         </body>
@@ -445,8 +446,8 @@ describe('Fallback Strategy Architecture', () => {
     const originalFetch = global.fetch;
     global.fetch = jest.fn().mockImplementation(async (url: string) => {
       const urlStr = String(url);
-      if (urlStr.includes('/2025/grade/report/overview/index.php')) {
-        return { ok: true, status: 200, text: async () => mock2025OverviewHtml };
+      if (urlStr.includes(`/${prevYear}/grade/report/overview/index.php`)) {
+        return { ok: true, status: 200, text: async () => mockPrevYearOverviewHtml };
       }
       // Root pages return empty / no courses
       return { ok: true, status: 200, text: async () => '<html><body><div class="empty">No courses</div></body></html>' };
@@ -459,14 +460,14 @@ describe('Fallback Strategy Architecture', () => {
       const c301 = courses.find((c: RawMoodleCourse) => c.id === 301);
       expect(c301).toBeDefined();
       expect(c301?.fullname).toContain('אלגוריתמים');
-      expect(c301?.year).toBe('2025');
-      expect(c301?.instanceUrl).toBe('https://moodle.tau.ac.il/2025');
+      expect(c301?.year).toBe(prevYear);
+      expect(c301?.instanceUrl).toBe(`https://moodle.tau.ac.il/${prevYear}`);
 
       const c302 = courses.find((c: RawMoodleCourse) => c.id === 302);
       expect(c302).toBeDefined();
       expect(c302?.fullname).toContain('חדווא 1');
-      expect(c302?.year).toBe('2025');
-      expect(c302?.instanceUrl).toBe('https://moodle.tau.ac.il/2025');
+      expect(c302?.year).toBe(prevYear);
+      expect(c302?.instanceUrl).toBe(`https://moodle.tau.ac.il/${prevYear}`);
     } finally {
       global.fetch = originalFetch;
     }
@@ -837,14 +838,16 @@ describe('Fallback Strategy Architecture', () => {
       </html>
     `;
 
-    const mock2025GradeOverview = `
+    const prevYear = String(new Date().getFullYear() - 1);
+    const prevPrevYear = String(new Date().getFullYear() - 2);
+    const mockPrevYearGradeOverview = `
       <!DOCTYPE html>
       <html>
         <body>
-          <input type="hidden" name="sesskey" value="Y2025_SESSKEY">
+          <input type="hidden" name="sesskey" value="Y${prevYear}_SESSKEY">
           <table class="generaltable">
             <tr>
-              <td><a href="/2025/grade/report/overview/index.php?id=368111801">0368111801 - מתמטיקה בדידה 1</a></td>
+              <td><a href="/${prevYear}/grade/report/overview/index.php?id=368111801">0368111801 - מתמטיקה בדידה 1</a></td>
               <td>78</td>
             </tr>
           </table>
@@ -859,13 +862,13 @@ describe('Fallback Strategy Architecture', () => {
       if (init?.method === 'POST') {
         return { ok: true, status: 200, json: async () => [{ error: false, data: { courses: [] } }] };
       }
-      if (urlStr.includes('/grade/report/overview') && !urlStr.includes('/2025/') && !urlStr.includes('/2024/')) {
+      if (urlStr.includes('/grade/report/overview') && !urlStr.includes(`/${prevYear}/`) && !urlStr.includes(`/${prevPrevYear}/`)) {
         return { ok: true, status: 200, text: async () => mockRootGradeOverview };
       }
-      if (urlStr.includes('/2025/grade/report/overview')) {
-        return { ok: true, status: 200, text: async () => mock2025GradeOverview };
+      if (urlStr.includes(`/${prevYear}/grade/report/overview`)) {
+        return { ok: true, status: 200, text: async () => mockPrevYearGradeOverview };
       }
-      if (urlStr.includes('/2024/grade/report/overview')) {
+      if (urlStr.includes(`/${prevPrevYear}/grade/report/overview`)) {
         return { ok: false, status: 404, text: async () => 'Not found' };
       }
       return { ok: true, status: 200, text: async () => '<html><body></body></html>' };
@@ -886,8 +889,8 @@ describe('Fallback Strategy Architecture', () => {
       const c3 = courses.find((c: RawMoodleCourse) => c.id === 368111801);
       expect(c3).toBeDefined();
       expect(c3?.fullname).toContain('מתמטיקה בדידה');
-      expect(c3?.year).toBe('2025');
-      expect(c3?.instanceUrl).toBe('https://moodle.tau.ac.il/2025');
+      expect(c3?.year).toBe(prevYear);
+      expect(c3?.instanceUrl).toBe(`https://moodle.tau.ac.il/${prevYear}`);
     } finally {
       global.fetch = originalFetch;
     }
@@ -1070,6 +1073,83 @@ describe('Fallback Strategy Architecture', () => {
     await rest.getCourseStaff(102);
     expect(fetchedUrls.every((u) => !u.includes('/webservice/rest/server.php/webservice/rest/server.php'))).toBe(true);
     expect(fetchedUrls.every((u) => u.startsWith('https://moodle.tau.ac.il/webservice/rest/server.php'))).toBe(true);
+  });
+
+  it('TC-FALLBACK-22: does not wedge tokenRefreshPromise when no strategy defines getMobileToken, and skips fallback on noFallback errors', async () => {
+    const { executeWithFallback } = await import('../src/strategies/fallbackRunner.js');
+    const { MoodleApiError } = await import('../src/errors.js');
+    const { RestMoodleStrategy } = await import('../src/strategies/restStrategy.js');
+    const { ScraperMoodleStrategy } = await import('../src/strategies/scraperStrategy.js');
+
+    const restNoRefresh: IMoodleStrategy = {
+      name: 'REST',
+      getSiteInfo: jest.fn().mockRejectedValue(new MoodleApiError('invalidtoken', 'Invalid token')),
+      getEnrolledCourses: jest.fn(),
+      getAssignments: jest.fn(),
+      getSubmissionStatus: jest.fn(),
+      getGradeItems: jest.fn(),
+      getCourseContents: jest.fn(),
+      uploadFile: jest.fn(),
+      saveSubmission: jest.fn(),
+      submitForGrading: jest.fn(),
+      getAutoLoginKey: jest.fn(),
+      saveNoodleSettings: jest.fn(),
+      loadNoodleSettings: jest.fn(),
+    };
+
+    await expect(
+      executeWithFallback('getSiteInfo', [restNoRefresh], (s) => s.getSiteInfo(), false)
+    ).rejects.toThrow('Invalid token');
+
+    let refreshed = false;
+    const getMobileTokenMock = jest.fn().mockImplementation(async () => {
+      refreshed = true;
+      return 'fresh_tok';
+    });
+    const restWithTokenRetry: IMoodleStrategy = {
+      ...restNoRefresh,
+      getSiteInfo: jest.fn().mockImplementation(async () => {
+        if (!refreshed) throw new MoodleApiError('invalidtoken', 'Invalid token');
+        return { userid: 1 } as any;
+      }),
+    };
+    const helperWithRefresh: IMoodleStrategy = {
+      ...restNoRefresh,
+      name: 'Scraper',
+      getMobileToken: getMobileTokenMock,
+    };
+
+    const siteInfo = await executeWithFallback(
+      'getSiteInfo',
+      [restWithTokenRetry, helperWithRefresh],
+      (s) => s.getSiteInfo(),
+      false
+    );
+    expect(getMobileTokenMock).toHaveBeenCalledTimes(1);
+    expect(siteInfo).toEqual({ userid: 1 });
+
+    const restMalformed = new RestMoodleStrategy({
+      baseUrl: 'https://moodle.tau.ac.il',
+      token: 'tok',
+      fetch: jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ events: [{ id: 1, name: 'NOODLE_SYNC_DATA', description: '{bad json' }] }),
+      }) as any,
+    });
+    const scraperSpy = new ScraperMoodleStrategy({ baseUrl: 'https://moodle.tau.ac.il', token: 'tok' });
+    const scraperLoadSpy = jest.spyOn(scraperSpy, 'loadNoodleSettings').mockResolvedValue(null);
+
+    await expect(
+      executeWithFallback(
+        'loadNoodleSettings',
+        [restMalformed, scraperSpy],
+        (s) => s.loadNoodleSettings(),
+        false
+      )
+    ).rejects.toThrow();
+    expect(scraperLoadSpy).not.toHaveBeenCalled();
   });
 
   it('TC-FALLBACK-21: MoodleClient throws UnsupportedStrategyError when optional strategy methods are missing', async () => {

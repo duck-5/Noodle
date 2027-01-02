@@ -450,7 +450,17 @@ export function keepMobileSessionsAlive(
     }
     return activeKeepAlivePromise
       .catch(() => {})
-      .then(() => keepMobileSessionsAlive(options));
+      .then(() => {
+        if (readAuthSessionEpoch() !== currentEpoch) {
+          return {
+            moodleAlive: false,
+            panoptoAlive: false,
+            credentialsInvalidated: false,
+            skippedReason: 'session_changed',
+          };
+        }
+        return keepMobileSessionsAlive(options);
+      });
   }
   const promise = runKeepMobileSessionsAlive(options).finally(() => {
     if (activeKeepAlivePromise === promise) {

@@ -403,5 +403,111 @@ describe('Statistics, Relative Progress & Timestamp Capture (#76)', () => {
       expect(quiz1?.submittedAt).toBe(new Date(quizFinishTs * 1000).toISOString());
       expect(res.gradeSummaries?.[101]?.items[0]?.gradedAt).toBe(gradeTs);
     });
+
+    it('honors completedAssignments/uncompletedAssignments overrides when isCompleted is set, scopes gradeItemDateByCmid by courseId, and respects sourceCourseId in excludedCourseIds', () => {
+      const now = new Date('2026-12-20T12:00:00.000Z');
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const res = computeDashboardStatistics({
+        now,
+        assignments: [
+          // Real synced assignment has isCompleted: true, but user marked it uncompleted
+          {
+            id: 1,
+            cmid: 10,
+            uid: 'assign:1',
+            activityType: 'assign',
+            courseId: 101,
+            courseName: 'Algorithms',
+            name: 'HW 1',
+            status: 'Submitted',
+            deadline: new Date(now.getTime() + 86400 * 1000).toISOString(),
+            cutoffDate: null,
+            opened: null,
+            submittedAt: new Date(now.getTime() - 86400 * 1000).toISOString(),
+            link: '',
+            grade: 90,
+            gradeMax: 100,
+            attachments: [],
+            isCompleted: true,
+          },
+          // Assigned with isCompleted: false, but user marked it completed
+          {
+            id: 2,
+            cmid: 20,
+            uid: 'assign:2',
+            activityType: 'assign',
+            courseId: 101,
+            courseName: 'Algorithms',
+            name: 'HW 2',
+            status: 'Assigned',
+            deadline: new Date(now.getTime() + 2 * 86400 * 1000).toISOString(),
+            cutoffDate: null,
+            opened: null,
+            link: '',
+            grade: null,
+            gradeMax: null,
+            attachments: [],
+            isCompleted: false,
+          },
+          // Merged assignment whose sourceCourseId is excluded
+          {
+            id: 3,
+            cmid: 30,
+            uid: 'assign:3',
+            activityType: 'assign',
+            courseId: 101,
+            sourceCourseId: 999,
+            courseName: 'Algorithms',
+            name: 'Safety Quiz',
+            status: 'Submitted',
+            deadline: null,
+            cutoffDate: null,
+            opened: null,
+            link: '',
+            grade: 100,
+            gradeMax: 100,
+            attachments: [],
+            isCompleted: true,
+          },
+        ],
+        completedAssignments: ['assign:2'],
+        uncompletedAssignments: ['assign:1'],
+        excludedCourseIds: new Set([999]),
+        gradeSummaries: {
+          101: {
+            courseId: 101,
+            courseTotalFormatted: null,
+            courseTotalRaw: null,
+            courseTotalMax: null,
+            hasCourseTotal: false,
+            items: [{ cmid: 10, itemName: 'HW 1', itemType: 'mod', itemModule: 'assign', gradeFormatted: '90', gradeRaw: 90, gradeMax: 100, isBonus: false, gradedAt: nowSec - 100 }],
+          },
+          202: {
+            courseId: 202,
+            courseTotalFormatted: null,
+            courseTotalRaw: null,
+            courseTotalMax: null,
+            hasCourseTotal: false,
+            items: [{ cmid: 10, itemName: 'Other Course HW', itemType: 'mod', itemModule: 'assign', gradeFormatted: '80', gradeRaw: 80, gradeMax: 100, isBonus: false, gradedAt: nowSec - 5000 }],
+          },
+        },
+      });
+
+      const rel = calculateRelativeProgress({
+        now,
+        assignments: [
+          makeAssign({ id: 2, cmid: 20, uid: 'assign:2', deadline: new Date(now.getTime() + 2 * DAY_MS).toISOString(), isCompleted: false }),
+        ],
+        completedAssignments: ['assign:2'],
+      });
+
+      // assign:1 was uncompleted -> excluded from weeklyMomentum; assign:2 was completed -> counted in relativeProgress
+      expect(res.weeklyMomentum.thisWeek).toBe(0);
+      expect(res.upcomingWorkload.dueNext7Days).toBe(1); // assign:1 is pending again
+      expect(rel.assignments.done).toBe(1); // assign:2
+      // assign:3 excluded by sourceCourseId, assign:1 included with course 101's gradedAt (not overwritten by 202)
+      expect(res.recentGrades.points).toHaveLength(1);
+      expect(res.recentGrades.points[0].timestampMs).toBe((nowSec - 100) * 1000);
+    });
   });
 });

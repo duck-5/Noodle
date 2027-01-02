@@ -1128,4 +1128,103 @@ describe('Scoped Partial Sync (C1)', () => {
     expect(sec40?.parentSectionId).toBeNull();
     expect(sec50?.parentSectionId).toBe(10);
   });
+
+  it('preserves submittedAt and does not lock cached late-submission boxes on scope: assignments', async () => {
+    let subCalls = 0;
+    fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = url.toString();
+      const body = init?.body?.toString() || '';
+
+      if (urlStr.includes('core_webservice_get_site_info') || body.includes('core_webservice_get_site_info')) {
+        return { ok: true, status: 200, json: async () => ({ userid: 10, fullname: 'Student' }) };
+      }
+      if (urlStr.includes('core_enrol_get_users_courses') || body.includes('core_enrol_get_users_courses')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 101, shortname: '0368111101', fullname: 'Algorithms' }],
+        };
+      }
+      if (urlStr.includes('mod_assign_get_assignments') || body.includes('mod_assign_get_assignments')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            courses: [
+              {
+                id: 101,
+                assignments: [
+                  { id: 1, cmid: 11, course: 101, name: 'HW 1', duedate: 1900000000, completion: 1 },
+                  { id: 2, cmid: 12, course: 101, name: 'הגשה באיחור HW 1', duedate: 1900500000 },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (urlStr.includes('mod_assign_get_submission_status') || body.includes('mod_assign_get_submission_status')) {
+        subCalls++;
+        if (body.includes('assignid=2')) {
+          return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'submitted', timemodified: 1899999000 } } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ lastattempt: { submission: { status: 'new' } } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+
+    const cachedSubmittedAt = '2026-12-01T10:00:00.000Z';
+    const res = await runSync('tok', [101], () => {}, 'https://moodle.tau.ac.il', undefined, undefined, undefined, undefined, {
+      scope: 'assignments',
+      enablePanopto: false,
+      cachedAssignments: [
+        {
+          id: 1,
+          cmid: 11,
+          uid: 'assign:1',
+          activityType: 'assign',
+          courseId: 101,
+          courseName: 'Algorithms',
+          name: 'HW 1',
+          status: 'Submitted',
+          deadline: null,
+          cutoffDate: null,
+          opened: null,
+          submittedAt: cachedSubmittedAt,
+          link: '',
+          grade: null,
+          gradeMax: null,
+          attachments: [],
+          requiresManualCompletion: true,
+          isManualCompletionDone: true,
+          completionTracking: 1,
+          isCompleted: true,
+        },
+        {
+          id: 2,
+          cmid: 12,
+          uid: 'assign:2',
+          activityType: 'assign',
+          courseId: 101,
+          courseName: 'Algorithms',
+          name: 'הגשה באיחור HW 1',
+          status: 'Assigned',
+          deadline: null,
+          cutoffDate: null,
+          opened: null,
+          link: '',
+          grade: null,
+          gradeMax: null,
+          attachments: [],
+          isHidden: true,
+          isLateSubmissionBox: true,
+        },
+      ],
+    });
+
+    const hw1 = res.assignments.find((a) => a.id === 1);
+    const lateBox = res.assignments.find((a) => a.id === 2);
+    expect(subCalls).toBe(2); // Late box was NOT locked out from getSubmissionStatus
+    expect(hw1?.submittedAt).toBe(cachedSubmittedAt);
+    expect(lateBox?.status).toBe('Submitted');
+  });
 });

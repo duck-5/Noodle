@@ -944,6 +944,7 @@ describe('Mobile Foundation Slice (F1)', () => {
           });
 
           // eslint-disable-next-line @typescript-eslint/no-require-imports
+          jest.dontMock('@/services/backgroundSync');
           const bgSync = require('@/services/backgroundSync');
           await bgSync.triggerForegroundSync(undefined, undefined, 'all', {
             awaitPostSyncSideEffects: true,
@@ -964,6 +965,186 @@ describe('Mobile Foundation Slice (F1)', () => {
         } finally {
           Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
         }
+      });
+    });
+
+    it('triggerForegroundSync does not coalesce onto a pre-logout promise after invalidateActiveSyncSession', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const originalOs = Platform.OS;
+        Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+        try {
+          let releaseFirstSync!: () => void;
+          let markFirstSyncStarted!: () => void;
+          const firstSyncStarted = new Promise<void>((r) => {
+            markFirstSyncStarted = r;
+          });
+          let callCount = 0;
+
+          jest.doMock('@/services/database', () => ({
+            getAssignments: jest.fn(() => []),
+            getCourseStaffMap: jest.fn(() => ({})),
+            getPreference: jest.fn(() => null),
+            getTrackedCourses: jest.fn(() => [101]),
+            removePreference: jest.fn(),
+            saveSyncResultToDatabase: jest.fn(),
+            setPreference: jest.fn(),
+          }));
+          jest.doMock('@/services/auth', () => ({
+            getAuthSessionEpoch: () => 1,
+            getMoodleToken: jest.fn(async () => 'a'.repeat(32)),
+            getStoredCredentials: jest.fn(async () => null),
+            getStoredSesskey: jest.fn(async () => null),
+            getStoredToken: jest.fn(async () => 'a'.repeat(32)),
+            clearCredentials: jest.fn(async () => {}),
+            saveSesskey: jest.fn(async () => {}),
+            saveToken: jest.fn(async () => {}),
+            renewTokenSilently: jest.fn(async () => null),
+          }));
+          jest.doMock('@/services/settingsSyncService', () => {
+            const actual = jest.requireActual('@/services/settingsSyncService');
+            return {
+              ...actual,
+              getLocalSettingsSnapshot: () => ({
+                ...actual.DEFAULT_MOBILE_SETTINGS,
+                panoptoEnabled: false,
+                trackedCourseIds: [101],
+              }),
+              performSettingsSync: jest.fn(async () => true),
+            };
+          });
+          jest.doMock('@tautracker/moodle-client', () => {
+            const actual = jest.requireActual('@tautracker/moodle-client');
+            return {
+              ...actual,
+              runSync: jest.fn(async () => {
+                callCount += 1;
+                if (callCount === 1) {
+                  markFirstSyncStarted();
+                  await new Promise<void>((r) => {
+                    releaseFirstSync = r;
+                  });
+                }
+                return {
+                  courses: [],
+                  sections: [],
+                  folders: [],
+                  links: [],
+                  announcements: [],
+                  gradeSummaries: {},
+                  assignments: [],
+                  files: [],
+                  meetings: [],
+                  recordings: [],
+                  errors: [],
+                  syncedAt: new Date().toISOString(),
+                };
+              }),
+            };
+          });
+
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          jest.dontMock('@/services/backgroundSync');
+          const bgSync = require('@/services/backgroundSync');
+          const p1 = bgSync.triggerForegroundSync(undefined, undefined, 'all');
+          await firstSyncStarted;
+          bgSync.invalidateActiveSyncSession();
+
+          const p2 = bgSync.triggerForegroundSync(undefined, undefined, 'all');
+          releaseFirstSync!();
+          await expect(p1).rejects.toThrow('Sync cancelled');
+          await expect(p2).resolves.toMatchObject({ errors: [] });
+          expect(callCount).toBe(2);
+        } finally {
+          Object.defineProperty(Platform, 'OS', { value: originalOs, configurable: true });
+        }
+      });
+    });
+
+    it('settingsSyncService preserves pendingFollowUpPush for a newer epoch when a stale epoch finishes', async () => {
+      await jest.isolateModulesAsync(async () => {
+        let authEpoch = 1;
+        let syncCall = 0;
+        let markSync1Started!: () => void;
+        let markSync2Started!: () => void;
+        let markSync3Started!: () => void;
+        const sync1Started = new Promise<void>((r) => {
+          markSync1Started = r;
+        });
+        const sync2Started = new Promise<void>((r) => {
+          markSync2Started = r;
+        });
+        const sync3Started = new Promise<void>((r) => {
+          markSync3Started = r;
+        });
+        let resolveSync1!: (v: Record<string, unknown>) => void;
+        let resolveSync2!: (v: Record<string, unknown>) => void;
+
+        jest.dontMock('@/services/settingsSyncService');
+
+        jest.doMock('@/services/database', () => ({
+          getAllPreferences: jest.fn(() => ({})),
+          getPreference: jest.fn(() => null),
+          runInTransaction: jest.fn((fn: () => void) => fn()),
+          setPreference: jest.fn(),
+          removePreference: jest.fn(),
+          getTrackedCourses: jest.fn(() => []),
+          saveTrackedCourses: jest.fn(),
+          setTrackedCourses: jest.fn(),
+          getCourseStaffMap: jest.fn(() => ({})),
+          setCourseStaff: jest.fn(),
+        }));
+        jest.doMock('@/services/auth', () => ({
+          getAuthSessionEpoch: () => authEpoch,
+          getStoredToken: jest.fn(async () => 'a'.repeat(32)),
+          getStoredSesskey: jest.fn(async () => 'sk'),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            SettingsSyncManager: jest.fn().mockImplementation(() => ({
+              sync: jest.fn(() => {
+                syncCall += 1;
+                if (syncCall === 1) {
+                  markSync1Started();
+                  return new Promise((r) => {
+                    resolveSync1 = r;
+                  });
+                }
+                if (syncCall === 2) {
+                  markSync2Started();
+                  return new Promise((r) => {
+                    resolveSync2 = r;
+                  });
+                }
+                markSync3Started();
+                return Promise.resolve({});
+              }),
+            })),
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const settingsSync = require('@/services/settingsSyncService');
+        const p1 = settingsSync.performSettingsSync('a'.repeat(32), { force: true });
+        await sync1Started;
+
+        // Logout + new login while epoch 1 sync is still in flight
+        authEpoch = 2;
+        const p2 = settingsSync.performSettingsSync('a'.repeat(32), { force: true });
+        await sync2Started;
+        // Queue a follow-up push in epoch 2
+        const p2FollowUp = settingsSync.performSettingsSync('a'.repeat(32), { pushLocal: true });
+
+        // Stale epoch 1 finishes first: must NOT wipe epoch 2's pendingFollowUpPush
+        resolveSync1({});
+        await p1;
+
+        // Epoch 2 finishes: must trigger the queued follow-up sync (syncCall === 3)
+        resolveSync2({});
+        await Promise.all([p2, p2FollowUp]);
+        await sync3Started;
+        expect(syncCall).toBe(3);
       });
     });
   });

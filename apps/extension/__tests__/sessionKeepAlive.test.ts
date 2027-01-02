@@ -1296,5 +1296,29 @@ describe('Always Stay Logged In — Session Keep-Alive & Circuit Breaker', () =>
       expect(r2.alive).toBe(false);
       expect(meChecks).toBe(1);
     });
+
+    it('ensureMoodleWebSessionAlive checks archive Moodle domain cookies instead of primary moodle.tau.ac.il', async () => {
+      await setMoodleCredentials(null);
+      seedMockCookies([
+        { name: 'MoodleSession', value: 'primary_sess', domain: 'moodle.tau.ac.il', path: '/' },
+      ]);
+      // Mark archive host as recently verified in memory via an initial alive probe
+      let archiveCalls = 0;
+      globalThis.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('archive.moodle.tau.ac.il')) {
+          archiveCalls++;
+          return makeResponse('<html><a href="/login/logout.php?sesskey=sk">Log out</a></html>', { url });
+        }
+        return makeResponse('', { status: 404, url });
+      }) as unknown as typeof fetch;
+
+      await ensureMoodleWebSessionAlive({ baseUrl: 'https://archive.moodle.tau.ac.il' });
+      expect(archiveCalls).toBe(1);
+
+      // Second call within TTL must NOT fast-path using primary moodle.tau.ac.il cookie
+      await ensureMoodleWebSessionAlive({ baseUrl: 'https://archive.moodle.tau.ac.il' });
+      expect(archiveCalls).toBe(2);
+    });
   });
 });

@@ -1388,5 +1388,73 @@ describe('Always Stay Logged In & In-App Authenticated WebView Viewer', () => {
         }
       });
     });
+
+    it('bails out chained keepMobileSessionsAlive(force) if authSessionEpoch changes while waiting', async () => {
+      await jest.isolateModulesAsync(async () => {
+        let authEpoch = 1;
+        let resolveTouch!: (v: any) => void;
+        const touchMoodleMock = jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveTouch = resolve;
+            })
+        );
+        const prefs = new Map<string, string>();
+
+        jest.doMock('@/services/database', () => ({
+          getPreference: jest.fn((k: string) => (prefs.has(k) ? prefs.get(k)! : null)),
+          setPreference: jest.fn((k: string, v: string) => prefs.set(k, v)),
+          removePreference: jest.fn((k: string) => prefs.delete(k)),
+        }));
+        jest.doMock('@/services/auth', () => ({
+          getAuthSessionEpoch: () => authEpoch,
+          getStoredCredentials: jest.fn(async () => ({
+            username: 'alice',
+            idNumber: '123456782',
+            password: 'secret',
+          })),
+          getStoredSesskey: jest.fn(async () => 'sess'),
+          saveSesskey: jest.fn(async () => {}),
+          saveToken: jest.fn(async () => {}),
+          savePrivateToken: jest.fn(async () => {}),
+          clearCredentials: jest.fn(async () => {}),
+          tryExtractTokenBundleFromUrl: jest.fn(() => null),
+        }));
+        jest.doMock('@/services/nativeBridge', () => ({
+          fetchMoodleMobileTokenViaLaunchNative: jest.fn(),
+          ensurePanoptoSsoNative: jest.fn(async () => ({ ok: true })),
+          flushCookiesNative: jest.fn(async () => true),
+        }));
+        jest.doMock('@/services/settingsSyncService', () => ({
+          getLocalSettingsSnapshot: () => ({
+            ...DEFAULT_MOBILE_SETTINGS,
+            keepSessionsAlive: true,
+            panoptoEnabled: false,
+          }),
+        }));
+        jest.doMock('@tautracker/moodle-client', () => {
+          const actual = jest.requireActual('@tautracker/moodle-client');
+          return {
+            ...actual,
+            touchMoodleWebSession: touchMoodleMock,
+          };
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { keepMobileSessionsAlive } = require('@/services/sessionKeepAlive');
+
+        const p1 = keepMobileSessionsAlive({ target: 'moodle' });
+        const p2 = keepMobileSessionsAlive({ target: 'moodle', force: true });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        authEpoch = 2; // Logout / account switch happens while p1 is awaiting
+        resolveTouch!({ alive: true, sesskey: 'sess', reason: 'touched' });
+
+        const [, r2] = await Promise.all([p1, p2]);
+        expect(r2.skippedReason).toBe('session_changed');
+        expect(touchMoodleMock).toHaveBeenCalledTimes(1);
+      });
+    });
   });
 });

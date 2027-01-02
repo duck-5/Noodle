@@ -66,10 +66,18 @@ let activeForegroundSyncPromise: Promise<SyncResult> | null = null;
 let activeForegroundSyncScope: SyncScope | null = null;
 let activeForegroundSyncPanoptoEnabled: boolean | null = null;
 let activeForegroundSyncFromDate: string | null | undefined = undefined;
+let activeForegroundSyncStartEpoch = 0;
+let activeForegroundSyncStartAuthEpoch = 0;
+let activeForegroundSyncTrackedKey = '';
 let activeForegroundSyncEpoch = 0;
 
 export function invalidateActiveSyncSession(): void {
   activeForegroundSyncEpoch += 1;
+  activeForegroundSyncPromise = null;
+  activeForegroundSyncScope = null;
+  activeForegroundSyncPanoptoEnabled = null;
+  activeForegroundSyncFromDate = undefined;
+  activeForegroundSyncTrackedKey = '';
 }
 
 function getBackgroundModules(): {
@@ -284,6 +292,23 @@ export interface ForegroundSyncExecutionOptions {
   initialToken?: string;
 }
 
+function getSortedTrackedKey(): string {
+  try {
+    const rows = typeof getTrackedCourses === 'function' ? getTrackedCourses() : [];
+    return rows
+      .map((r: unknown) =>
+        typeof r === 'number'
+          ? r
+          : (r as { course_moodle_id?: number; id?: number })?.course_moodle_id
+      )
+      .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+      .sort((a, b) => a - b)
+      .join(',');
+  } catch {
+    return '';
+  }
+}
+
 export async function triggerForegroundSync(
   onProgressState?: (state: SyncProgressState) => void,
   onPartialResult?: (partial: Partial<SyncResult>) => void,
@@ -293,22 +318,30 @@ export async function triggerForegroundSync(
   while (activeForegroundSyncPromise) {
     const snap = typeof getLocalSettingsSnapshot === 'function' ? getLocalSettingsSnapshot() : null;
     const activeScope = activeForegroundSyncScope || 'all';
+    const currentTrackedKey = getSortedTrackedKey();
+    const epochMatches =
+      activeForegroundSyncStartEpoch === activeForegroundSyncEpoch &&
+      activeForegroundSyncStartAuthEpoch === readAuthSessionEpoch();
     const scopeCovers =
       activeScope === scope ||
       (activeScope === 'all' &&
         (scope === 'assignments' || (scope === 'recordings' && Boolean(activeForegroundSyncPanoptoEnabled))));
     const configUnchanged =
-      snap === null ||
-      (activeForegroundSyncPanoptoEnabled === snap.panoptoEnabled &&
-        activeForegroundSyncFromDate === (snap.panoptoSyncFromDate ?? null));
+      (snap === null ||
+        (activeForegroundSyncPanoptoEnabled === snap.panoptoEnabled &&
+          activeForegroundSyncFromDate === (snap.panoptoSyncFromDate ?? null))) &&
+      activeForegroundSyncTrackedKey === currentTrackedKey;
 
-    if (scopeCovers && configUnchanged) {
+    if (epochMatches && scopeCovers && configUnchanged) {
       return await activeForegroundSyncPromise;
     }
     await activeForegroundSyncPromise.catch(() => {});
   }
 
   const snapAtStart = typeof getLocalSettingsSnapshot === 'function' ? getLocalSettingsSnapshot() : null;
+  const startSyncEpoch = activeForegroundSyncEpoch;
+  const startAuthEpoch = readAuthSessionEpoch();
+  const startTrackedKey = getSortedTrackedKey();
   const run = runForegroundSyncInternal(
     onProgressState,
     onPartialResult,
@@ -319,6 +352,9 @@ export async function triggerForegroundSync(
   activeForegroundSyncScope = scope;
   activeForegroundSyncPanoptoEnabled = snapAtStart ? snapAtStart.panoptoEnabled : null;
   activeForegroundSyncFromDate = snapAtStart ? (snapAtStart.panoptoSyncFromDate ?? null) : undefined;
+  activeForegroundSyncStartEpoch = startSyncEpoch;
+  activeForegroundSyncStartAuthEpoch = startAuthEpoch;
+  activeForegroundSyncTrackedKey = startTrackedKey;
   try {
     return await run;
   } finally {
@@ -327,6 +363,7 @@ export async function triggerForegroundSync(
       activeForegroundSyncScope = null;
       activeForegroundSyncPanoptoEnabled = null;
       activeForegroundSyncFromDate = undefined;
+      activeForegroundSyncTrackedKey = '';
     }
   }
 }

@@ -399,14 +399,19 @@ async function persistSettingsPatch(
   }
 
   if (!skipSync) {
-    // Only update timestamps for keys whose value actually changed (skip machine-local keys)
+    // Only update timestamps for keys whose normalized value actually changed (skip machine-local keys)
     const timestamps = await getSettingsTimestamps();
     const now = Date.now();
     let changed = false;
-    for (const [key, val] of Object.entries(patch)) {
+    const keysToCheck = new Set<string>(Object.keys(patch));
+    if (merged.watchedRecordingsAt !== undefined) {
+      keysToCheck.add('watchedRecordingsAt');
+    }
+    for (const key of keysToCheck) {
       if (key === 'keepSessionsAlive') continue;
       const prevVal = (current as unknown as Record<string, unknown>)[key];
-      if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
+      const nextVal = (merged as unknown as Record<string, unknown>)[key];
+      if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
         timestamps[key] = now;
         changed = true;
       }

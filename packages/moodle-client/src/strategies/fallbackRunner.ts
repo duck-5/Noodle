@@ -40,6 +40,10 @@ export async function executeWithFallback<T>(
         continue;
       }
 
+      if (err && typeof err === 'object' && (err as { noFallback?: boolean }).noFallback) {
+        throw err;
+      }
+
       // Rate-limited token reset
       if (
         strategy.name === 'REST' &&
@@ -52,27 +56,25 @@ export async function executeWithFallback<T>(
           if (devMode) {
             console.log(`[MoodleClient] REST token expired/invalid. Attempting to automatically refresh token via scraper...`);
           }
-          let createdRefreshPromise: Promise<string | null> | undefined;
-          createdRefreshPromise = (async () => {
-            try {
-              for (const s of strategies) {
-                if (s.getMobileToken) {
-                  try {
-                    const t = await s.getMobileToken();
-                    return t;
-                  } catch (tokenErr) {
-                    if (devMode) console.warn(`[MoodleClient] Failed to refresh token via '${s.name}':`, tokenErr);
-                  }
+          const createdRefreshPromise = (async () => {
+            for (const s of strategies) {
+              if (s.getMobileToken) {
+                try {
+                  const t = await s.getMobileToken();
+                  return t;
+                } catch (tokenErr) {
+                  if (devMode) console.warn(`[MoodleClient] Failed to refresh token via '${s.name}':`, tokenErr);
                 }
               }
-              return null;
-            } finally {
-              if (tokenRefreshPromise === createdRefreshPromise) {
-                tokenRefreshPromise = null;
-              }
             }
+            return null;
           })();
-          tokenRefreshPromise = createdRefreshPromise;
+          const trackedRefreshPromise = createdRefreshPromise.finally(() => {
+            if (tokenRefreshPromise === trackedRefreshPromise) {
+              tokenRefreshPromise = null;
+            }
+          });
+          tokenRefreshPromise = trackedRefreshPromise;
         } else {
           if (devMode) {
             console.log(`[MoodleClient] Waiting for in-progress token refresh...`);

@@ -496,7 +496,7 @@ export async function runSync(
   let nextOrderIndex = 0;
   const gradesByCmid = new Map<number, RawGradeItem>();
   const gradesByCourseCmid = new Map<string, RawGradeItem>();
-  const moduleCompletionMap = new Map<number, { completion?: number; completiondata?: any }>();
+  const moduleCompletionMap = new Map<string, { completion?: number; completiondata?: any }>();
   const isBrowserEnv = isBrowserEnvironment();
 
   if (runGlobalFetch) {
@@ -513,7 +513,7 @@ export async function runSync(
                   (assign.cmid && a.cmid && a.cmid === assign.cmid && a.course === courseObj.id)
               );
               if (!alreadyHas) {
-                rawAssignments.push(assign);
+                rawAssignments.push(assign.course ? assign : { ...assign, course: courseObj.id });
                 const uid = `assign:${assign.id}`;
                 if (!rawOrderMap.has(uid)) {
                   rawOrderMap.set(uid, nextOrderIndex++);
@@ -607,37 +607,42 @@ export async function runSync(
   ]);
     progress.setGlobalQueriesDone('Global activities and grades loaded.');
   }
-  const cmidToSectionMap = new Map<number, string>();
-  const cmidToSectionIdMap = new Map<number, number>();
-  const lockedCmids = new Set<number>();
+  const cmidToSectionMap = new Map<string, string>();
+  const cmidToSectionIdMap = new Map<string, number>();
+  const lockedCmids = new Set<string>();
   const lockedActivityUids = new Set<string>();
+  const cachedAssignByUid = new Map<string, Assignment>();
   if (!runStage1Courses && runStage2Activities && Array.isArray(options?.cachedAssignments)) {
     for (const cachedAssign of options.cachedAssignments) {
       const uid = cachedAssign.uid || `${cachedAssign.activityType || 'assign'}:${cachedAssign.id}`;
-      if (cachedAssign.isHidden) {
+      if (!cachedAssignByUid.has(uid)) {
+        cachedAssignByUid.set(uid, cachedAssign);
+      }
+      if (cachedAssign.isHidden && !cachedAssign.isLateSubmissionBox) {
         lockedActivityUids.add(uid);
       }
       if (cachedAssign.cmid) {
         const cmidNum = Number(cachedAssign.cmid);
-        if (cachedAssign.sectionName && !cmidToSectionMap.has(cmidNum)) {
-          cmidToSectionMap.set(cmidNum, cachedAssign.sectionName);
+        const scopedCmidKey = `${cachedAssign.courseId}:${cmidNum}`;
+        if (cachedAssign.sectionName && !cmidToSectionMap.has(scopedCmidKey)) {
+          cmidToSectionMap.set(scopedCmidKey, cachedAssign.sectionName);
         }
         if (
           typeof cachedAssign.sectionId === 'number' &&
-          !cmidToSectionIdMap.has(cmidNum)
+          !cmidToSectionIdMap.has(scopedCmidKey)
         ) {
-          cmidToSectionIdMap.set(cmidNum, cachedAssign.sectionId);
+          cmidToSectionIdMap.set(scopedCmidKey, cachedAssign.sectionId);
         }
-        if (cachedAssign.isHidden) {
-          lockedCmids.add(cmidNum);
+        if (cachedAssign.isHidden && !cachedAssign.isLateSubmissionBox) {
+          lockedCmids.add(scopedCmidKey);
         }
         if (
           (cachedAssign.completionTracking !== undefined ||
             cachedAssign.requiresManualCompletion !== undefined ||
             cachedAssign.isManualCompletionDone !== undefined) &&
-          !moduleCompletionMap.has(cmidNum)
+          !moduleCompletionMap.has(scopedCmidKey)
         ) {
-          moduleCompletionMap.set(cmidNum, {
+          moduleCompletionMap.set(scopedCmidKey, {
             completion:
               cachedAssign.completionTracking ??
               (cachedAssign.requiresManualCompletion ? 1 : undefined),
@@ -687,11 +692,12 @@ export async function runSync(
     let submittedFiles: Attachment[] | undefined = undefined;
 
     const uid = `assign:${assign.id}`;
+    const assignScopedCmidKey = `${assign.course}:${Number(assign.cmid)}`;
     let isLocked =
       assign.uservisible === false ||
       (assign.visible === 0 && assign.uservisible !== true) ||
       (assign.uservisible !== true && Boolean(assign.availabilityinfo && String(assign.availabilityinfo).trim().length > 0)) ||
-      (Boolean(assign.cmid) && lockedCmids.has(Number(assign.cmid))) ||
+      (Boolean(assign.cmid) && lockedCmids.has(assignScopedCmidKey)) ||
       lockedActivityUids.has(uid);
 
     if (!isLocked) {
@@ -732,7 +738,7 @@ export async function runSync(
     }
 
     const assignCmid = assign.cmid;
-    const completionInfo = moduleCompletionMap.get(assignCmid);
+    const completionInfo = moduleCompletionMap.get(`${assign.course}:${assignCmid}`);
     const effectiveCompletion = completionInfo?.completion ?? assign.completion;
     const effectiveCompletionData = completionInfo?.completiondata ?? assign.completiondata;
     const requiresManualCompletion = effectiveCompletion === 1;
@@ -813,7 +819,7 @@ export async function runSync(
       : 0;
     const assignSubmittedAtIso = assignSubmittedAtTs > 0
       ? new Date(assignSubmittedAtTs * 1000).toISOString()
-      : null;
+      : (status === 'Submitted' ? cachedAssignByUid.get(uid)?.submittedAt ?? null : null);
     const assignGradedAt =
       gradeInfo && !gradeInfo.gradeishidden && typeof gradeInfo.gradedategraded === 'number' && gradeInfo.gradedategraded > 0
         ? gradeInfo.gradedategraded
@@ -857,8 +863,8 @@ export async function runSync(
       grade,
       gradeMax,
       attachments,
-      sectionId: cmidToSectionIdMap.get(Number(assign.cmid)),
-      sectionName: sectionName || cmidToSectionMap.get(Number(assign.cmid)),
+      sectionId: cmidToSectionIdMap.get(assignScopedCmidKey),
+      sectionName: sectionName || cmidToSectionMap.get(assignScopedCmidKey),
       activityType: 'assign',
       uid: `assign:${assign.id}`,
       requiresManualCompletion,
@@ -882,11 +888,12 @@ export async function runSync(
     if (quiz.id) seenProcessedQuizKeys.add(`id:${quiz.course}:${quiz.id}`);
 
     const uid = `quiz:${quiz.id}`;
+    const quizScopedCmidKey = `${quiz.course}:${Number(quiz.coursemodule)}`;
     let isLocked =
       quiz.uservisible === false ||
       (quiz.visible === 0 && quiz.uservisible !== true) ||
       (quiz.uservisible !== true && Boolean(quiz.availabilityinfo && String(quiz.availabilityinfo).trim().length > 0)) ||
-      (Boolean(quiz.coursemodule) && lockedCmids.has(Number(quiz.coursemodule))) ||
+      (Boolean(quiz.coursemodule) && lockedCmids.has(quizScopedCmidKey)) ||
       lockedActivityUids.has(uid);
 
     let hasFinished = false;
@@ -915,7 +922,7 @@ export async function runSync(
     }
 
     const cmid = quiz.coursemodule;
-    const completionInfo = moduleCompletionMap.get(cmid);
+    const completionInfo = moduleCompletionMap.get(`${quiz.course}:${cmid}`);
     const effectiveCompletion = completionInfo?.completion ?? quiz.completion;
     const effectiveCompletionData = completionInfo?.completiondata ?? quiz.completiondata;
     const requiresManualCompletion = effectiveCompletion === 1;
@@ -973,7 +980,7 @@ export async function runSync(
       : 0;
     const quizSubmittedAtIso = quizSubmittedAtTs > 0
       ? new Date(quizSubmittedAtTs * 1000).toISOString()
-      : null;
+      : (status === 'Submitted' ? cachedAssignByUid.get(uid)?.submittedAt ?? null : null);
     const quizGradedAt =
       gradeInfo && !gradeInfo.gradeishidden && typeof gradeInfo.gradedategraded === 'number' && gradeInfo.gradedategraded > 0
         ? gradeInfo.gradedategraded
@@ -998,8 +1005,8 @@ export async function runSync(
       gradeMax,
       feedback,
       isBonus: isBonus || undefined,
-      sectionId: cmidToSectionIdMap.get(Number(quiz.coursemodule)),
-      sectionName: sectionName || cmidToSectionMap.get(Number(quiz.coursemodule)),
+      sectionId: cmidToSectionIdMap.get(quizScopedCmidKey),
+      sectionName: sectionName || cmidToSectionMap.get(quizScopedCmidKey),
       activityType: 'quiz',
       uid: `quiz:${quiz.id}`,
       timeLimitSeconds: quiz.timelimit > 0 ? quiz.timelimit : undefined,
@@ -1274,14 +1281,15 @@ export async function runSync(
           }
 
           if (modname === 'quiz') {
-            cmidToSectionMap.set(module.id, sectionName);
-            cmidToSectionIdMap.set(module.id, section.id);
+            const scopedModuleKey = `${courseId}:${module.id}`;
+            cmidToSectionMap.set(scopedModuleKey, sectionName);
+            cmidToSectionIdMap.set(scopedModuleKey, section.id);
             const moduleLocked = isCourseModuleLocked(module, section, formatState);
             if (moduleLocked) {
-              lockedCmids.add(module.id);
+              lockedCmids.add(scopedModuleKey);
             }
             if (module.completion !== undefined || module.completiondata) {
-              moduleCompletionMap.set(module.id, {
+              moduleCompletionMap.set(scopedModuleKey, {
                 completion: module.completion,
                 completiondata: module.completiondata,
               });
@@ -1339,14 +1347,15 @@ export async function runSync(
           }
 
           if (modname === 'assign') {
-            cmidToSectionMap.set(module.id, sectionName);
-            cmidToSectionIdMap.set(module.id, section.id);
+            const scopedModuleKey = `${courseId}:${module.id}`;
+            cmidToSectionMap.set(scopedModuleKey, sectionName);
+            cmidToSectionIdMap.set(scopedModuleKey, section.id);
             const moduleLocked = isCourseModuleLocked(module, section, formatState);
             if (moduleLocked) {
-              lockedCmids.add(module.id);
+              lockedCmids.add(scopedModuleKey);
             }
             if (module.completion !== undefined || module.completiondata) {
-              moduleCompletionMap.set(module.id, {
+              moduleCompletionMap.set(scopedModuleKey, {
                 completion: module.completion,
                 completiondata: module.completiondata,
               });
@@ -1764,7 +1773,7 @@ export async function runSync(
     // Sync sectionName for known assignments in case contents finished after assignment processed
     for (const assign of assignments) {
       if (!assign.sectionName) {
-        const secName = cmidToSectionMap.get(Number(assign.cmid));
+        const secName = cmidToSectionMap.get(`${assign.courseId}:${Number(assign.cmid)}`);
         if (secName) assign.sectionName = secName;
       }
     }

@@ -7,6 +7,7 @@ import {
   FirefoxDownloadsProvider,
   LocalFsDownloadAuthError,
   LocalFsDownloadOversizedError,
+  resetFirefoxVerifiedDownloadIdsForTest,
 } from '../src/services/fs/FirefoxDownloadsProvider.js';
 import {
   getLocalFsManifest,
@@ -28,6 +29,7 @@ describe('FirefoxDownloadsProvider', () => {
 
   beforeEach(async () => {
     resetAllExtensionMocks('firefox');
+    resetFirefoxVerifiedDownloadIdsForTest();
     await setLocalFsConfig({ enabled: true, rootLabel: 'Noodle' });
     provider = new FirefoxDownloadsProvider();
   });
@@ -685,6 +687,30 @@ describe('FirefoxDownloadsProvider', () => {
         )
       );
       expect(textSpy).not.toHaveBeenCalled();
+    });
+
+    it('shares warmVerifiedIds across FirefoxDownloadsProvider instances for synchronous openLocalFile', async () => {
+      seedMockDownloads([
+        {
+          id: 410,
+          state: 'complete',
+          exists: true,
+          filename: '/home/u/Downloads/Noodle/CourseA/notes.pdf',
+        },
+      ]);
+      const record = {
+        moodleFileId: 'res:1:410:notes.pdf',
+        relativePath: 'CourseA/notes.pdf',
+        lastModified: 100,
+        downloadId: 410,
+      };
+      await provider.warmVerifiedIds({ files: { [record.moodleFileId]: record } });
+
+      const searchSpy = jest.spyOn(browser.downloads, 'search');
+      const secondInstance = new FirefoxDownloadsProvider();
+      const opened = await secondInstance.openLocalFile(record);
+      expect(opened).toBe(true);
+      expect(searchSpy).not.toHaveBeenCalled();
     });
   });
 });

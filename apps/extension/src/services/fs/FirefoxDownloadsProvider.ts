@@ -108,9 +108,14 @@ export function findBestMatchingDownload(
   return exactMatch;
 }
 
+const verifiedDownloadIds = new Map<string, number>();
+
+export function resetFirefoxVerifiedDownloadIdsForTest(): void {
+  verifiedDownloadIds.clear();
+}
+
 export class FirefoxDownloadsProvider implements FileSystemProvider {
   public readonly backendType = 'downloads' as const;
-  private verifiedDownloadIds = new Map<string, number>();
 
   public async warmVerifiedIds(manifest: { files?: Record<string, SyncedFileRecord> }): Promise<void> {
     if (typeof browser.downloads?.search !== 'function' || !manifest?.files) {
@@ -129,7 +134,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
       }
       for (const [moodleFileId, rec] of Object.entries(manifest.files)) {
         if (typeof rec?.downloadId !== 'number') {
-          this.verifiedDownloadIds.delete(moodleFileId);
+          verifiedDownloadIds.delete(moodleFileId);
           continue;
         }
         const item = byId.get(rec.downloadId);
@@ -139,9 +144,9 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           item.exists === true &&
           doesDownloadMatchPath(item, rootSubfolder, rec.relativePath)
         ) {
-          this.verifiedDownloadIds.set(moodleFileId, rec.downloadId);
+          verifiedDownloadIds.set(moodleFileId, rec.downloadId);
         } else {
-          this.verifiedDownloadIds.delete(moodleFileId);
+          verifiedDownloadIds.delete(moodleFileId);
         }
       }
     } catch {
@@ -212,7 +217,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           currentItem.exists === true &&
           doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
         ) {
-          this.verifiedDownloadIds.set(moodleFileId, rec.downloadId!);
+          verifiedDownloadIds.set(moodleFileId, rec.downloadId!);
           continue;
         }
 
@@ -223,7 +228,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
             downloadId: match.id,
             origin: rec.origin === 'scan' ? 'download' : (rec.origin || 'download'),
           };
-          this.verifiedDownloadIds.set(moodleFileId, match.id);
+          verifiedDownloadIds.set(moodleFileId, match.id);
           repaired++;
           continue;
         }
@@ -234,13 +239,13 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
           currentItem.exists === false &&
           doesDownloadMatchPath(currentItem, rootSubfolder, rec.relativePath)
         ) {
-          this.verifiedDownloadIds.delete(moodleFileId);
+          verifiedDownloadIds.delete(moodleFileId);
           confirmedMissingIds.push(moodleFileId);
           continue;
         }
 
         // Download ID was purged from Firefox history (or never completed) -> strip dead badge ID
-        this.verifiedDownloadIds.delete(moodleFileId);
+        verifiedDownloadIds.delete(moodleFileId);
         if (typeof rec.downloadId === 'number') {
           const updated = { ...rec };
           delete updated.downloadId;
@@ -277,7 +282,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         return null;
       }
       if (record.moodleFileId) {
-        this.verifiedDownloadIds.set(record.moodleFileId, match.id);
+        verifiedDownloadIds.set(record.moodleFileId, match.id);
         const manifest = await getLocalFsManifest();
         const existing = manifest.files[record.moodleFileId];
         if (existing) {
@@ -651,7 +656,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
             : record.size;
 
       if (record.moodleFileId) {
-        this.verifiedDownloadIds.set(record.moodleFileId, targetDownloadId);
+        verifiedDownloadIds.set(record.moodleFileId, targetDownloadId);
       }
 
       return {
@@ -771,12 +776,12 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         doesDownloadMatchPath(item, rootSubfolder, record.relativePath)
       ) {
         if (record.moodleFileId) {
-          this.verifiedDownloadIds.set(record.moodleFileId, record.downloadId);
+          verifiedDownloadIds.set(record.moodleFileId, record.downloadId);
         }
         return record.downloadId;
       }
       if (record.moodleFileId) {
-        this.verifiedDownloadIds.delete(record.moodleFileId);
+        verifiedDownloadIds.delete(record.moodleFileId);
       }
       return null;
     } catch {
@@ -795,13 +800,13 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
     if (
       typeof record.downloadId === 'number' &&
       record.moodleFileId &&
-      this.verifiedDownloadIds.get(record.moodleFileId) === record.downloadId
+      verifiedDownloadIds.get(record.moodleFileId) === record.downloadId
     ) {
       try {
         await downloadsApi.open(record.downloadId);
         return true;
       } catch (err) {
-        this.verifiedDownloadIds.delete(record.moodleFileId);
+        verifiedDownloadIds.delete(record.moodleFileId);
         console.warn('[LocalFS][Firefox] downloads.open failed for pre-verified ID, re-verifying:', err);
       }
     }
@@ -813,7 +818,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         return true;
       } catch (err) {
         if (record.moodleFileId) {
-          this.verifiedDownloadIds.delete(record.moodleFileId);
+          verifiedDownloadIds.delete(record.moodleFileId);
         }
         console.warn('[LocalFS][Firefox] downloads.open failed for verified ID, searching by filename:', err);
       }
@@ -827,7 +832,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         return true;
       } catch (retryErr) {
         if (record.moodleFileId) {
-          this.verifiedDownloadIds.delete(record.moodleFileId);
+          verifiedDownloadIds.delete(record.moodleFileId);
         }
         console.warn('[LocalFS][Firefox] downloads.open retry with healed ID failed:', retryErr);
       }
@@ -868,7 +873,7 @@ export class FirefoxDownloadsProvider implements FileSystemProvider {
         }
         if (match.fileSize === 0) continue;
 
-        this.verifiedDownloadIds.set(candidate.moodleFileId, match.id);
+        verifiedDownloadIds.set(candidate.moodleFileId, match.id);
         adopted[candidate.moodleFileId] = {
           moodleFileId: candidate.moodleFileId,
           relativePath: sanitizeRelativePath(candidate.relativePath),

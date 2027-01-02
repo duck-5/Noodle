@@ -545,6 +545,9 @@ export class RestMoodleStrategy implements IMoodleStrategy {
       return JSON.parse(cleanJson);
     } catch (parseErr) {
       console.warn('[RestMoodleStrategy] Malformed JSON in NOODLE_SYNC_DATA calendar event:', parseErr);
+      if (parseErr && typeof parseErr === 'object') {
+        (parseErr as Error & { noFallback?: boolean }).noFallback = true;
+      }
       throw parseErr;
     }
   }

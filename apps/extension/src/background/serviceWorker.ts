@@ -124,9 +124,9 @@ async function notifyCredentialsInvalidated(): Promise<void> {
   }
 }
 
-async function hasMoodleSessionCookie(): Promise<boolean> {
+async function hasMoodleSessionCookie(domain = 'moodle.tau.ac.il'): Promise<boolean> {
   try {
-    const cookies = await browser.cookies.getAll({ domain: 'moodle.tau.ac.il' });
+    const cookies = await browser.cookies.getAll({ domain });
     const nowSec = Date.now() / 1000;
     return cookies.some(
       (c) =>
@@ -221,9 +221,17 @@ export async function ensureMoodleWebSessionAlive(options?: {
     const epoch = sessionEpoch;
     const isPrimaryMoodle = cleanBase === 'https://moodle.tau.ac.il';
 
+    const moodleHost = (() => {
+      try {
+        return new URL(cleanBase).hostname || 'moodle.tau.ac.il';
+      } catch {
+        return 'moodle.tau.ac.il';
+      }
+    })();
+
     const [state, hasCookie] = await Promise.all([
       getSessionKeepAliveState(),
-      hasMoodleSessionCookie(),
+      hasMoodleSessionCookie(moodleHost),
     ]);
 
     const lastVerifiedAt = isPrimaryMoodle
@@ -644,7 +652,9 @@ async function ensureAuthAndOpenUrl(
   if ((targetKind === 'moodle' || targetKind === 'panopto') && keepAliveEnabled) {
     const shouldCheck =
       hasCreds ||
-      (targetKind === 'moodle' ? await hasMoodleSessionCookie() : await hasPanoptoAuthCookie());
+      (targetKind === 'moodle'
+        ? await hasMoodleSessionCookie(parsedUrl.hostname || 'moodle.tau.ac.il')
+        : await hasPanoptoAuthCookie());
 
     if (shouldCheck) {
       let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -1506,6 +1516,7 @@ export async function clearUserSession(): Promise<void> {
       coursesPanoptoMap: {},
       coursesPanoptoStaff: {},
       watchedRecordings: [],
+      watchedRecordingsAt: {},
       hiddenRecordings: [],
     },
     true
@@ -1723,6 +1734,20 @@ export async function performSettingsSync(): Promise<void> {
     const timestampsChanged = newTimestampsJson !== latestTimestampsJson;
 
     const currentSettingsForDiff = await getSettings();
+    const activeWatchedForPrune =
+      (newSettings.watchedRecordings as string[] | undefined) ??
+      currentSettingsForDiff.watchedRecordings;
+    if (newSettings.watchedRecordingsAt !== undefined) {
+      newSettings.watchedRecordingsAt = pruneWatchedRecordingsAt(
+        newSettings.watchedRecordingsAt,
+        Date.now(),
+        90,
+        activeWatchedForPrune
+      );
+    }
+    if (newSettings.relativeProgressDays !== undefined) {
+      newSettings.relativeProgressDays = clampRelativeProgressDays(newSettings.relativeProgressDays);
+    }
     const changedSettings: Partial<ExtensionSettings> = {};
     const changedSettingsRec = changedSettings as Record<string, unknown>;
     for (const [k, v] of Object.entries(newSettings)) {
@@ -2247,7 +2272,7 @@ export async function performBackgroundSync(isManual = false, scope: SyncScope =
     browser.runtime
       .sendMessage({
         type: 'SYNC_COMPLETE',
-        ...(isStale ? {} : { result }),
+        ...(isStale ? { stale: true } : { result }),
         error: syncErrMessage,
       })
       .catch(() => { });

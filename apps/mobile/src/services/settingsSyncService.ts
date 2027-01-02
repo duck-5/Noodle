@@ -940,15 +940,16 @@ async function executeSettingsSyncNow(providedToken?: string): Promise<boolean> 
       console.error('[Mobile Sync] Failed to sync settings:', e);
       return false;
     } finally {
-      if (run && inFlightSettingsSync === run) {
+      const wasActive = Boolean(run && inFlightSettingsSync === run);
+      if (wasActive) {
         inFlightSettingsSync = null;
-      }
-      const sameEpoch = readAuthSessionEpoch() === currentEpoch;
-      if (pendingFollowUpPush && sameEpoch) {
-        pendingFollowUpPush = false;
-        performSettingsSync(providedToken, { pushLocal: true }).catch(() => {});
-      } else if (!sameEpoch) {
-        pendingFollowUpPush = false;
+        const sameEpoch = readAuthSessionEpoch() === currentEpoch;
+        if (pendingFollowUpPush && sameEpoch) {
+          pendingFollowUpPush = false;
+          performSettingsSync(providedToken, { pushLocal: true }).catch(() => {});
+        } else if (!sameEpoch) {
+          pendingFollowUpPush = false;
+        }
       }
     }
   })();
@@ -1013,6 +1014,7 @@ export async function performSettingsSync(
     clearTimeout(pendingDebounceTimer);
   }
 
+  const debounceEpoch = currentEpoch;
   pendingDebounceTimer = setTimeout(() => {
     pendingDebounceTimer = null;
     const resolvers = pendingDebounceResolvers;
@@ -1020,6 +1022,10 @@ export async function performSettingsSync(
     pendingDebouncePromise = null;
     const latestToken = pendingDebounceToken;
     pendingDebounceToken = undefined;
+    if (readAuthSessionEpoch() !== debounceEpoch) {
+      for (const r of resolvers) r(false);
+      return;
+    }
     executeSettingsSyncNow(latestToken)
       .then((res) => {
         for (const r of resolvers) r(res);

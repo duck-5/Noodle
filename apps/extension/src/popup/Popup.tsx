@@ -16,13 +16,14 @@ import {
   collapseRecurringMeetings,
   doesRecordingMatchStaffEntries,
   isPanoptoRecordingOnOrAfterDate,
+  pruneWatchedRecordingsAt,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
   getCachedSyncResult,
   getTrackedCourseIds,
   getSettings,
-  setSettings as saveSettings,
+  updateSettings,
   getLocalFsConfig,
   getLocalFsStatus,
   DEFAULT_LOCAL_FS_CONFIG,
@@ -166,10 +167,16 @@ export default function Popup() {
   const handleMarkRecordingWatched = async (e: React.MouseEvent, recordingId: string) => {
     e.stopPropagation();
     if (!settings || !recordingId) return;
-    const watched = Array.from(new Set([...(settings.watchedRecordings || []), recordingId]));
-    const updated = { ...settings, watchedRecordings: watched };
+    const updated = await updateSettings((latestSettings) => {
+      const watched = Array.from(new Set([...(latestSettings.watchedRecordings || []), recordingId]));
+      const nextWatchedAt: Record<string, number> = {
+        ...(latestSettings.watchedRecordingsAt || {}),
+        [recordingId]: Math.floor(Date.now() / 1000),
+      };
+      const prunedWatchedAt = pruneWatchedRecordingsAt(nextWatchedAt, Date.now(), 90, watched);
+      return { watchedRecordings: watched, watchedRecordingsAt: prunedWatchedAt };
+    });
     setSettingsState(updated);
-    await saveSettings({ watchedRecordings: watched });
     // The popup may close before the debounced settings broadcast fires; push to Moodle now.
     sendMessageToBackground({ type: 'SYNC_SETTINGS' }).catch(() => { });
   };

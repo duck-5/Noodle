@@ -1,5 +1,10 @@
 import { Assignment, CourseGradeSummary, PanoptoRecording } from './types.js';
-import { isActivityCompleted, isActivityHidden, isMoodleActivitySubmitted } from './activityState.js';
+import {
+  isActivityCompleted,
+  isActivityHidden,
+  isMoodleActivitySubmitted,
+  matchesActivityIdentifier,
+} from './activityState.js';
 import { isAdministrativeCourse } from './courseGrouping.js';
 import { clampRelativeProgressDays } from './settingsSync.js';
 
@@ -295,10 +300,17 @@ export function calculateRelativeProgress(options: RelativeProgressOptions): Rel
   const visibleAssignments = (options.assignments || []).filter(
     (a) => !isActivityHidden(a, options.hiddenAssignments)
   );
-  const isDoneAssign = (a: Assignment) =>
-    a.isCompleted !== undefined
+  const isDoneAssign = (a: Assignment) => {
+    if ((options.uncompletedAssignments || []).some((id) => matchesActivityIdentifier(id, a))) {
+      return false;
+    }
+    if ((options.completedAssignments || []).some((id) => matchesActivityIdentifier(id, a))) {
+      return true;
+    }
+    return a.isCompleted !== undefined
       ? Boolean(a.isCompleted)
       : isActivityCompleted(a, options.completedAssignments, options.uncompletedAssignments);
+  };
 
   const semAssignDone = visibleAssignments.filter(isDoneAssign).length;
   const relAssigns = visibleAssignments.filter((a) => isAssignmentInSymmetricWindow(a, windowDays, nowMs));
@@ -371,10 +383,17 @@ export function computeDashboardStatistics(options: DashboardStatisticsOptions):
   const visibleAssignments = (options.assignments || []).filter(
     (a) => !isActivityHidden(a, options.hiddenAssignments)
   );
-  const isDoneAssign = (a: Assignment) =>
-    a.isCompleted !== undefined
+  const isDoneAssign = (a: Assignment) => {
+    if ((options.uncompletedAssignments || []).some((id) => matchesActivityIdentifier(id, a))) {
+      return false;
+    }
+    if ((options.completedAssignments || []).some((id) => matchesActivityIdentifier(id, a))) {
+      return true;
+    }
+    return a.isCompleted !== undefined
       ? Boolean(a.isCompleted)
       : isActivityCompleted(a, options.completedAssignments, options.uncompletedAssignments);
+  };
 
   const visibleRecordings = panoptoEnabled
     ? (options.recordings || []).filter((r) => Boolean(r?.id) && !hiddenRecSet.has(r.id))
@@ -604,13 +623,16 @@ export function computeDashboardStatistics(options: DashboardStatisticsOptions):
   };
 
   // ── 5. Recent Grade Changes ─────────────────────────────────────────────
+  const gradeItemDateByCourseCmid = new Map<string, number>();
   const gradeItemDateByCmid = new Map<number, number>();
   if (options.gradeSummaries) {
     for (const summary of Object.values(options.gradeSummaries)) {
       if (!summary || !Array.isArray(summary.items)) continue;
       for (const item of summary.items) {
         if (item.cmid !== null && typeof item.gradedAt === 'number' && item.gradedAt > 0) {
-          gradeItemDateByCmid.set(Number(item.cmid), item.gradedAt);
+          const cmidNum = Number(item.cmid);
+          gradeItemDateByCourseCmid.set(`${summary.courseId}:${cmidNum}`, item.gradedAt);
+          gradeItemDateByCmid.set(cmidNum, item.gradedAt);
         }
       }
     }
@@ -620,6 +642,7 @@ export function computeDashboardStatistics(options: DashboardStatisticsOptions):
   for (const a of visibleAssignments) {
     if (
       options.excludedCourseIds?.has(a.courseId) ||
+      (a.sourceCourseId !== undefined && options.excludedCourseIds?.has(a.sourceCourseId)) ||
       isAdministrativeCourse({ courseId: String(a.courseId), fullname: a.courseName, shortname: a.courseName })
     ) {
       continue;
@@ -640,7 +663,10 @@ export function computeDashboardStatistics(options: DashboardStatisticsOptions):
     const gradedAtSec =
       typeof a.gradedAt === 'number' && a.gradedAt > 0
         ? a.gradedAt
-        : gradeItemDateByCmid.get(Number(a.cmid)) ?? null;
+        : gradeItemDateByCourseCmid.get(`${a.sourceCourseId ?? a.courseId}:${Number(a.cmid)}`) ??
+          gradeItemDateByCourseCmid.get(`${a.courseId}:${Number(a.cmid)}`) ??
+          gradeItemDateByCmid.get(Number(a.cmid)) ??
+          null;
     const timestampMs =
       (gradedAtSec ? gradedAtSec * 1000 : null) ??
       parseIsoMs(a.submittedAt) ??

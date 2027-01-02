@@ -1457,6 +1457,12 @@ export default function App() {
         }
       }
       if (msg.type === 'SYNC_COMPLETE') {
+        if (msg.stale) {
+          clearSyncTimeouts();
+          setIsSyncing(false);
+          setLoading(false);
+          return;
+        }
         if (!msg.result && msg.error) {
           clearSyncTimeouts();
           setIsSyncing(false);
@@ -1792,6 +1798,11 @@ export default function App() {
       if (agg.gradeSummary) {
         gradeSummaries[u.id] = agg.gradeSummary;
       }
+      for (const s of u.subCourses) {
+        if (s.courseId !== u.id) {
+          delete gradeSummaries[s.courseId];
+        }
+      }
       if (Object.keys(baseStaffMap).length > 0) {
         const combinedStaff: CourseStaffMember[] = [];
         const seenNames = new Set<string>();
@@ -1844,6 +1855,25 @@ export default function App() {
       ...(Object.keys(courseStaff).length > 0 ? { courseStaff } : {}),
     };
   }, [syncResult, cachedCourseStaff, groupedCoursesResult, trackedCourseIds, settings?.coursesPanoptoStaff, settings?.panoptoSyncFromDate]);
+
+  // Effective tracked course IDs aligned with mergedSyncView (unified parent replaces absorbed child sub-courses)
+  const effectiveTrackedCourseIds = useMemo(() => {
+    const trackedSet = new Set(trackedCourseIds);
+    const absorbedChildIds = new Set<number>();
+    for (const u of groupedCoursesResult.academicCourses) {
+      const trackedSubs = u.subCourses.filter((s) => trackedSet.has(s.courseId));
+      if (u.subCourses.length > 1 && trackedSubs.length > 1) {
+        trackedSet.add(u.id);
+        for (const s of trackedSubs) {
+          if (s.courseId !== u.id) absorbedChildIds.add(s.courseId);
+        }
+      }
+    }
+    for (const id of absorbedChildIds) {
+      trackedSet.delete(id);
+    }
+    return Array.from(trackedSet);
+  }, [trackedCourseIds, groupedCoursesResult]);
 
   const assignmentsList = useMemo(() => {
     const rawAssignments = (mergedSyncView || syncResult)?.assignments || [];
@@ -4461,7 +4491,7 @@ export default function App() {
                     onSetCourseMeetingsVisibility={handleSetCourseMeetingsVisibility}
                     showHiddenZoomCourseIds={showHiddenZoomCourseIds}
                     onToggleShowHiddenZoom={handleToggleShowHiddenZoom}
-                    trackedCourseIds={trackedCourseIds}
+                    trackedCourseIds={effectiveTrackedCourseIds}
                     enrolledCourses={availableCourses}
                     onUpdateColor={handleUpdateCourseColor}
                     onUpdateCustomName={handleUpdateCourseCustomName}
@@ -4513,8 +4543,7 @@ export default function App() {
                     }}
                     onUpdateSemesterProgressMode={async (mode) => {
                       if (!settings) return;
-                      const updated = { ...settings, semesterProgressMode: mode };
-                      setSettingsState(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, semesterProgressMode: mode } : prev));
                       await setSettings({ semesterProgressMode: mode });
                     }}
                     excludedGpaCourseIds={excludedGpaCourseIds}
@@ -4542,7 +4571,7 @@ export default function App() {
                   <AssignmentsTab
                     assignments={assignmentsList}
                     recordings={recordingsList}
-                    trackedCourseIds={trackedCourseIds}
+                    trackedCourseIds={effectiveTrackedCourseIds}
                     files={filesList}
                     token={token}
                     getCourseColor={getCourseColor}
@@ -4571,7 +4600,7 @@ export default function App() {
                   <RecordingsTab
                     recordings={recordingsList}
                     assignments={assignmentsList}
-                    trackedCourseIds={trackedCourseIds}
+                    trackedCourseIds={effectiveTrackedCourseIds}
                     enrolledCourses={availableCourses}
                     getCourseColor={getCourseColor}
                     getCourseDisplayName={getCourseDisplayName}
@@ -4644,13 +4673,17 @@ export default function App() {
                 )}
 
                 {selectedCourseId === null && activeTab === 'statistics' && (() => {
-                  const trackedSet = new Set(trackedCourseIds);
+                  const trackedSet = new Set(effectiveTrackedCourseIds);
                   const hiddenRecSet = new Set(settings?.hiddenRecordings || []);
                   const trackedRecordingsForStats = ((mergedSyncView || syncResult)?.recordings || []).filter((r) => {
                     if (!trackedSet.has(r.courseId) || hiddenRecSet.has(r.id)) return false;
                     const configuredStaff =
                       settings?.coursesPanoptoStaff?.[r.courseId] ||
-                      (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.courseId)];
+                      (r.sourceCourseId ? settings?.coursesPanoptoStaff?.[r.sourceCourseId] : undefined) ||
+                      (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.courseId)] ||
+                      (r.sourceCourseId
+                        ? (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.sourceCourseId)]
+                        : undefined);
                     if (Array.isArray(configuredStaff) && configuredStaff.length > 0) {
                       return doesRecordingMatchStaffEntries(r, configuredStaff);
                     }
@@ -4676,8 +4709,7 @@ export default function App() {
                       viewMode={settings?.statisticsViewMode || 'cards'}
                       onUpdateViewMode={async (mode) => {
                         if (!settings) return;
-                        const updated = { ...settings, statisticsViewMode: mode };
-                        setSettingsState(updated);
+                        setSettingsState((prev) => (prev ? { ...prev, statisticsViewMode: mode } : prev));
                         await setSettings({ statisticsViewMode: mode });
                       }}
                       highlightedStatId={highlightedStatId}
@@ -4740,8 +4772,9 @@ export default function App() {
                     onUpdateRelativeProgress={async (enabled: boolean, days: number) => {
                       if (!settings) return;
                       const clampedDays = clampRelativeProgressDays(days);
-                      const updated = { ...settings, relativeProgressEnabled: enabled, relativeProgressDays: clampedDays };
-                      setSettingsState(updated);
+                      setSettingsState((prev) =>
+                        prev ? { ...prev, relativeProgressEnabled: enabled, relativeProgressDays: clampedDays } : prev
+                      );
                       await setSettings({ relativeProgressEnabled: enabled, relativeProgressDays: clampedDays });
                     }}
                     onTogglePanoptoFolderOverride={async (enabled: boolean) => {
@@ -4754,8 +4787,7 @@ export default function App() {
                       setPanoptoJustEnabled(false);
                       const normalizedNext = normalizePanoptoSyncFromDate(nextDate);
                       const prevDate = normalizePanoptoSyncFromDate(settings.panoptoSyncFromDate);
-                      const updated = { ...settings, panoptoSyncFromDate: normalizedNext };
-                      setSettingsState(updated);
+                      setSettingsState((prev) => (prev ? { ...prev, panoptoSyncFromDate: normalizedNext } : prev));
                       await setSettings({ panoptoSyncFromDate: normalizedNext });
 
                       const becameMoreRestrictive =
@@ -4767,8 +4799,10 @@ export default function App() {
                           setSyncResult(updatedResult);
                           await setCachedSyncResult(updatedResult).catch(() => {});
                         }
-                      } else if (normalizedNext !== prevDate && (updated.panoptoEnabled ?? true)) {
-                        handleManualSync(syncResult ? 'recordings' : 'all');
+                      } else if (normalizedNext !== prevDate && (settings.panoptoEnabled ?? true)) {
+                        const hasCachedFolders =
+                          Boolean(syncResult?.discoveredPanoptoFolders && Object.keys(syncResult.discoveredPanoptoFolders).length > 0);
+                        handleManualSync(syncResult && hasCachedFolders ? 'recordings' : 'all');
                       }
                     }}
                     onTogglePanopto={async (enabled: boolean) => {
@@ -6716,7 +6750,11 @@ function DashboardTab({
     if (hiddenRecordingsSet.has(r.id)) return false;
     const configuredStaff =
       settings?.coursesPanoptoStaff?.[r.courseId] ||
-      (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.courseId)];
+      (r.sourceCourseId ? settings?.coursesPanoptoStaff?.[r.sourceCourseId] : undefined) ||
+      (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.courseId)] ||
+      (r.sourceCourseId
+        ? (settings?.coursesPanoptoStaff as Record<string, CoursePanoptoStaffEntry[]> | undefined)?.[String(r.sourceCourseId)]
+        : undefined);
     if (Array.isArray(configuredStaff) && configuredStaff.length > 0) {
       return doesRecordingMatchStaffEntries(r, configuredStaff);
     }
@@ -8908,7 +8946,7 @@ function AssignmentsTab({
                 settings?.assignmentGreenDaysThreshold,
                 settings?.assignmentYellowDaysThreshold,
                 false,
-                a.status
+                a.isCompleted ? a.status : undefined
               );
               const assignUid = a.uid || getActivityUid(a);
               const isCompleted = Boolean(a.isCompleted);
@@ -13824,8 +13862,8 @@ function CourseDetailView({
                   key={assignUid}
                   className="sidebar-assign-card"
                   style={{
-                    borderLeft: lang !== 'he' ? `3px solid ${(a as any).isCompleted || a.status === 'Submitted' ? '#10b981' : '#f59e0b'}` : undefined,
-                    borderRight: lang === 'he' ? `3px solid ${(a as any).isCompleted || a.status === 'Submitted' ? '#10b981' : '#f59e0b'}` : undefined,
+                    borderLeft: lang !== 'he' ? `3px solid ${(a as any).isCompleted ? '#10b981' : '#f59e0b'}` : undefined,
+                    borderRight: lang === 'he' ? `3px solid ${(a as any).isCompleted ? '#10b981' : '#f59e0b'}` : undefined,
                     cursor: 'pointer',
                     opacity: isHidden ? 0.72 : 1,
                   }}
@@ -13870,14 +13908,16 @@ function CourseDetailView({
                   <p className="assign-status" style={{ margin: '0.35rem 0' }}>
                     {t('status_label')}: {(a as any).isCompleted && !(a as any).isMoodleSubmitted ? t('marked_as_done') : lang === 'he' ? (a.status === 'Submitted' ? 'הוגש' : a.status === 'Not submitted' ? 'טרם הוגש' : a.status === 'Assigned' ? 'הוקצה' : a.status) : a.status}
                   </p>
-                  {a.status === 'Submitted' ? (
-                    <p className="assign-deadline due-green" style={{ color: '#10b981', margin: 0 }}>
-                      {lang === 'he' ? 'הוגש!' : 'Submitted!'} {a.grade !== null && a.gradeMax ? `(${a.grade}/${a.gradeMax})` : ''}
-                    </p>
-                  ) : (a as any).isCompleted ? (
-                    <p className="assign-deadline due-green" style={{ color: '#10b981', margin: 0 }}>
-                      {t('marked_as_done')}
-                    </p>
+                  {(a as any).isCompleted ? (
+                    (a as any).isMoodleSubmitted || a.status === 'Submitted' ? (
+                      <p className="assign-deadline due-green" style={{ color: '#10b981', margin: 0 }}>
+                        {lang === 'he' ? 'הוגש!' : 'Submitted!'} {a.grade !== null && a.gradeMax ? `(${a.grade}/${a.gradeMax})` : ''}
+                      </p>
+                    ) : (
+                      <p className="assign-deadline due-green" style={{ color: '#10b981', margin: 0 }}>
+                        {t('marked_as_done')}
+                      </p>
+                    )
                   ) : a.deadline && (() => {
                     const { timeColorClass } = getDueTextAndClass(
                       a.deadline,
@@ -13885,7 +13925,7 @@ function CourseDetailView({
                       settings?.assignmentGreenDaysThreshold,
                       settings?.assignmentYellowDaysThreshold,
                       false,
-                      a.status
+                      undefined
                     );
                     return (
                       <p className={`assign-deadline ${timeColorClass}`} style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>

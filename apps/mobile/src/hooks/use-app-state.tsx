@@ -1824,6 +1824,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       'last_background_sync_status',
       'notified_new_assign_uids',
       'assignments_notif_baseline_seeded',
+      'watched_recordings_at',
+      'relative_progress_enabled',
+      'relative_progress_days',
+      'statistics_view_mode',
     ];
     for (const key of userPrefsToClear) {
       try {
@@ -1843,6 +1847,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     setSyncWindowVisible(false);
     setSyncWindowCollapsed(false);
     setTourStepState(-1);
+    setHighlightedStatId(null);
     updateEnrolledCoursesState([]);
     updateSyncResultState(EMPTY_SYNC_RESULT);
     updateSettingsState(getLocalSettingsSnapshot());

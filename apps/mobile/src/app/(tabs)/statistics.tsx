@@ -9,12 +9,16 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
 import {
+  CourseGradeSummary,
   CoursePanoptoStaffEntry,
   StatisticId,
+  aggregateUnifiedCourseItems,
   computeDashboardStatistics,
+  expandTrackedCourseIds,
   filterPanoptoRecordingsByStartDate,
   isAdministrativeCourse,
   partitionPanoptoRecordingsByTrackedHosts,
+  reclassifyPanoptoRecordings,
 } from '@tautracker/moodle-client';
 import { COURSE_COLOR_PALETTE } from '@/constants/theme';
 import { useAppState } from '@/hooks/use-app-state';
@@ -42,6 +46,7 @@ export default function StatisticsScreen() {
   const {
     syncResult,
     enrolledCourses,
+    groupedCourses,
     trackedCourseIds,
     coursesColorMap,
     coursesCustomNames,
@@ -54,6 +59,7 @@ export default function StatisticsScreen() {
     watchedRecordingsAt,
     hiddenRecordings,
     coursesPanoptoStaff,
+    trackedPanoptoHosts,
     settings,
     updateSetting,
     highlightedStatId,
@@ -77,11 +83,21 @@ export default function StatisticsScreen() {
 
   const excludedCourseIds = useMemo(() => {
     const ids = new Set<number>();
+    const umbrella = groupedCourses?.administrativeUmbrella;
+    if (umbrella) {
+      ids.add(umbrella.id);
+      for (const sub of umbrella.subCourses || []) {
+        ids.add(sub.courseId);
+      }
+    }
     for (const c of enrolledCourses) {
       if (isAdministrativeCourse(c)) ids.add(c.id);
     }
+    for (const c of syncResult.courses || []) {
+      if (isAdministrativeCourse(c)) ids.add(c.id);
+    }
     return ids;
-  }, [enrolledCourses]);
+  }, [groupedCourses?.administrativeUmbrella, enrolledCourses, syncResult.courses]);
 
   const courseNamesMap = useMemo(() => {
     const map: Record<number, string> = {};
@@ -98,35 +114,146 @@ export default function StatisticsScreen() {
     return map;
   }, [trackedCourseIds, coursesCustomNames, safeCourseDisplayNames, getCourseDisplayName]);
 
-  const visibleRecordings = useMemo(() => {
-    if (!panoptoEnabled) return [];
-    const trackedSet = new Set(trackedCourseIds);
+  const { trackedAssignments, visibleRecordings, mergedGradeSummaries } = useMemo(() => {
+    const rawAssigns = syncResult.assignments || [];
+    const rawRecs = syncResult.recordings || [];
+    const trackedIds = trackedCourseIds || [];
+    const hasTrackedFilter = trackedIds.length > 0;
+    const trackedSet = new Set(trackedIds);
+    const expandedSet = new Set(expandTrackedCourseIds(trackedIds, groupedCourses));
+
+    const multiPortalGroups = (groupedCourses?.academicCourses || [])
+      .filter(
+        (u) =>
+          u.subCourses.length > 1 &&
+          (!hasTrackedFilter ||
+            u.subCourses.some(
+              (s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)
+            ))
+      )
+      .map((u) => ({
+        ...u,
+        subCourses: hasTrackedFilter
+          ? u.subCourses.filter(
+              (s) => expandedSet.has(s.courseId) || trackedSet.has(s.courseId)
+            )
+          : u.subCourses,
+      }))
+      .filter((u) => u.subCourses.length > 1);
+
+    const childCourseIds = new Set<number>();
+    const aliasMap = new Map<number, number[]>();
+    for (const u of multiPortalGroups) {
+      const memberIds = u.subCourses.map((s) => s.courseId);
+      for (const s of u.subCourses) {
+        aliasMap.set(s.courseId, memberIds);
+        if (s.courseId !== u.id) {
+          childCourseIds.add(s.courseId);
+        }
+      }
+    }
+
+    const isTrackedId = (cid: number) =>
+      !hasTrackedFilter || expandedSet.has(cid) || trackedSet.has(cid);
+
+    let assignments = rawAssigns.filter(
+      (a) => !childCourseIds.has(a.courseId) && isTrackedId(a.courseId)
+    );
+    let recordings = rawRecs.filter(
+      (r) => !childCourseIds.has(r.courseId) && isTrackedId(r.courseId)
+    );
+
+    const gradeSummariesMap: Record<number, CourseGradeSummary> = {
+      ...(syncResult.gradeSummaries || {}),
+    };
+    for (const childId of childCourseIds) {
+      delete gradeSummariesMap[childId];
+    }
+
+    for (const u of multiPortalGroups) {
+      const agg = aggregateUnifiedCourseItems(u, syncResult);
+      assignments = assignments.filter((a) => a.courseId !== u.id).concat(agg.assignments);
+      recordings = recordings.filter((r) => r.courseId !== u.id).concat(agg.recordings);
+      if (agg.gradeSummary) {
+        gradeSummariesMap[u.id] = agg.gradeSummary;
+      }
+    }
+
+    if (!panoptoEnabled) {
+      return {
+        trackedAssignments: assignments,
+        visibleRecordings: [] as typeof rawRecs,
+        mergedGradeSummaries: gradeSummariesMap,
+      };
+    }
+
     const hiddenRecSet = new Set(hiddenRecordings);
     const dateFiltered = filterPanoptoRecordingsByStartDate(
-      syncResult.recordings || [],
+      recordings,
       settings.panoptoSyncFromDate
     );
-    const byCourse = new Map<number, typeof dateFiltered>();
-    for (const r of dateFiltered) {
-      if (!trackedSet.has(r.courseId) || hiddenRecSet.has(r.id)) continue;
-      const list = byCourse.get(r.courseId) || [];
+    const reclassified =
+      dateFiltered.length > 0
+        ? reclassifyPanoptoRecordings(
+            dateFiltered,
+            coursesPanoptoStaff,
+            syncResult.courseStaff,
+            aliasMap
+          )
+        : dateFiltered;
+
+    const byCourse = new Map<string, typeof reclassified>();
+    for (const r of reclassified) {
+      if (hiddenRecSet.has(r.id)) continue;
+      const key = `${r.courseId}::${r.sourceCourseId ?? ''}`;
+      const list = byCourse.get(key) || [];
       list.push(r);
-      byCourse.set(r.courseId, list);
+      byCourse.set(key, list);
     }
+
     const staffMap = coursesPanoptoStaff as Record<string | number, CoursePanoptoStaffEntry[] | undefined>;
-    const out: typeof dateFiltered = [];
-    for (const [cid, list] of byCourse.entries()) {
-      const staffEntries = staffMap[cid] || staffMap[String(cid)];
+    const hostsMap = (trackedPanoptoHosts || {}) as Record<string | number, string[] | undefined>;
+    const out: typeof reclassified = [];
+    for (const list of byCourse.values()) {
+      const sample = list[0];
+      const direct = staffMap[sample.courseId] || staffMap[String(sample.courseId)];
+      const src =
+        sample.sourceCourseId !== undefined
+          ? staffMap[sample.sourceCourseId] || staffMap[String(sample.sourceCourseId)]
+          : undefined;
+      let staffEntries = Array.isArray(direct) && direct.length > 0 ? direct : src;
+      if (!Array.isArray(staffEntries) || staffEntries.length === 0) {
+        const hostFallbacks =
+          hostsMap[sample.courseId] ||
+          hostsMap[String(sample.courseId)] ||
+          (sample.sourceCourseId !== undefined
+            ? hostsMap[sample.sourceCourseId] || hostsMap[String(sample.sourceCourseId)]
+            : undefined) ||
+          [];
+        staffEntries = hostFallbacks.map((hostName) => ({
+          panoptoName: hostName,
+          role: 'Lecture' as const,
+        }));
+      }
       const { visible } = partitionPanoptoRecordingsByTrackedHosts(list, staffEntries, hiddenRecordings);
       out.push(...visible);
     }
-    return out;
-  }, [panoptoEnabled, trackedCourseIds, hiddenRecordings, syncResult.recordings, settings.panoptoSyncFromDate, coursesPanoptoStaff]);
 
-  const trackedAssignments = useMemo(() => {
-    const trackedSet = new Set(trackedCourseIds);
-    return (syncResult.assignments || []).filter((a) => trackedSet.size === 0 || trackedSet.has(a.courseId));
-  }, [syncResult.assignments, trackedCourseIds]);
+    return {
+      trackedAssignments: assignments,
+      visibleRecordings: out,
+      mergedGradeSummaries: gradeSummariesMap,
+    };
+  }, [
+    syncResult,
+    groupedCourses,
+    trackedCourseIds,
+    panoptoEnabled,
+    hiddenRecordings,
+    settings.panoptoSyncFromDate,
+    coursesPanoptoStaff,
+    trackedPanoptoHosts,
+  ]);
 
   const stats = useMemo(
     () =>
@@ -139,7 +266,7 @@ export default function StatisticsScreen() {
         completedAssignments,
         uncompletedAssignments,
         hiddenRecordings,
-        gradeSummaries: syncResult.gradeSummaries,
+        gradeSummaries: mergedGradeSummaries,
         excludedCourseIds,
         courseNames: courseNamesMap,
         panoptoEnabled,
@@ -154,7 +281,7 @@ export default function StatisticsScreen() {
       completedAssignments,
       uncompletedAssignments,
       hiddenRecordings,
-      syncResult.gradeSummaries,
+      mergedGradeSummaries,
       excludedCourseIds,
       courseNamesMap,
       panoptoEnabled,
