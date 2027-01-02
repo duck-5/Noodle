@@ -186,6 +186,8 @@ export interface RawSubmissionStatus {
     gradingstatus?: string;
     submission?: {
       status: string;
+      timemodified?: number;
+      timecreated?: number;
       plugins?: Array<{
         type: string;
         name: string;
@@ -210,6 +212,8 @@ export interface RawGradeItem {
   grademin?: number;
   grademax: number;
   gradeishidden: boolean;
+  gradedategraded?: number | null;
+  gradedatesubmitted?: number | null;
   feedback?: string;
   feedbackformat?: number;
 }

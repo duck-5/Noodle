@@ -28,6 +28,8 @@ import {
   classifySsoLoginErrorCategory,
   ensureMoodleWebSessionWithCreds,
   ensurePanoptoAuthenticated,
+  clampRelativeProgressDays,
+  pruneWatchedRecordingsAt,
 } from '@tautracker/moodle-client';
 import {
   getStoredToken,
@@ -1629,7 +1631,7 @@ export async function performSettingsSync(): Promise<void> {
     const localShared: Record<string, any> = {};
 
     // Package settings (strictly skip machine-local and local-only integration keys)
-    for (const [key, value] of Object.entries(settings)) {
+    for (const [key, rawValue] of Object.entries(settings)) {
       if (
         key === 'googleTasksEnabled' ||
         key === 'googleClientId' ||
@@ -1638,6 +1640,17 @@ export async function performSettingsSync(): Promise<void> {
       ) {
         continue;
       }
+      const value =
+        key === 'watchedRecordingsAt'
+          ? pruneWatchedRecordingsAt(
+              rawValue as Record<string, number> | undefined,
+              Date.now(),
+              90,
+              settings.watchedRecordings
+            )
+          : key === 'relativeProgressDays'
+            ? clampRelativeProgressDays(rawValue)
+            : rawValue;
       if (value !== undefined) {
         const ts = timestamps[key] || 0;
         const defaultVal = (DEFAULT_SETTINGS as unknown as Record<string, unknown>)[key];

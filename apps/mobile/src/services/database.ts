@@ -582,6 +582,8 @@ function initDb(db: SQLiteTypes.SQLiteDatabase) {
       deadline TEXT,
       cutoff_date TEXT,
       opened TEXT,
+      submitted_at TEXT,
+      graded_at INTEGER,
       link TEXT,
       grade REAL,
       grade_max REAL,
@@ -779,6 +781,8 @@ function initDb(db: SQLiteTypes.SQLiteDatabase) {
             deadline TEXT,
             cutoff_date TEXT,
             opened TEXT,
+            submitted_at TEXT,
+            graded_at INTEGER,
             link TEXT,
             grade REAL,
             grade_max REAL,
@@ -861,6 +865,8 @@ function initDb(db: SQLiteTypes.SQLiteDatabase) {
     'ALTER TABLE assignments ADD COLUMN is_bonus INTEGER DEFAULT 0;',
     'ALTER TABLE assignments ADD COLUMN is_late_submission_box INTEGER DEFAULT 0;',
     'ALTER TABLE assignments ADD COLUMN cutoff_date TEXT;',
+    'ALTER TABLE assignments ADD COLUMN submitted_at TEXT;',
+    'ALTER TABLE assignments ADD COLUMN graded_at INTEGER;',
     'ALTER TABLE assignments ADD COLUMN is_hidden INTEGER DEFAULT 0;',
     'ALTER TABLE assignments ADD COLUMN attempts_allowed INTEGER;',
     'ALTER TABLE assignments ADD COLUMN has_finished_attempt INTEGER DEFAULT 0;',
@@ -1372,6 +1378,8 @@ export function saveSyncResultToDatabase(
           deadline: a.deadline,
           cutoff_date: a.cutoffDate || null,
           opened: a.opened,
+          submitted_at: a.submittedAt ?? null,
+          graded_at: typeof a.gradedAt === 'number' && a.gradedAt > 0 ? a.gradedAt : null,
           link: a.link,
           grade: a.grade,
           grade_max: a.gradeMax,
@@ -1711,8 +1719,8 @@ export function saveSyncResultToDatabase(
         const uid = a.uid || `${a.activityType || 'assign'}:${a.id}`;
         db.runSync(
           `INSERT OR REPLACE INTO assignments
-          (uid, moodle_assign_id, activity_type, cmid, course_moodle_id, source_course_id, course_name, name, status, deadline, cutoff_date, opened, link, grade, grade_max, last_synced, attachments, submitted_files, time_limit_seconds, attempts_allowed, has_finished_attempt, requires_manual_completion, is_manual_completion_done, completion_tracking, is_completed, section_id, section_name, feedback, is_bonus, is_late_submission_box, is_hidden)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (uid, moodle_assign_id, activity_type, cmid, course_moodle_id, source_course_id, course_name, name, status, deadline, cutoff_date, opened, submitted_at, graded_at, link, grade, grade_max, last_synced, attachments, submitted_files, time_limit_seconds, attempts_allowed, has_finished_attempt, requires_manual_completion, is_manual_completion_done, completion_tracking, is_completed, section_id, section_name, feedback, is_bonus, is_late_submission_box, is_hidden)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             uid,
             a.id,
@@ -1726,6 +1734,8 @@ export function saveSyncResultToDatabase(
             a.deadline,
             a.cutoffDate || null,
             a.opened,
+            a.submittedAt ?? null,
+            typeof a.gradedAt === 'number' && a.gradedAt > 0 ? a.gradedAt : null,
             a.link,
             a.grade,
             a.gradeMax,
@@ -1988,6 +1998,8 @@ function mapAssignmentRow(r: any): Assignment {
     deadline: r.deadline ?? null,
     cutoffDate: r.cutoff_date ?? null,
     opened: r.opened ?? null,
+    submittedAt: r.submitted_at ?? null,
+    gradedAt: typeof r.graded_at === 'number' && r.graded_at > 0 ? r.graded_at : null,
     link: r.link || '',
     grade: r.grade ?? null,
     gradeMax: r.grade_max ?? null,

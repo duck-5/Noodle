@@ -27,8 +27,13 @@ import {
   hasGracePeriod,
   isActivityCompleted,
   isActivityHidden,
+  isAdministrativeCourse,
   isZoomMeetingHidden,
   partitionPanoptoRecordingsByTrackedHosts,
+  calculateRelativeProgress,
+  computeDashboardStatistics,
+  clampRelativeProgressDays,
+  type StatisticId,
 } from '@tautracker/moodle-client';
 import { COURSE_COLOR_PALETTE } from '@/constants/theme';
 import * as AppStateModule from '@/hooks/use-app-state';
@@ -47,8 +52,10 @@ import {
   normalizeSemesterProgressMode,
 } from '@/services/settingsSyncService';
 import { AssignmentDetailSheet } from '@/components/AssignmentDetailSheet';
+import { DashboardInsightsStrip } from '@/components/DashboardInsightsStrip';
 import { GlobalSearchModal } from '@/components/GlobalSearchModal';
 import { MultiHostPickerStrip } from '@/components/MultiHostPickerStrip';
+import { RelativeProgressTrack } from '@/components/RelativeProgressTrack';
 import { SsoWebViewModal } from '@/components/SsoWebViewModal';
 import {
   TrackedCoursesSection,
@@ -252,6 +259,7 @@ export default function DashboardScreen() {
     hiddenAssignments,
     hiddenZoomMeetings,
     watchedRecordings,
+    watchedRecordingsAt,
     hiddenRecordings,
     coursesPanoptoStaff,
     trackedPanoptoHosts,
@@ -262,6 +270,7 @@ export default function DashboardScreen() {
     toggleRecordingHidden,
     toggleTrackedHost,
     updateSetting,
+    focusStatistic,
   } = AppStateModule.useAppState();
 
   const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null);
@@ -529,6 +538,47 @@ export default function DashboardScreen() {
     const totalAll = totalRecordingsAll + totalAssignsAll;
     const doneAll = doneRecordingsAll + doneAssignsAll;
 
+    const relativeProgressEnabled = Boolean(settings.relativeProgressEnabled);
+    const relativeWindowDays = clampRelativeProgressDays(settings.relativeProgressDays);
+    const relativeProgress = calculateRelativeProgress({
+      assignments: allVisibleAssignments,
+      recordings: allVisibleRecordings,
+      watchedRecordings,
+      hiddenAssignments,
+      completedAssignments,
+      uncompletedAssignments,
+      hiddenRecordings,
+      panoptoEnabled,
+      windowDays: relativeWindowDays,
+      now: nowMs,
+    });
+
+    const excludedCourseIds = new Set<number>();
+    for (const c of enrolledCourses) {
+      if (isAdministrativeCourse(c)) excludedCourseIds.add(c.id);
+    }
+    const courseNamesMap: Record<number, string> = {};
+    for (const cid of trackedCourseIds) {
+      courseNamesMap[cid] = getCourseDisplayName(cid);
+    }
+
+    const dashboardStats = computeDashboardStatistics({
+      assignments: allVisibleAssignments,
+      recordings: allVisibleRecordings,
+      watchedRecordings,
+      watchedRecordingsAt,
+      hiddenAssignments,
+      completedAssignments,
+      uncompletedAssignments,
+      hiddenRecordings,
+      gradeSummaries: syncResult.gradeSummaries,
+      excludedCourseIds,
+      courseNames: courseNamesMap,
+      panoptoEnabled,
+      windowDays: relativeWindowDays,
+      now: nowMs,
+    });
+
     return {
       courseSummaries,
       pendingQueue,
@@ -537,6 +587,10 @@ export default function DashboardScreen() {
       allDateFilteredRecordings,
       effectiveCourseStaffMap,
       activeZoomMeetings,
+      relativeProgressEnabled,
+      relativeWindowDays,
+      relativeProgress,
+      dashboardStats,
       progressStats: {
         recordings: {
           done: doneRecordingsAll,
@@ -572,6 +626,7 @@ export default function DashboardScreen() {
     hiddenAssignments,
     hiddenZoomMeetings,
     watchedRecordings,
+    watchedRecordingsAt,
     hiddenRecordings,
     coursesPanoptoStaff,
     coursesColorMap,
@@ -579,6 +634,8 @@ export default function DashboardScreen() {
     safeCourseDisplayNames,
     panoptoEnabled,
     panoptoSyncFromDate,
+    settings.relativeProgressEnabled,
+    settings.relativeProgressDays,
   ]);
 
   const {
@@ -589,6 +646,10 @@ export default function DashboardScreen() {
     allDateFilteredRecordings,
     effectiveCourseStaffMap,
     activeZoomMeetings,
+    relativeProgressEnabled,
+    relativeWindowDays,
+    relativeProgress,
+    dashboardStats,
     progressStats,
   } = dashboardData;
   const mergedDashboardStaffMap = useMemo(
@@ -1624,6 +1685,22 @@ export default function DashboardScreen() {
                 <Text style={[styles.sectionTitle, { color: theme.text, textAlign }]}>
                   {t('semester_progress_title')}
                 </Text>
+                {relativeProgressEnabled && (
+                  <View
+                    testID="relative-progress-window-pill"
+                    style={[
+                      styles.windowPill,
+                      {
+                        backgroundColor: `${theme.primary}18`,
+                        borderColor: `${theme.primary}38`,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.windowPillText, { color: theme.primary }]}>
+                      {t('relative_progress_pill', { days: relativeWindowDays })}
+                    </Text>
+                  </View>
+                )}
                 <TouchableOpacity
                   testID="semester-progress-info-btn"
                   onPress={() => {
@@ -1808,6 +1885,9 @@ export default function DashboardScreen() {
                       key: 'assignments' as const,
                       label: t('mode_assignments'),
                       ...progressStats.assignments,
+                      rel: relativeProgress.assignments,
+                      pace: relativeProgress.pace.assignments,
+                      windowLabel: t('relative_progress_pill', { days: relativeWindowDays }),
                       accent: theme.primary,
                       gradientColors: [theme.primary, theme.warning] as [string, string],
                     },
@@ -1815,6 +1895,9 @@ export default function DashboardScreen() {
                       key: 'recordings' as const,
                       label: t('mode_recordings'),
                       ...progressStats.recordings,
+                      rel: relativeProgress.recordings,
+                      pace: relativeProgress.pace.recordings,
+                      windowLabel: t('relative_progress_rec_pill', { days: relativeWindowDays }),
                       accent: '#3b82f6',
                       gradientColors: ['#3b82f6', '#60a5fa'] as [string, string],
                     },
@@ -1822,6 +1905,9 @@ export default function DashboardScreen() {
                       key: 'total' as const,
                       label: t('mode_total'),
                       ...progressStats.total,
+                      rel: relativeProgress.total,
+                      pace: relativeProgress.pace.total,
+                      windowLabel: t('relative_progress_pill', { days: relativeWindowDays }),
                       accent: theme.secondary,
                       gradientColors: [theme.secondary, '#34d399'] as [string, string],
                     },
@@ -1847,13 +1933,23 @@ export default function DashboardScreen() {
                           {cat.label}
                         </Text>
                       </View>
-                      <Text style={[styles.progressNumbers, { color: theme.textSecondary }]}>
-                        {`${cat.done}/${cat.total} (${cat.percent}%)`}
-                      </Text>
+                      <View style={{ alignItems: isRtl ? 'flex-start' : 'flex-end' }}>
+                        <Text style={[styles.progressNumbers, { color: theme.textSecondary }]}>
+                          {`${cat.done}/${cat.total} (${cat.percent}%)`}
+                        </Text>
+                        {relativeProgressEnabled && (
+                          <Text style={[styles.relativeNumbers, { color: theme.placeholder }]}>
+                            {`${cat.windowLabel}: ${cat.rel.done}/${cat.rel.total} (${cat.rel.percent}%)`}
+                          </Text>
+                        )}
+                      </View>
                     </View>
-                    <AnimatedProgressBar
-                      percent={cat.percent}
-                      color={cat.accent}
+                    <RelativeProgressTrack
+                      semesterPercent={cat.percent}
+                      relativePercent={cat.rel.percent}
+                      relativeEnabled={relativeProgressEnabled}
+                      pace={cat.pace}
+                      semesterColor={cat.accent}
                       gradientColors={cat.gradientColors}
                       trackColor={theme.backgroundSelected}
                       height={7}
@@ -1871,13 +1967,27 @@ export default function DashboardScreen() {
                       {activeSingleStat.label}
                     </Text>
                   </View>
-                  <Text style={[styles.progressNumbers, { color: theme.textSecondary }]}>
-                    {`${activeSingleStat.done}/${activeSingleStat.total} (${activeSingleStat.percent}%)`}
-                  </Text>
+                  <View style={{ alignItems: isRtl ? 'flex-start' : 'flex-end' }}>
+                    <Text style={[styles.progressNumbers, { color: theme.textSecondary }]}>
+                      {`${activeSingleStat.done}/${activeSingleStat.total} (${activeSingleStat.percent}%)`}
+                    </Text>
+                    {relativeProgressEnabled && (
+                      <Text style={[styles.relativeNumbers, { color: theme.placeholder }]}>
+                        {`${
+                          activeSingleStat.key === 'recordings'
+                            ? t('relative_progress_rec_pill', { days: relativeWindowDays })
+                            : t('relative_progress_pill', { days: relativeWindowDays })
+                        }: ${relativeProgress[activeSingleStat.key].done}/${relativeProgress[activeSingleStat.key].total} (${relativeProgress[activeSingleStat.key].percent}%)`}
+                      </Text>
+                    )}
+                  </View>
                 </View>
-                <AnimatedProgressBar
-                  percent={activeSingleStat.percent}
-                  color={activeSingleStat.accent}
+                <RelativeProgressTrack
+                  semesterPercent={activeSingleStat.percent}
+                  relativePercent={relativeProgress[activeSingleStat.key].percent}
+                  relativeEnabled={relativeProgressEnabled}
+                  pace={relativeProgress.pace[activeSingleStat.key]}
+                  semesterColor={activeSingleStat.accent}
                   trackColor={theme.backgroundSelected}
                   height={9}
                   isRtl={isRtl}
@@ -1885,6 +1995,16 @@ export default function DashboardScreen() {
               </View>
             )}
           </View>
+
+          {dashboardStats.insights.length > 0 && (
+            <DashboardInsightsStrip
+              insights={dashboardStats.insights}
+              onSelectInsight={(statId: StatisticId) => {
+                focusStatistic?.(statId);
+                router.push('/statistics' as Href);
+              }}
+            />
+          )}
 
           {/* My Tracked Courses Section (Landscape Tablet only; phone/portrait uses dedicated Courses tab) */}
           {isLandscapeTablet && (
@@ -2440,5 +2560,19 @@ const styles = StyleSheet.create({
   firstSyncSplashLogo: {
     width: 64,
     height: 64,
+  },
+  windowPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  windowPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  relativeNumbers: {
+    fontSize: 11,
+    fontWeight: '500',
   },
 });

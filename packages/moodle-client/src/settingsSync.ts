@@ -6,11 +6,59 @@ export interface TrackedValue<T> {
   deviceId: string;
 }
 
+export const WATCHED_RECORDINGS_AT_MAX_AGE_DAYS = 90;
+export const RELATIVE_PROGRESS_MIN_DAYS = 1;
+export const RELATIVE_PROGRESS_MAX_DAYS = 15;
+export const RELATIVE_PROGRESS_DEFAULT_DAYS = 7;
+
+export function clampRelativeProgressDays(days: unknown): number {
+  if (days === null || days === undefined || days === '') {
+    return RELATIVE_PROGRESS_DEFAULT_DAYS;
+  }
+  const num = typeof days === 'number' ? days : Number(days);
+  if (!Number.isFinite(num)) return RELATIVE_PROGRESS_DEFAULT_DAYS;
+  return Math.max(RELATIVE_PROGRESS_MIN_DAYS, Math.min(RELATIVE_PROGRESS_MAX_DAYS, Math.round(num)));
+}
+
+/**
+ * Prunes `watchedRecordingsAt` (recordingId -> Unix epoch seconds) to a rolling window
+ * (default 90 days) so cross-device sync payloads stay compact within browser storage quotas.
+ */
+export function pruneWatchedRecordingsAt(
+  map: Record<string, number> | null | undefined,
+  nowMs: number = Date.now(),
+  maxAgeDays: number = WATCHED_RECORDINGS_AT_MAX_AGE_DAYS,
+  activeWatchedIds?: Iterable<string>
+): Record<string, number> {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return {};
+  const nowSec = Math.floor(nowMs / 1000);
+  const minSec = nowSec - Math.max(1, maxAgeDays) * 86400;
+  const maxSec = nowSec + 86400; // small clock-skew tolerance
+  const activeSet = activeWatchedIds ? new Set(activeWatchedIds) : null;
+  const out: Record<string, number> = {};
+
+  for (const [rawKey, rawTs] of Object.entries(map)) {
+    const key = String(rawKey).trim();
+    if (!key) continue;
+    if (activeSet && !activeSet.has(key)) continue;
+    const ts = Math.floor(Number(rawTs));
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    if (ts >= minSec && ts <= maxSec) {
+      out[key] = ts;
+    }
+  }
+  return out;
+}
+
 export interface SharedSettings {
   hidden_assignments?: TrackedValue<number[]>;
   completed_assignments?: TrackedValue<number[]>;
   uncompleted_assignments?: TrackedValue<number[]>;
   theme?: TrackedValue<string>;
+  watchedRecordingsAt?: TrackedValue<Record<string, number>>;
+  relativeProgressEnabled?: TrackedValue<boolean>;
+  relativeProgressDays?: TrackedValue<number>;
+  statisticsViewMode?: TrackedValue<'cards' | 'list'>;
   // Allow arbitrary extra settings
   [key: string]: TrackedValue<any> | undefined;
 }

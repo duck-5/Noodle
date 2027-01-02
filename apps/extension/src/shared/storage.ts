@@ -6,6 +6,9 @@ import {
   createDefaultSessionKeepAliveState,
   normalizeSessionKeepAliveState,
   clearSessionCircuitBreaker,
+  clampRelativeProgressDays,
+  pruneWatchedRecordingsAt,
+  RELATIVE_PROGRESS_DEFAULT_DAYS,
   type SessionKeepAliveState,
   type SyncResult,
   type CourseSection,
@@ -47,7 +50,11 @@ export interface ExtensionSettings {
   coursesPanoptoMap?: Record<number, string>;
   coursesPanoptoStaff?: Record<number, CoursePanoptoStaffEntry[]>;
   watchedRecordings?: string[];
+  watchedRecordingsAt?: Record<string, number>;
   hiddenRecordings?: string[];
+  relativeProgressEnabled?: boolean;
+  relativeProgressDays?: number;
+  statisticsViewMode?: 'cards' | 'list';
   syncIntervalMinutes?: number;
   /** Machine-local setting: keep Moodle & Panopto browser web sessions alive (never synced across devices). */
   keepSessionsAlive?: boolean;
@@ -80,7 +87,11 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   coursesPanoptoMap: {},
   coursesPanoptoStaff: {},
   watchedRecordings: [],
+  watchedRecordingsAt: {},
   hiddenRecordings: [],
+  relativeProgressEnabled: false,
+  relativeProgressDays: RELATIVE_PROGRESS_DEFAULT_DAYS,
+  statisticsViewMode: 'cards',
   syncIntervalMinutes: 60,
 };
 
@@ -362,6 +373,17 @@ async function persistSettingsPatch(
   skipSync: boolean
 ): Promise<ExtensionSettings> {
   const merged = { ...current, ...patch };
+  if (merged.relativeProgressDays !== undefined) {
+    merged.relativeProgressDays = clampRelativeProgressDays(merged.relativeProgressDays);
+  }
+  if (merged.watchedRecordingsAt !== undefined) {
+    merged.watchedRecordingsAt = pruneWatchedRecordingsAt(
+      merged.watchedRecordingsAt,
+      Date.now(),
+      90,
+      merged.watchedRecordings
+    );
+  }
   await browser.storage.local.set({ settings_local: merged }).catch(() => {});
   const syncPayload: Partial<ExtensionSettings> = { ...merged };
   delete syncPayload.keepSessionsAlive;

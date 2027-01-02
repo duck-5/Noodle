@@ -88,6 +88,8 @@ export interface Assignment {
   deadline: string | null;  // ISO 8601 string or null
   cutoffDate?: string | null; // ISO 8601 string for late submission cutoff / grace period or null
   opened: string | null;
+  submittedAt?: string | null; // ISO 8601 string of latest submission / completion timestamp
+  gradedAt?: number | null;    // Unix epoch seconds when graded (from gradedategraded)
   link: string;             // https://moodle.tau.ac.il/mod/assign/view.php?id={cmid} or .../mod/quiz/view.php?id={cmid}
   grade: number | null;
   gradeMax: number | null;
@@ -159,6 +161,7 @@ export interface CourseGradeItem {
   gradeFormatted: string;
   gradeRaw: number | null;
   gradeMax: number;
+  gradedAt?: number | null;
   isBonus?: boolean;
   feedback?: string;
 }

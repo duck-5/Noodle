@@ -19,7 +19,13 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
-import { computePanoptoDateDaysAgo } from '@tautracker/moodle-client';
+import {
+  computePanoptoDateDaysAgo,
+  clampRelativeProgressDays,
+  RELATIVE_PROGRESS_MIN_DAYS,
+  RELATIVE_PROGRESS_MAX_DAYS,
+  RELATIVE_PROGRESS_DEFAULT_DAYS,
+} from '@tautracker/moodle-client';
 import type * as FileSystemTypes from 'expo-file-system';
 import type * as SharingTypes from 'expo-sharing';
 import { ManageCoursesModal } from '@/components/ManageCoursesModal';
@@ -1183,6 +1189,56 @@ export default function SettingsScreen() {
                 </Text>
               </View>
             </View>
+          </View>
+
+          {/* Relative Progress Pace Ribbon */}
+          <View
+            testID="relative-progress-settings"
+            style={[
+              styles.subBox,
+              { backgroundColor: theme.background, borderColor: theme.border, marginTop: 10 },
+            ]}
+          >
+            <View style={[styles.switchRow, { flexDirection: rowDir }]}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.switchLabel, { color: theme.text, textAlign }]}>
+                  {t('relative_progress_settings_title')}
+                </Text>
+                <Text style={[styles.subLabel, { color: theme.textSecondary, textAlign }]}>
+                  {t('relative_progress_settings_desc')}
+                </Text>
+              </View>
+              <Switch
+                testID="relative-progress-toggle"
+                value={Boolean(settings.relativeProgressEnabled)}
+                onValueChange={(val) => {
+                  void updateSetting('relativeProgressEnabled', val);
+                }}
+                trackColor={{ false: theme.border, true: theme.primary }}
+                thumbColor={theme.onPrimary}
+              />
+            </View>
+            {Boolean(settings.relativeProgressEnabled) && (
+              <>
+                {renderStepper(
+                  t('relative_progress_window_label'),
+                  clampRelativeProgressDays(
+                    settings.relativeProgressDays ?? RELATIVE_PROGRESS_DEFAULT_DAYS
+                  ),
+                  RELATIVE_PROGRESS_MIN_DAYS,
+                  RELATIVE_PROGRESS_MAX_DAYS,
+                  isRtl ? 'ימים' : 'd',
+                  (v) => {
+                    void updateSetting('relativeProgressDays', clampRelativeProgressDays(v));
+                  }
+                )}
+                <Text style={[styles.subLabel, { color: theme.textSecondary, textAlign }]}>
+                  {t('relative_progress_window_hint', {
+                    days: clampRelativeProgressDays(settings.relativeProgressDays),
+                  })}
+                </Text>
+              </>
+            )}
           </View>
         </View>
 

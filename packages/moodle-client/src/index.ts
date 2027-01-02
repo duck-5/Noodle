@@ -17,3 +17,4 @@ export * from './gradesCalculation.js';
 export * from './globalSearch.js';
 export * from './uiHelpers.js';
 export * from './sessionKeepAlive.js';
+export * from './statistics.js';

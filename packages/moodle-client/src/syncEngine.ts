@@ -582,6 +582,7 @@ export async function runSync(
               gradeFormatted: item.gradeformatted || '-',
               gradeRaw: item.graderaw,
               gradeMax: item.grademax,
+              gradedAt: typeof item.gradedategraded === 'number' && item.gradedategraded > 0 ? item.gradedategraded : null,
               isBonus,
               feedback: item.feedback ? cleanMoodleString(item.feedback, syncLang) : undefined,
             });
@@ -681,6 +682,7 @@ export async function runSync(
     if (assign.cmid) seenProcessedAssignKeys.add(`cmid:${assign.course}:${assign.cmid}`);
     if (assign.id) seenProcessedAssignKeys.add(`id:${assign.course}:${assign.id}`);
     let subStatus = 'new';
+    let submissionTimeModified = 0;
     let extensionDueDate = 0;
     let submittedFiles: Attachment[] | undefined = undefined;
 
@@ -699,6 +701,7 @@ export async function runSync(
           assign.introattachments = statusResp._scraperIntroAttachments;
         }
         subStatus = statusResp.lastattempt?.submission?.status || 'new';
+        submissionTimeModified = statusResp.lastattempt?.submission?.timemodified || 0;
         extensionDueDate = statusResp.lastattempt?.extensionduedate || 0;
 
         const plugins = statusResp.lastattempt?.submission?.plugins;
@@ -794,6 +797,28 @@ export async function runSync(
       ? new Date(assign.allowsubmissionsfromdate * 1000).toISOString()
       : null;
 
+    const maxSubmittedFileTs = submittedFiles && submittedFiles.length > 0
+      ? Math.max(0, ...submittedFiles.map((f) => (typeof f.timeModified === 'number' && f.timeModified > 0 ? f.timeModified : 0)))
+      : 0;
+    const assignSubmittedAtTs = status === 'Submitted'
+      ? (submissionTimeModified > 0
+          ? submissionTimeModified
+          : maxSubmittedFileTs > 0
+            ? maxSubmittedFileTs
+            : (gradeInfo && typeof gradeInfo.gradedatesubmitted === 'number' && gradeInfo.gradedatesubmitted > 0)
+              ? gradeInfo.gradedatesubmitted
+              : (typeof effectiveCompletionData?.timecompleted === 'number' && effectiveCompletionData.timecompleted > 0)
+                ? effectiveCompletionData.timecompleted
+                : 0)
+      : 0;
+    const assignSubmittedAtIso = assignSubmittedAtTs > 0
+      ? new Date(assignSubmittedAtTs * 1000).toISOString()
+      : null;
+    const assignGradedAt =
+      gradeInfo && !gradeInfo.gradeishidden && typeof gradeInfo.gradedategraded === 'number' && gradeInfo.gradedategraded > 0
+        ? gradeInfo.gradedategraded
+        : null;
+
     let attachments: Attachment[] = assign.introattachments
       ? assign.introattachments.map((att) => ({
         name: att.filename,
@@ -826,6 +851,8 @@ export async function runSync(
       deadline: deadlineIso,
       cutoffDate: cutoffDateIso,
       opened: openedIso,
+      submittedAt: assignSubmittedAtIso,
+      gradedAt: assignGradedAt,
       link: `${assignBaseUrl}/mod/assign/view.php?id=${assign.cmid}`,
       grade,
       gradeMax,
@@ -863,10 +890,18 @@ export async function runSync(
       lockedActivityUids.has(uid);
 
     let hasFinished = false;
+    let finishedAttemptTs = 0;
     if (!isLocked) {
       try {
         const attempts = await client.getQuizAttempts(quiz.id);
-        hasFinished = attempts.some((att) => att.state === 'finished');
+        const finishedAttempts = attempts.filter((att) => att.state === 'finished');
+        hasFinished = finishedAttempts.length > 0;
+        if (hasFinished) {
+          finishedAttemptTs = Math.max(
+            0,
+            ...finishedAttempts.map((att) => att.timefinish || att.timemodified || 0)
+          );
+        }
       } catch (err: any) {
         if (isRestrictionErrorMessage(err?.message || err?.errorcode)) {
           isLocked = true;
@@ -927,6 +962,23 @@ export async function runSync(
     const openTs = quiz.timeopen || 0;
     const openedIso = openTs > 0 ? new Date(openTs * 1000).toISOString() : null;
 
+    const quizSubmittedAtTs = status === 'Submitted'
+      ? (finishedAttemptTs > 0
+          ? finishedAttemptTs
+          : (gradeInfo && typeof gradeInfo.gradedatesubmitted === 'number' && gradeInfo.gradedatesubmitted > 0)
+            ? gradeInfo.gradedatesubmitted
+            : (typeof effectiveCompletionData?.timecompleted === 'number' && effectiveCompletionData.timecompleted > 0)
+              ? effectiveCompletionData.timecompleted
+              : 0)
+      : 0;
+    const quizSubmittedAtIso = quizSubmittedAtTs > 0
+      ? new Date(quizSubmittedAtTs * 1000).toISOString()
+      : null;
+    const quizGradedAt =
+      gradeInfo && !gradeInfo.gradeishidden && typeof gradeInfo.gradedategraded === 'number' && gradeInfo.gradedategraded > 0
+        ? gradeInfo.gradedategraded
+        : null;
+
     const quizBaseUrl = resolveCourseBaseUrl(quiz.course);
 
     const processedQuiz: Assignment = {
@@ -939,6 +991,8 @@ export async function runSync(
       deadline: deadlineIso,
       cutoffDate: null,
       opened: openedIso,
+      submittedAt: quizSubmittedAtIso,
+      gradedAt: quizGradedAt,
       link: `${quizBaseUrl}/mod/quiz/view.php?id=${quiz.coursemodule}`,
       grade,
       gradeMax,
