@@ -14,6 +14,7 @@ import {
   normalizeVersion,
   openUpdateDownloadUrl,
   parseGitHubReleasePayload,
+  shouldAutoCheckForApkUpdates,
 } from '@/services/updateChecker';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -241,6 +242,10 @@ dependencies {
   });
 
   describe('updateChecker.ts GitHub Releases APK update check', () => {
+    it('disables automatic startup APK update checks while Google Play is primary', () => {
+      expect(shouldAutoCheckForApkUpdates()).toBe(false);
+    });
+
     it('normalizes and compares semver strings accurately', () => {
       expect(normalizeVersion('v4.1.0')).toBe('4.1.0');
       expect(normalizeVersion('4.2.1')).toBe('4.2.1');

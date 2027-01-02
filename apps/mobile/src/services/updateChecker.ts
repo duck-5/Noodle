@@ -1,4 +1,4 @@
-import { Linking, Platform } from 'react-native';
+import { Linking } from 'react-native';
 import { compareVersions, normalizeVersion } from '@tautracker/moodle-client';
 import { getPreference, removePreference, setPreference } from './database';
 
@@ -43,11 +43,10 @@ export interface MobileUpdateCheckResult {
   checkedForVersion: string;
 }
 
-const isJestEnv =
-  typeof process !== 'undefined' && Boolean(process.env?.JEST_WORKER_ID);
-
 export function shouldAutoCheckForApkUpdates(): boolean {
-  return Platform.OS === 'android' && !isJestEnv;
+  // Disabled while Google Play is the primary distribution channel so Play users
+  // are never prompted to sideload GitHub Release APKs.
+  return false;
 }
 
 export function getInstalledAppVersion(): string {
